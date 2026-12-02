@@ -44,7 +44,7 @@ Settings save as you change them. Dropdowns, switches, ticks and reordering save
 | --- | --- |
 | Tiers | Up to 5, checked top to bottom on Overview (left to right in the tabs); reorder with ↑/↓ there or **Move left / right** on a tier's tab. A tier matches when one of its keywords appears in the first message as a whole word or phrase, in any case. An optional regular expression (under **Pattern**) is checked after the keywords. The first match wins. |
 | Chats that match no keywords go to | The default tier. It catches everything else, so it has no keywords. |
-| Models in a tier | Up to 10. **Add models** opens a checklist grouped by provider: each provider's default model, then the models you ticked in Settings → Providers (or every current model when you ticked none). Tick several at once; new ones go to the end, unticking removes. Unavailable providers are greyed out with the reason. Each model is one row with its usage, an on/off switch, ↑/↓ and Remove; **Edit** shows its Model, **Thinking** (when the model has levels), Can read images and usage limit. |
+| Models in a tier | Up to 10. **Add models** opens a checklist grouped by provider: each provider's default model, then the models you ticked in Settings → Providers (or every current model when you ticked none). Tick several at once; new ones go to the end, unticking removes. Unavailable providers are greyed out with the reason; disabled ones are hidden unless the tier already uses them. Each model is one row with its usage, an on/off switch, ↑/↓ and Remove; **Edit** shows its Model, **Thinking** (when the model has levels), Can read images and usage limit. |
 | Pick | **In order** (default): a new chat goes to the first model that can start. **Most usage headroom**: it goes to the model whose provider has the lowest usage peak. Models with unknown usage come after those with known room, models over the limit last, and ties keep list order. Either way the rest are fallbacks. |
 | Can read images | When off, the model is skipped for messages with images. If no model in the tier can read images, the message fails before anything is sent, with guidance. |
 | Use this model | Turn a model off without removing it. A tier with no model turned on sends its chats to the default tier. |
@@ -60,8 +60,8 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 - **Fallback only before sending, within the tier.** Models that are missing, disabled, unavailable, over their usage limit, or unable to read an attached image are skipped, and a creation failure moves on to the next model in the same tier. After `send`, a failure is reported and nothing is retried elsewhere.
 - **Route note.** Each new delegate is announced in the chat, for example `Auto → Complex · claude/opus (thinking: High) · matched “review”. Skipped codex/gpt-5.5 (5-hour usage at 93%).`
 - **Composer controls.** An Auto chat has its own Thinking, Permissions and Speed controls, set before the first message or at any time after. Auto translates them for whichever provider the chat runs on, and `/reroute` and a replacement delegate keep them.
-  - **Thinking:** Auto (the default) uses the tier entry's thinking, or Medium when the entry has none. Low, Medium, High or Max overrides the entry. A level the model lacks becomes the nearest lower one, and the route note says so: `(thinking: High, Max not offered)`. Paseo cannot change thinking on a running model, so a change mid-chat restarts the same model with your next message, with a handoff summary.
-  - **Permissions:** Ask (the default), Accept edits, Auto-review, Full access and Plan. A mode the provider lacks falls back to the next safer one, with a note. A change reaches the running model with your next message.
+  - **Thinking:** Auto (the default) uses the tier entry's thinking, or Medium when the entry has none. Low, Medium, High or Max overrides the entry. A level the model lacks becomes the nearest lower one, and the route note says so: `(thinking: High, Max not offered)`. Paseo cannot change thinking on a running model, so a change mid-chat restarts the same model with your next message, with a handoff summary. The note is a warning, because the new chat gets a summary, not the full history; switch back before sending to keep the current one.
+  - **Permissions:** Ask (the default), Accept edits, Auto-review, Full access and Plan. A mode the provider lacks falls back to the next safer one, with a note. A change reaches the running model with your next message. Route notes name the provider's own mode, for example `Plan, which codex runs as “Default” with Plan mode on`.
 
     | Auto | Claude Code | Codex | OpenCode |
     | --- | --- | --- | --- |
@@ -72,12 +72,16 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
     | Plan | Plan Mode | Default Permissions + Plan | Plan |
 
     Auto picks the column from the mode IDs a provider reports, so a provider that names its modes like one of these gets the same table. Any other provider keeps its default mode for Ask and gets Plan only if it has a mode called `plan`.
-  - **Speed:** Normal (the default), Flex or Fast. Only Codex has a speed setting, and the change applies at once; other providers ignore it.
+  - **Speed:** Normal (the default), Flex or Fast. Only Codex has a speed setting, and the change applies at once; other providers ignore it, and the chat says so.
   - **Chats from before v0.4** show the closest values to what their model runs with, and nothing changes until you pick one.
-- **Usage on a running chat.** A chat whose model goes over its limit stays on it. Auto warns once per usage window and suggests `/reroute`.
+- **Usage on a running chat.** A chat whose model goes over its limit stays on it. Auto warns once per usage window and suggests `/reroute`. A chat whose provider was disabled keeps its running delegate and warns once.
+- **Tier suggestions.** When a later message matches a different tier's keywords, Auto suggests `/reroute <tier>` once per tier. The chat does not move on its own.
+- **Steering and commands.** A message sent while the delegate works joins its running turn. Once a chat has a model, that model's own slash commands are listed beside `/reroute` and run on it.
+- **Turn details.** Each finished turn shows the model and tier it ran on, the delegate's own metrics, and its token usage.
 - **Relayed output.** Assistant text, reasoning, tool calls, todos, errors and notifications from the delegate appear in the Auto chat. Its permission requests appear on Auto and the answer goes back to the delegate.
-- **`/reroute [tier | provider/model] [instructions]`.** Starts a new delegate with a `<chat-history-summary>` text attachment. With a tier name, Auto uses that tier. With a target, Auto uses exactly that. With neither, Auto moves to the next model in the chat's tier (in a most-headroom tier, the one with the most headroom other than the current), then to the default tier.
-- **Lost delegate.** If the delegate was archived or deleted, the next message starts a new one in the same tier with a handoff summary.
+- **`/reroute [tier | provider/model] [instructions]`.** Starts a new delegate with a `<chat-history-summary>` text attachment. With a tier name, Auto uses that tier. With a target, Auto uses exactly that. With neither, Auto moves to the next model in the chat's tier (in a most-headroom tier, the one with the most headroom other than the current), then to the default tier. A lone word that names no tier or provider is read as instructions, with a note listing the tier names. Once the new delegate has the message, the old one is archived; its chat stays readable under archived agents.
+- **Lost delegate.** If the delegate was archived or deleted, the next message starts a new one in the same tier with a handoff summary, or in the default tier if the chat's tier was removed. Summaries keep the chat's first request and what each tool acted on.
+- **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. Routing and control changes in one chat run one at a time.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
 Auto does not classify prompts with a model, weigh providers against each other, escalate a chat between tiers, or retry a sent message. Routing is keyword-based and predictable.
@@ -100,7 +104,7 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
-node test/e2e/cli.test.mjs "$prefix"     # 28 scenarios, fixture providers, no credentials
+node test/e2e/cli.test.mjs "$prefix"     # 29 scenarios, fixture providers, no credentials
 node test/e2e/ui.test.mjs "$prefix"      # 9 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/installed.mjs "$prefix"    # 8 scenarios on your running daemon with the plugin installed; real usage

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { Pressable, Switch, Text, TextInput, View } from "react-native";
 import { usePaseo, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
   Modal,
@@ -30,7 +30,9 @@ import {
   type UsageMap,
 } from "../shared/catalog";
 import { defaultTier, isUnconfigured, parseKeywords, planRoute, type RoutePlan } from "../shared/routing";
+import { AUTO_THINKING_FALLBACK } from "../shared/controls";
 import {
+  isRiskyPattern,
   MAX_ENTRIES,
   MAX_TIERS,
   routingSettings,
@@ -105,8 +107,10 @@ function useCatalog() {
 }
 
 /** A small text button for rows that need more than one action. */
-function Button({ label, onPress, disabled, theme, testID, tone }: {
+function Button({ label, a11y, onPress, disabled, theme, testID, tone }: {
   label: string;
+  /** What a screen reader says, when the visible label is a symbol such as ↑. */
+  a11y?: string;
   onPress(): void;
   disabled?: boolean;
   theme: Theme;
@@ -116,7 +120,7 @@ function Button({ label, onPress, disabled, theme, testID, tone }: {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={a11y ?? label}
       disabled={disabled}
       onPress={onPress}
       testID={testID}
@@ -144,9 +148,10 @@ interface EditorProps {
   providers: ProviderMap | null;
   usage: UsageMap | null;
   catalogError: string | null;
+  compact: boolean;
 }
 
-function RoutingEditor({ settings, theme, providers, usage, catalogError }: EditorProps) {
+function RoutingEditor({ settings, theme, providers, usage, catalogError, compact }: EditorProps) {
   const [values, setValues] = useState(settings.values);
   // Bumped to remount uncontrolled text inputs when values change from outside them.
   const [generation, setGeneration] = useState(0);
@@ -191,7 +196,20 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError }: Edit
     setGeneration((value) => value + 1);
   }, [settings.revision, settings.values, pending]);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
+  // Leaving the screen while a typed change waits saves it now rather than dropping it.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  useEffect(
+    () => () => {
+      if (!timer.current) return;
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      const next = latest.current;
+      if (errorsOf(next).size > 0) return;
+      void settingsRef.current.save(RoutingValuesSchema.parse(next), settingsRef.current.revision);
+    },
+    [],
+  );
 
   const change = useCallback((update: (current: RoutingValues) => RoutingValues, typed = false) => {
     const next = update(latest.current);
@@ -277,7 +295,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError }: Edit
     setTab(id);
   };
   const moveTier = (index: number, by: -1 | 1) => change((current) => ({ ...current, tiers: move(current.tiers, index, by) }));
-  const shared = { values, errors, theme, providers, usage, change, changeTier, changeEntry, moveTier };
+  const shared = { values, errors, theme, providers, usage, change, changeTier, changeEntry, moveTier, compact };
 
   return (
     <View key={generation} style={{ gap: 20 }} testID="auto-router-settings">
@@ -341,9 +359,9 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError }: Edit
                     testID={`auto-router-overview-tier-${index}`}
                   >
                     <Buttons>
-                      <Button label="↑" theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`auto-router-overview-tier-${index}-up`} />
-                      <Button label="↓" theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`auto-router-overview-tier-${index}-down`} />
-                      <Button label="Open" theme={theme} onPress={() => setTab(tier.id)} testID={`auto-router-overview-tier-${index}-open`} />
+                      <Button label="↑" a11y={`Move ${tier.name} up`} theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`auto-router-overview-tier-${index}-up`} />
+                      <Button label="↓" a11y={`Move ${tier.name} down`} theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`auto-router-overview-tier-${index}-down`} />
+                      <Button label="Open" a11y={`Open ${tier.name}`} theme={theme} onPress={() => setTab(tier.id)} testID={`auto-router-overview-tier-${index}-open`} />
                     </Buttons>
                   </SettingsRow>
                 );
@@ -504,6 +522,8 @@ interface SharedProps {
   changeTier(tierId: string, patch: (tier: Tier) => Partial<Tier>, typed?: boolean): void;
   changeEntry(tierId: string, entryId: string, patch: Partial<Entry>): void;
   moveTier(index: number, by: -1 | 1): void;
+  /** Phones and narrow windows: row actions move into the row's edit panel. */
+  compact: boolean;
 }
 
 interface TierTabProps extends SharedProps {
@@ -518,6 +538,12 @@ function TierTab(props: TierTabProps) {
   const { tier, index, values, errors, theme, providers, patternOpen, onTogglePattern, change, changeTier, moveTier, onRemoved } = props;
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  useEffect(() => {
+    if (!confirmRemove) return;
+    const done = setTimeout(() => setConfirmRemove(false), 6000);
+    return () => clearTimeout(done);
+  }, [confirmRemove]);
   const isDefault = tier.id === values.defaultTierId;
   const id = `auto-router-tier-${index}`;
   const path = `tiers.${index}`;
@@ -565,6 +591,11 @@ function TierTab(props: TierTabProps) {
               label="Regular expression"
               placeholder={"\\b(plan|review)\\b"}
               initialValue={tier.pattern}
+              hint={
+                tier.pattern && isRiskyPattern(tier.pattern)
+                  ? "This pattern repeats a repeated group, which can take very long on some messages, so Auto skips it. Simplify it, for example (ab)+ instead of (a+)+."
+                  : undefined
+              }
               onChangeText={(pattern) => changeTier(tier.id, () => ({ pattern }), true)}
               error={errors.get(`${path}.pattern`)}
               testID={`${id}-pattern`}
@@ -590,11 +621,15 @@ function TierTab(props: TierTabProps) {
               <Button label="Move left" theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`${id}-left`} />
               <Button label="Move right" theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`${id}-right`} />
               <Button
-                label="Remove tier"
+                label={confirmRemove ? `Remove ${tier.name} and its ${tier.entries.length} model${tier.entries.length === 1 ? "" : "s"}?` : "Remove tier"}
                 tone="danger"
                 theme={theme}
                 disabled={isDefault || values.tiers.length === 1}
                 onPress={() => {
+                  if (!confirmRemove && tier.entries.length > 0) {
+                    setConfirmRemove(true);
+                    return;
+                  }
                   onRemoved();
                   change((current) => ({ ...current, tiers: current.tiers.filter((candidate) => candidate.id !== tier.id) }));
                 }}
@@ -639,7 +674,7 @@ function TierTab(props: TierTabProps) {
   );
 }
 
-function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, usage, changeTier, changeEntry, editing, onToggleEdit }: TierTabProps & {
+function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, usage, changeTier, changeEntry, editing, onToggleEdit, compact }: TierTabProps & {
   entry: Entry;
   entryIndex: number;
   editing: boolean;
@@ -662,6 +697,21 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
   ].filter(Boolean);
   const last = tier.entries.length - 1;
   const position = entryIndex === 0 ? "Main" : String(entryIndex + 1);
+  const name = describeEntry(entry, providers);
+  const order = (
+    <>
+      <Button label="↑" a11y={`Move ${name} up`} theme={theme} disabled={entryIndex === 0} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, -1) }))} testID={`${id}-up`} />
+      <Button label="↓" a11y={`Move ${name} down`} theme={theme} disabled={entryIndex === last} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, 1) }))} testID={`${id}-down`} />
+      <Button
+        label="Remove"
+        a11y={`Remove ${name}`}
+        tone="danger"
+        theme={theme}
+        onPress={() => changeTier(tier.id, (current) => ({ entries: current.entries.filter((candidate) => candidate.id !== entry.id) }))}
+        testID={`${id}-remove`}
+      />
+    </>
+  );
 
   return (
     <>
@@ -683,20 +733,17 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
             // react-native-web colours the "on" thumb separately.
             {...({ activeThumbColor: "#ffffff" } as object)}
           />
-          <Button label={editing ? "Done" : "Edit"} theme={theme} onPress={onToggleEdit} testID={`${id}-edit`} />
-          <Button label="↑" theme={theme} disabled={entryIndex === 0} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, -1) }))} testID={`${id}-up`} />
-          <Button label="↓" theme={theme} disabled={entryIndex === last} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, 1) }))} testID={`${id}-down`} />
-          <Button
-            label="Remove"
-            tone="danger"
-            theme={theme}
-            onPress={() => changeTier(tier.id, (current) => ({ entries: current.entries.filter((candidate) => candidate.id !== entry.id) }))}
-            testID={`${id}-remove`}
-          />
+          <Button label={editing ? "Done" : "Edit"} a11y={editing ? `Done editing ${name}` : `Edit ${name}`} theme={theme} onPress={onToggleEdit} testID={`${id}-edit`} />
+          {compact ? null : order}
         </Buttons>
       </SettingsRow>
       {editing ? (
-        <View style={{ paddingLeft: 16 }}>
+        <View style={{ paddingLeft: compact ? 0 : 16 }}>
+          {compact ? (
+            <SettingsRow label="Order">
+              <Buttons>{order}</Buttons>
+            </SettingsRow>
+          ) : null}
           <SettingsSelect
             label="Model"
             value={entry.model}
@@ -707,8 +754,9 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
           {thinking.length > 0 ? (
             <SettingsSelect
               label="Thinking"
+              hint="Default uses Medium, or the nearest lower level this model has. A chat's own Thinking control overrides it."
               value={entry.thinking}
-              options={[{ label: "Model default", value: "" }, ...thinking.map((option) => ({ label: option.label ?? option.id, value: option.id }))]}
+              options={[{ label: `Default (${thinkingLabel(thinking, AUTO_THINKING_FALLBACK)})`, value: "" }, ...thinking.map((option) => ({ label: option.label ?? option.id, value: option.id }))]}
               onValueChange={(value) => changeEntry(tier.id, entry.id, { thinking: value })}
               testID={`${id}-thinking`}
             />
@@ -736,6 +784,11 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
   );
 }
 
+/** The model's name for a thinking level, e.g. "Medium". */
+function thinkingLabel(options: ReadonlyArray<{ id: string; label?: string }>, id: string): string {
+  return options.find((option) => option.id === id)?.label ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+
 const pickKey = (provider: string, model: string) => `auto-router-pick-${provider}-${model || "default"}`;
 
 /** A checklist of every provider's models; ticking adds to the end of the tier, unticking removes. */
@@ -747,7 +800,10 @@ function ModelPicker({ open, onClose, tier, theme, providers, changeTier }: {
   providers: ProviderMap | null;
   changeTier: SharedProps["changeTier"];
 }) {
-  const groups = [...(providers?.values() ?? [])];
+  // Disabled providers are left out unless this tier already uses them, so their models can be unticked.
+  const all = [...(providers?.values() ?? [])];
+  const groups = all.filter((provider) => provider.enabled !== false || tier.entries.some((entry) => entry.provider === provider.provider));
+  const hidden = all.length - groups.length;
   const full = tier.entries.length >= MAX_ENTRIES;
   const toggle = (provider: string, model: string, ticked: boolean) =>
     changeTier(tier.id, (current) => ({
@@ -762,7 +818,7 @@ function ModelPicker({ open, onClose, tier, theme, providers, changeTier }: {
       <Modal.Content>
         <View testID="auto-router-picker" style={{ gap: 18 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-            {`${tier.entries.length} of ${MAX_ENTRIES} chosen. New picks go to the end of the list. Lists show the models you selected in Settings → Providers, or every current model when you selected none.`}
+            {`${tier.entries.length} of ${MAX_ENTRIES} chosen. New picks go to the end of the list. Lists show the models you selected in Settings → Providers, or every current model when you selected none.${hidden ? ` ${hidden} disabled provider${hidden === 1 ? " is" : "s are"} hidden; enable it in Settings → Providers to use it.` : ""}`}
           </Text>
           {groups.map((provider) => {
             const problem = providerProblem(providers, provider.provider);
@@ -842,7 +898,27 @@ function Preview({ values, providers, usage, theme }: { values: RoutingValues; p
   return (
     <SettingsSection title="Try it" info="Uses the same rules as new chats, with current provider status and usage.">
       <SettingsCard>
-        <SettingsInput label="Message" placeholder="Review the payment flow" onChangeText={setMessage} testID="auto-router-preview-input" />
+        <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 6 }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>Message</Text>
+          <TextInput
+            multiline
+            accessibilityLabel="Message to try"
+            placeholder="Review the payment flow"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            onChangeText={setMessage}
+            testID="auto-router-preview-input"
+            style={{
+              minHeight: 64,
+              color: theme.colors.foreground,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              borderRadius: 6,
+              padding: 8,
+              fontSize: 14,
+              textAlignVertical: "top",
+            }}
+          />
+        </View>
         <SettingsSwitch label="With an image" value={hasImages} onValueChange={setHasImages} testID="auto-router-preview-images" />
         <SettingsRow label="Auto would use" testID="auto-router-preview-result">
           <View style={{ gap: 2 }}>
@@ -858,8 +934,9 @@ function Preview({ values, providers, usage, theme }: { values: RoutingValues; p
   );
 }
 
-export function RoutingSettings({ theme }: PluginSurfaceProps) {
+export function RoutingSettings({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(routingSettings);
+  const [confirmReset, setConfirmReset] = useState(false);
   const { providers, usage, loadError } = useCatalog();
   const style = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") return <Text style={style}>Loading settings…</Text>;
@@ -869,10 +946,15 @@ export function RoutingSettings({ theme }: PluginSurfaceProps) {
         <Text style={style}>{settings.error}</Text>
         <SettingsAction label="Try again" actionLabel="Reload" onPress={settings.reload} />
         {settings.status === "invalid" ? (
-          <SettingsAction label="Restore default settings" actionLabel="Reset" onPress={settings.reset} />
+          <SettingsAction
+            label={confirmReset ? "Replace the saved settings with the defaults?" : "Restore default settings"}
+            hint={confirmReset ? "Your tiers and models are lost. Press again to confirm." : undefined}
+            actionLabel={confirmReset ? "Confirm reset" : "Reset"}
+            onPress={() => (confirmReset ? void settings.reset() : setConfirmReset(true))}
+          />
         ) : null}
       </SettingsSection>
     );
   }
-  return <RoutingEditor settings={settings} theme={theme} providers={providers} usage={usage} catalogError={loadError} />;
+  return <RoutingEditor settings={settings} theme={theme} providers={providers} usage={usage} catalogError={loadError} compact={layout?.compact ?? false} />;
 }

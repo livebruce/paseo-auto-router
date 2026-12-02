@@ -73,7 +73,8 @@ interface Active {
  * which native session answered. Markers in the prompt choose behavior:
  * `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
  * `[two-messages]` answers with two assistant messages. `fixture-broken` never opens. The reasoning
- * row names the thinking level the session opened with.
+ * row names the thinking level the session opened with. It offers a `/tidy` command, takes a
+ * message mid-turn as a steer, and reports usage and a metric when a turn completes.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
   const profile = profileOf(id);
@@ -85,6 +86,9 @@ export function createFixtureProvider(id: string): ProviderRegistration {
       const capabilities = negotiateProviderCapabilities(request.capabilities, [
         "prompt.message",
         "prompt.image",
+        "prompt.command",
+        "prompt.steer",
+        "session.metrics",
         "session.persistence",
         "session.configure",
         "permission",
@@ -100,7 +104,9 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         if (session?.active !== active) return;
         session.active = undefined;
         active.timers.forEach(clearTimeout);
-        emit({ type: "session.turn", sessionId, turnId: active.id, state, ...(message ? { error: { message } } : {}) });
+        if (state === "completed") emit({ type: "session.usage", sessionId, turnId: active.id, usage: { inputTokens: 12, outputTokens: 7 } });
+        const metrics = state === "completed" && capabilities.includes("session.metrics") ? { metrics: [{ label: "Fixture", value: id }] } : {};
+        emit({ type: "session.turn", sessionId, turnId: active.id, state, ...(message ? { error: { message } } : {}), ...metrics });
       }
 
       function open(input: Input<"session.open">) {
@@ -121,6 +127,9 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         sessions.set(input.sessionId, session);
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
         publishConfig(input.sessionId, session);
+        if (capabilities.includes("prompt.command")) {
+          emit({ type: "session.commands", sessionId: input.sessionId, commands: [{ name: "tidy", description: "Tidy the fixture's notes", argumentHint: "[what]" }] });
+        }
         emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
       }
 
@@ -159,6 +168,29 @@ export function createFixtureProvider(id: string): ProviderRegistration {
       function prompt(input: Input<"session.prompt">) {
         const { sessionId, prompt: message } = input;
         const session = sessions.get(sessionId);
+        // A steer joins the running turn: it is shown and answered within that turn.
+        if (session?.active && message.delivery === "steer" && message.input.type === "message") {
+          const steered = message.input.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n").trim();
+          const active = session.active;
+          item(sessionId, { id: `user:${message.clientMessageId}`, type: "user_message", text: steered, clientMessageId: message.clientMessageId });
+          item(sessionId, { id: `steer:${message.clientMessageId}`, type: "assistant_message", text: `${id} ${session.key} steered: ${steered}` });
+          emit({ type: "session.prompt_result", sessionId, clientMessageId: message.clientMessageId, result: { type: "steer", turnId: active.id } });
+          return;
+        }
+        if (session && !session.active && message.input.type === "command") {
+          const command = `/${message.input.name} ${message.input.arguments}`.trim();
+          const active: Active = { id: message.clientMessageId, timers: [] };
+          session.active = active;
+          emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
+          emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
+          active.timers.push(
+            setTimeout(() => {
+              item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: `${id} ${session.key} ran ${command}` });
+              finish(sessionId, active, "completed");
+            }, 80),
+          );
+          return;
+        }
         if (!session || session.active || message.input.type !== "message") {
           emit({ type: "session.prompt_result", sessionId, clientMessageId: message.clientMessageId, result: { type: "failed", error: { message: "Fixture accepts one message turn at a time" } } });
           return;
@@ -180,9 +212,9 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         const later = (ms: number, step: () => void) => active.timers.push(setTimeout(step, ms));
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
         item(sessionId, { id: `config:${active.id}`, type: "reasoning", text: `Running in ${session.mode} mode with options ${JSON.stringify(session.options)}.` });
-        item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looking around" } });
+        item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "shell", command: "ls fixtures" } });
         const stream = () => {
-          item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "completed", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looked around" } });
+          item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "completed", error: null, detail: { type: "shell", command: "ls fixtures", output: "notes.md", exitCode: 0 } });
           // Growing snapshots under one ID: Paseo turns these into deltas.
           const parts = [reply.slice(0, 12), reply.slice(0, 30), reply];
           parts.forEach((snapshot, index) =>

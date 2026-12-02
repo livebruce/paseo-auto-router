@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modeFromNative, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
+import { modeFromNative, nativeModeLabel, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
 
 const claude = { modes: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"], defaultModeId: "default" };
 const codex = { modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto" };
@@ -97,5 +97,15 @@ describe("thinkingFromNative", () => {
     expect(thinkingFromNative("high", "high")).toBe("auto");
     expect(thinkingFromNative("low", "high")).toBe("low");
     expect(thinkingFromNative("ultra", "")).toBe("auto");
+  });
+});
+
+describe("nativeModeLabel", () => {
+  it("names the provider's mode and the toggles Auto set", () => {
+    const modes = [{ id: "auto", label: "Default" }, { id: "full-access", label: "Full access" }];
+    expect(nativeModeLabel(translateMode("plan", codex), modes)).toBe("“Default” with Plan mode on");
+    expect(nativeModeLabel(translateMode("full-access", codex), modes)).toBe("“Full access”");
+    expect(nativeModeLabel(translateMode("full-access", opencode), [{ id: "build" }])).toBe("“build” with Auto-accept on");
+    expect(nativeModeLabel(translateMode("ask", { modes: [] }), [])).toBe("");
   });
 });

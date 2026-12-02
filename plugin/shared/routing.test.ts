@@ -14,7 +14,7 @@ import {
   planRoute,
   routeNote,
 } from "./routing";
-import { DEFAULT_TIERS, migrate, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
+import { DEFAULT_TIERS, isRiskyPattern, migrate, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
 
 let next = 0;
 const entry = (provider: string, model = "", extra: Partial<Entry> = {}): Entry => ({
@@ -201,7 +201,7 @@ describe("reroute", () => {
     expect(parseReroute("complex  Review it\nthen fix", values, known)).toMatchObject({ tier: { id: "complex" }, instructions: "Review it\nthen fix" });
     expect(parseReroute("claude/opus go", values, known)).toEqual({ target: "claude/opus", instructions: "go" });
     expect(parseReroute("review the plan", values, known)).toEqual({ instructions: "review the plan" });
-    expect(parseReroute("auto-router/auto x", values, new Set(["auto-router"]))).toEqual({ instructions: "auto-router/auto x" });
+    expect(parseReroute("auto-router/auto x", values, new Set(["auto-router"]))).toEqual({ instructions: "auto-router/auto x", unrecognized: "auto-router/auto" });
     expect(parseReroute("  ", values, known)).toEqual({ instructions: "" });
   });
 
@@ -224,6 +224,42 @@ describe("reroute", () => {
   it("goes exactly where an explicit target says", () => {
     expect(planExplicit("codex/gpt-5.5", none)).toMatchObject({ candidates: [{ target: "codex/gpt-5.5" }], reason: "chosen with /reroute" });
     expect(planExplicit("pi", { hasImages: false, providers: providerMap([]) }).error).toMatch(/provider not found/);
+  });
+});
+
+describe("close calls and reroute mistakes", () => {
+  it("names later tiers that also matched", () => {
+    const both = RoutingValuesSchema.parse({ ...values, tiers: [values.tiers[0], values.tiers[1], values.tiers[2]] });
+    expect(matchTier(both, "Plan the typo fix").alsoMatched.map((tier) => tier.name)).toEqual(["Complex"]);
+    expect(planRoute(both, "Plan the typo fix", none).notes[0]).toBe("Also matched Complex; /reroute complex moves the chat there.");
+  });
+
+  it("runs a custom pattern on the start of a long message only", () => {
+    const slow = RoutingValuesSchema.parse({ tiers: [{ id: "a", name: "A", pattern: "^(a+)+b", entries: [entry("codex")] }, { id: "b", name: "B", entries: [entry("claude")] }], defaultTierId: "b" });
+    const started = Date.now();
+    expect(matchTier(slow, "a".repeat(5_000)).tier.name).toBe("B");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    const late = RoutingValuesSchema.parse({ tiers: [{ id: "a", name: "A", pattern: "deploy", entries: [entry("codex")] }, { id: "b", name: "B", entries: [entry("claude")] }], defaultTierId: "b" });
+    expect(matchTier(late, `${"x ".repeat(3_000)}deploy`).tier.name).toBe("B");
+  });
+
+  it("spots repeats inside repeated groups", () => {
+    for (const risky of ["(a+)+", "(\\w*,)*x", "((ab)*)+", "(x{2,})*"]) expect(isRiskyPattern(risky), risky).toBe(true);
+    for (const fine of ["\\bplan\\b", "(?:plan|review)s?", "[a+]+", "\\(a+\\)+", "(ab)+", "docs?"]) expect(isRiskyPattern(fine), fine).toBe(false);
+  });
+
+  it("flags a lone word or target that names nothing", () => {
+    const known = new Set(["codex", "claude"]);
+    expect(parseReroute("complx", values, known)).toEqual({ instructions: "complx", unrecognized: "complx" });
+    expect(parseReroute("gemini/pro fix it", values, known)).toEqual({ instructions: "gemini/pro fix it", unrecognized: "gemini/pro" });
+    expect(parseReroute("keep going with the tests", values, known)).toEqual({ instructions: "keep going with the tests" });
+  });
+
+  it("refuses a reroute that could only restart the same model", () => {
+    const single = RoutingValuesSchema.parse({ tiers: [{ id: "a", name: "Solo", entries: [entry("codex", "gpt")] }], defaultTierId: "a" });
+    const plan = planNext(single, { target: "codex/gpt", tierId: "a", entryId: single.tiers[0]!.entries[0]!.id }, none);
+    expect(plan.candidates).toEqual([]);
+    expect(plan.error).toMatch(/already runs on codex\/gpt\. Solo has no other model that can start now/);
   });
 });
 
@@ -253,9 +289,10 @@ describe("models", () => {
 });
 
 describe("settings", () => {
-  it("defaults to Simple, Medium and Complex with Medium as the default tier", () => {
+  it("defaults to Complex, Medium and Simple, Complex matched first, with Medium as the default tier", () => {
     const defaults = RoutingValuesSchema.parse({});
-    expect(defaults.tiers.map((tier) => tier.name)).toEqual(["Simple", "Medium", "Complex"]);
+    expect(defaults.tiers.map((tier) => tier.name)).toEqual(["Complex", "Medium", "Simple"]);
+    expect(matchTier(defaults, "Refactor this and fix the typo").tier.name).toBe("Complex");
     expect(defaults.defaultTierId).toBe("medium");
     expect(defaults.tiers).toEqual(DEFAULT_TIERS);
   });
@@ -306,6 +343,22 @@ describe("settings", () => {
     const tier = (count: number) => ({ tiers: [{ id: "a", name: "A", entries: Array.from({ length: count }, () => entry("codex")) }], defaultTierId: "a" });
     expect(RoutingValuesSchema.safeParse(tier(10)).success).toBe(true);
     expect(RoutingValuesSchema.safeParse(tier(11)).success).toBe(false);
+  });
+
+  it("migrates v0.1 rules with blank or clashing labels, broken patterns and unusable targets", () => {
+    const migrated = migrateV1({
+      rules: [
+        { id: "a", label: "", pattern: "plan", target: "claude/opus" },
+        { id: "b", label: "Default", pattern: "docs", target: "codex/gpt" },
+        { id: "c", label: "Broken", pattern: "(", target: "claude/sonnet" },
+        { id: "d", label: "Loop", pattern: "x", target: "auto-router/auto" },
+      ],
+      defaultTarget: "auto-router/auto",
+      fallbacks: ["codex/gpt", "nonsense target"],
+    });
+    expect(migrated.tiers.map((tier) => tier.name)).toEqual(["claude/opus", "Default 2", "Default"]);
+    expect(migrated.tiers.at(-1)!.entries.map((e) => `${e.provider}/${e.model}`)).toEqual(["codex/gpt"]);
+    expect(migrateV1({ rules: "not a list" }).tiers).toHaveLength(3);
   });
 
   it("migrates empty v0.1 settings to an unconfigured default tier", () => {

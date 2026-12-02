@@ -8,7 +8,7 @@ import {
   type QuotaState,
   type UsageMap,
 } from "./catalog";
-import { AUTO_PROVIDER_ID, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
+import { AUTO_PROVIDER_ID, isRiskyPattern, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
 
 export interface Candidate {
   /** `provider/model`, or the bare provider for its default model. */
@@ -74,15 +74,38 @@ export function parseKeywords(text: string): string[] {
   return [...new Set(text.split(",").map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
 }
 
-/** The first tier in display order whose keywords or pattern match; otherwise the default tier. */
-export function matchTier(values: RoutingValues, text: string): { tier: Tier; reason: string } {
-  for (const tier of values.tiers) {
-    if (tier.id === values.defaultTierId) continue;
-    const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
-    if (keyword) return { tier, reason: `matched “${keyword}”` };
-    if (tier.pattern && new RegExp(tier.pattern, "i").test(text)) return { tier, reason: "matched its pattern" };
-  }
-  return { tier: defaultTier(values), reason: "no keywords matched" };
+/**
+ * A custom pattern runs on at most this much of the message. A pattern with nested repeats can
+ * take very long on a large pasted log, and the start of a message says what it is about.
+ */
+export const PATTERN_TEXT_LIMIT = 4_000;
+
+/** Why a tier matches `text`, or null when it does not. The default tier matches nothing itself. */
+function tierMatch(values: RoutingValues, tier: Tier, text: string): string | null {
+  if (tier.id === values.defaultTierId) return null;
+  const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
+  if (keyword) return `matched “${keyword}”`;
+  if (tier.pattern && !isRiskyPattern(tier.pattern) && new RegExp(tier.pattern, "i").test(text.slice(0, PATTERN_TEXT_LIMIT))) return "matched its pattern";
+  return null;
+}
+
+/**
+ * The first tier in display order whose keywords or pattern match; otherwise the default tier.
+ * `alsoMatched` names later tiers that matched too, so the user can see a close call.
+ */
+export function matchTier(values: RoutingValues, text: string): { tier: Tier; reason: string; alsoMatched: Tier[] } {
+  const matched = values.tiers.flatMap((tier) => {
+    const reason = tierMatch(values, tier, text);
+    return reason ? [{ tier, reason }] : [];
+  });
+  const [first, ...rest] = matched;
+  if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier) };
+  return { tier: defaultTier(values), reason: "no keywords matched", alsoMatched: [] };
+}
+
+/** True when a tier's keywords or pattern match `text`. */
+export function tierMatches(values: RoutingValues, tier: Tier, text: string): boolean {
+  return tierMatch(values, tier, text) !== null;
 }
 
 function candidateOf(entry: Entry, tier: Tier, options: PlanOptions): Candidate {
@@ -174,7 +197,12 @@ function byHeadroom(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; ti
 /** Routes the first message of a chat: picks a tier, then orders that tier's entries. */
 export function planRoute(values: RoutingValues, text: string, options: PlanOptions): RoutePlan {
   const matched = matchTier(values, text);
-  return planTier(values, matched.tier, matched.reason, options);
+  const plan = planTier(values, matched.tier, matched.reason, options);
+  if (matched.alsoMatched.length) {
+    const names = matched.alsoMatched.map((tier) => tier.name).join(", ");
+    plan.notes.unshift(`Also matched ${names}; /reroute ${matched.alsoMatched[0]!.name.toLowerCase()} moves the chat there.`);
+  }
+  return plan;
 }
 
 /** Orders one tier's entries. An empty tier falls through to the default tier. */
@@ -220,9 +248,18 @@ export function planReroute(values: RoutingValues, tier: Tier, current: CurrentR
   return current ? moveCurrentLast(plan, current.target) : plan;
 }
 
+/**
+ * Puts the current target last. When it is the only model that could take the chat, `/reroute`
+ * would restart it on the same model and lose its context for nothing, so the plan says so instead.
+ */
 function moveCurrentLast(plan: RoutePlan, target: string): RoutePlan {
   const rest = plan.candidates.filter((candidate) => candidate.target !== target);
-  if (rest.length === 0 || rest.length === plan.candidates.length) return plan;
+  if (rest.length === plan.candidates.length) return plan;
+  if (rest.length === 0) {
+    const where = plan.tier ? `${plan.tier.name} has no other model that can start now` : "No other model can start now";
+    const skipped = plan.skipped.length ? ` (skipped ${plan.skipped.map((item) => `${item.label}: ${item.reason}`).join("; ")})` : "";
+    return { ...plan, candidates: [], error: `This chat already runs on ${target}. ${where}${skipped}. Add a model to the tier, or name one: /reroute provider/model.` };
+  }
   return { ...plan, candidates: [...rest, ...plan.candidates.filter((candidate) => candidate.target === target)] };
 }
 
@@ -240,6 +277,8 @@ export interface RerouteRequest {
   tier?: Tier;
   target?: string;
   instructions: string;
+  /** A first word that looks like a tier or `provider/model` but names neither, so it was read as instructions. */
+  unrecognized?: string;
 }
 
 /**
@@ -260,7 +299,9 @@ export function parseReroute(args: string, values: RoutingValues, knownProviders
   if (first && TARGET_PATTERN.test(first) && knownProviders.has(providerOf(first)) && providerOf(first) !== AUTO_PROVIDER_ID) {
     return { target: first, instructions: trimmed.slice(first.length).trim() };
   }
-  return { instructions: trimmed };
+  // `complx` alone or `gemini/pro` is most likely a mistyped tier or target, not instructions.
+  const looksLikeName = first.includes("/") ? TARGET_PATTERN.test(first) : trimmed === first && first.length > 0 && first.length <= 30;
+  return { instructions: trimmed, ...(looksLikeName ? { unrecognized: first } : {}) };
 }
 
 /** True when no tier has a model turned on. */

@@ -1,0 +1,400 @@
+import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
+import { describe, expect, it } from "vitest";
+import { RoutingValuesSchema, type RoutingValues } from "../shared/settings";
+import { AGENT_ID_ENV, createAutoProvider } from "./auto-provider";
+import type { PaseoApi } from "./types";
+
+type Listener = (payload: { event: Record<string, unknown> }) => void;
+
+/** A stand-in for one Paseo agent, recording what Auto asks of it. */
+class FakeAgent {
+  listeners = new Set<Listener>();
+  sent: Array<{ text: string; options: Record<string, unknown> }> = [];
+  archived = false;
+  reloads = 0;
+  answers: unknown[] = [];
+  options: Record<string, unknown> = {};
+  activeTurn: { turnId: string } | null = null;
+  lastError: string | null = null;
+  /** Holds `send` until released, to test what happens meanwhile. */
+  sendGate?: Promise<void>;
+  sendError?: Error;
+  constructor(
+    readonly id: string,
+    readonly config: Record<string, unknown> = {},
+  ) {}
+  emit(event: Record<string, unknown>) {
+    for (const listener of this.listeners) listener({ event: { provider: "fake", ...event } });
+  }
+  handle() {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const agent = this;
+    return {
+      id: agent.id,
+      async refresh() {
+        return {
+          agent: {
+            id: agent.id,
+            archivedAt: agent.archived ? "now" : null,
+            activeTurn: agent.activeTurn,
+            lastError: agent.lastError,
+            currentModeId: agent.config.modeId ?? null,
+            thinkingOptionId: agent.config.thinkingOptionId ?? null,
+            options: agent.options,
+          },
+        };
+      },
+      async reload() {
+        agent.reloads++;
+      },
+      async send(text: string, options: Record<string, unknown> = {}) {
+        if (agent.sendGate) await agent.sendGate;
+        if (agent.sendError) throw agent.sendError;
+        agent.sent.push({ text, options });
+      },
+      async setOptions(patch: Record<string, unknown>) {
+        Object.assign(agent.options, patch);
+      },
+      async respondToPermission(answer: unknown) {
+        agent.answers.push(answer);
+      },
+      async commands() {
+        return { agentId: agent.id, commands: [{ name: "compact", description: "Compact the chat", argumentHint: "" }], error: null, requestId: "r" };
+      },
+      async archive() {
+        agent.archived = true;
+        return { archivedAt: "now" };
+      },
+      timeline: {
+        subscribe(listener: Listener) {
+          agent.listeners.add(listener);
+          const stop = () => agent.listeners.delete(listener);
+          return Object.assign(stop, { ready: Promise.resolve() });
+        },
+        async refetch() {
+          return { entries: [{ item: { type: "user_message", text: "First question" } }], hasOlder: false };
+        },
+      },
+    };
+  }
+}
+
+const PROVIDERS = [
+  {
+    provider: "claude",
+    label: "Claude",
+    status: "ready",
+    enabled: true,
+    modes: [{ id: "default" }, { id: "acceptEdits" }, { id: "plan" }, { id: "bypassPermissions" }],
+    defaultModeId: "default",
+    models: [{ id: "opus", isDefault: true, thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }] }],
+  },
+  {
+    provider: "codex",
+    label: "Codex",
+    status: "ready",
+    enabled: true,
+    modes: [{ id: "auto" }, { id: "full-access" }],
+    defaultModeId: "auto",
+    models: [{ id: "gpt", isDefault: true, thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }] }],
+  },
+];
+
+const VALUES = RoutingValuesSchema.parse({
+  tiers: [
+    { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus", thinking: "high" }] },
+    { id: "medium", name: "Medium", entries: [{ id: "m1", provider: "codex", model: "gpt" }, { id: "m2", provider: "claude", model: "opus" }] },
+  ],
+  defaultTierId: "medium",
+});
+
+async function setup({ values = VALUES, create }: { values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void> } = {}) {
+  const agents = new Map<string, FakeAgent>();
+  const created: FakeAgent[] = [];
+  agents.set("auto-1", new FakeAgent("auto-1"));
+  let count = 0;
+  const api = {
+    agents: {
+      ref: (id: string) => {
+        const agent = agents.get(id);
+        if (!agent) throw new Error(`unknown agent ${id}`);
+        return agent.handle();
+      },
+      async create(input: { config: Record<string, unknown> }) {
+        const agent = new FakeAgent(`d${++count}`, input.config);
+        agents.set(agent.id, agent);
+        created.push(agent);
+        await create?.(agent);
+        return agent.handle();
+      },
+    },
+    providers: {
+      snapshot: async () => ({ entries: PROVIDERS }),
+      listUsage: async () => ({ providers: [] }),
+      listModels: async () => ({ models: [] }),
+    },
+  } as unknown as PaseoApi;
+  const provider = createAutoProvider({ host: () => api, readSettings: async () => values });
+  const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  const send = (input: Record<string, unknown>) => connection.send(input as unknown as ProviderInput);
+  let requests = 0;
+  const open = async (persistence?: unknown) => {
+    await send({
+      type: "session.open",
+      requestId: `open-${++requests}`,
+      sessionId: "s1",
+      config: { cwd: "/tmp/x", env: { [AGENT_ID_ENV]: "auto-1" }, persist: true },
+      ...(persistence ? { persistence: { version: 1, data: persistence } } : {}),
+    });
+    await until(() => events.some((event) => event.type === "session.ready"));
+  };
+  const prompt = (id: string, text: string, extra: Record<string, unknown> = {}) =>
+    send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] }, ...extra } });
+  const command = (id: string, name: string, args = "") =>
+    send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: id, delivery: "auto", input: { type: "command", name, arguments: args } } });
+  const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
+  const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
+  const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
+  return { agents, created, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+}
+
+async function until(check: () => boolean, label = "condition") {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await new Promise((done) => setTimeout(done, 2));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((done) => (release = done));
+  return { promise, release };
+}
+
+describe("Auto provider", () => {
+  it("routes, relays the reply, and ends the turn with the delegate's usage and Auto's metrics", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Plan the migration");
+    await until(() => t.created[0]?.sent.length === 1, "send");
+    const delegate = t.created[0]!;
+    expect(delegate.config).toMatchObject({ provider: "claude/opus", modeId: "default", thinkingOptionId: "high" });
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.emit({ type: "timeline", item: { type: "assistant_message", text: "Done" } });
+    delegate.emit({ type: "turn_completed", turnId: "t1", usage: { inputTokens: 10, outputTokens: 5, bogus: 1 }, metrics: [{ label: "Cost", value: "$0.01" }] });
+    expect(t.turnState("m1")).toEqual(["started", "completed"]);
+    const done = t.events.find((event) => event.type === "session.turn" && event.state === "completed") as { metrics?: unknown };
+    expect(done.metrics).toEqual([
+      { label: "Model", value: "claude/opus (thinking: high)" },
+      { label: "Tier", value: "Complex" },
+      { label: "Cost", value: "$0.01" },
+    ]);
+    expect(t.events.find((event) => event.type === "session.usage")).toMatchObject({ turnId: "m1", usage: { inputTokens: 10, outputTokens: 5 } });
+    expect(t.notes()[0]).toMatch(/^Auto → Complex · claude\/opus/);
+    expect(t.persisted()?.persistence.data.binding).toMatchObject({ delegateId: "d1", tierId: "complex" });
+    await until(() => t.events.some((event) => event.type === "session.commands" && event.commands.some((item) => item.name === "compact")), "delegate commands");
+  });
+
+  it("leaves the chat unbound and archives the new delegate when Stop comes while it starts", async () => {
+    const hold = gate();
+    const t = await setup({ create: () => hold.promise });
+    await t.open();
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created.length === 1, "create to begin");
+    await t.send({ type: "session.interrupt", sessionId: "s1", requestId: t.nextId() });
+    await until(() => t.turnState("m1").includes("canceled"));
+    hold.release();
+    await until(() => t.created[0]?.archived === true, "archive");
+    expect(t.created[0]!.sent).toEqual([]);
+    expect(t.persisted()?.persistence.data.binding).toBeUndefined();
+    expect(t.notes().some((message) => message.startsWith("Auto →"))).toBe(false);
+
+    // The next message routes afresh rather than reusing the stopped turn's delegate.
+    await t.prompt("m2", "Plan again");
+    await until(() => t.created[1]?.sent.length === 1, "second send");
+    expect(t.persisted()?.persistence.data.binding.delegateId).toBe("d2");
+  });
+
+  it("holds a control change until a starting turn has its model, then applies it there", async () => {
+    const hold = gate();
+    const t = await setup({ create: () => hold.promise });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.turnState("m1").length === 1);
+    await t.send({ type: "session.configure", sessionId: "s1", requestId: "cfg", changes: { providerOptions: { speed: "fast" } } });
+    await new Promise((done) => setTimeout(done, 10));
+    expect(t.events.some((event) => event.type === "request.completed" && event.requestId === "cfg")).toBe(false);
+    hold.release();
+    await until(() => t.events.some((event) => event.type === "request.completed" && event.requestId === "cfg"), "configure");
+    // Codex was routed with Normal, and the later Fast reached it as its service tier.
+    expect(t.created[0]!.config).toMatchObject({ provider: "codex/gpt", options: { service_tier: "default" } });
+    expect(t.created[0]!.options).toMatchObject({ service_tier: "priority" });
+  });
+
+  it("will not let Paseo stop the runtime while a turn is routing", async () => {
+    const hold = gate();
+    const t = await setup({ create: () => hold.promise });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await t.send({ type: "session.can_stop_runtime", sessionId: "s1", requestId: "can" });
+    await until(() => t.events.some((event) => event.type === "session.can_stop_runtime"));
+    expect(t.events.find((event) => event.type === "session.can_stop_runtime")).toMatchObject({ canStop: false });
+    hold.release();
+  });
+
+  it("ignores the end of a turn the delegate was already running and waits for its own", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.emit({ type: "turn_completed", turnId: "t1" });
+    delegate.activeTurn = { turnId: "old" };
+    await t.prompt("m2", "Again");
+    await until(() => delegate.sent.length === 2);
+    delegate.emit({ type: "turn_completed", turnId: "old" });
+    delegate.emit({ type: "turn_failed", turnId: "old", error: "old failure" });
+    expect(t.turnState("m2")).toEqual(["started"]);
+    delegate.emit({ type: "turn_started", turnId: "t2" });
+    delegate.emit({ type: "turn_completed", turnId: "t2" });
+    expect(t.turnState("m2")).toEqual(["started", "completed"]);
+  });
+
+  it("finishes the turn after a reconnect when the delegate already stopped", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "subscription_restored" });
+    await until(() => t.turnState("m1").includes("completed"), "recovered completion");
+  });
+
+  it("stops the delegate when its stream fails", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "error", error: "socket closed" });
+    expect(t.turnState("m1")).toEqual(["started", "failed"]);
+    await until(() => t.created[0]!.reloads === 1, "reload");
+  });
+
+  it("sends an approval to the delegate that asked, and clears a card it cannot deliver", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.emit({ type: "permission_requested", request: { id: "p1", name: "Bash", kind: "tool", title: "Run ls?" } });
+    expect(t.events.some((event) => event.type === "session.permission")).toBe(true);
+    await t.send({ type: "session.permission", sessionId: "s1", requestId: t.nextId(), permissionId: "p1", response: { behavior: "allow" } });
+    await until(() => delegate.answers.length === 1);
+    await t.send({ type: "session.permission", sessionId: "s1", requestId: t.nextId(), permissionId: "gone", response: { behavior: "allow" } });
+    await until(() => t.events.some((event) => event.type === "session.permission_resolved" && event.permissionId === "gone"));
+    expect(t.notes().at(-1)).toMatch(/no longer pending/);
+  });
+
+  it("steers a message into the running turn", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    await t.send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: "m2", delivery: "steer", input: { type: "message", content: [{ type: "text", text: "Also this" }] } } });
+    await until(() => t.created[0]!.sent.length === 2);
+    expect(t.created[0]!.sent[1]).toMatchObject({ text: "Also this", options: { activeTurnBehavior: "steer", messageId: "m2" } });
+    expect(t.events.find((event) => event.type === "session.prompt_result" && event.clientMessageId === "m2")).toMatchObject({ result: { type: "steer", turnId: "m1" } });
+  });
+
+  it("reroutes with a handoff, archives the old delegate, and forwards the new model's commands", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await t.command("m2", "reroute", "complx");
+    await until(() => t.created[1]?.sent.length === 1, "rerouted send");
+    expect(t.notes().some((message) => /“complx” is not a tier or a provider.*Tiers: Complex, Medium/.test(message))).toBe(true);
+    expect(t.created[1]!.sent[0]!.options.attachments).toEqual([expect.objectContaining({ title: "Auto handoff" })]);
+    await until(() => t.created[0]!.archived, "old delegate archived");
+    t.created[1]!.emit({ type: "turn_started", turnId: "t2" });
+    t.created[1]!.emit({ type: "turn_completed", turnId: "t2" });
+    await t.command("m3", "compact");
+    await until(() => t.created[1]!.sent.length === 2, "command forwarded");
+    expect(t.created[1]!.sent[1]!.text).toBe("/compact");
+  });
+
+  it("rejects a delegate command before the chat has a model", async () => {
+    const t = await setup();
+    await t.open();
+    await t.command("m1", "compact");
+    expect(t.events.find((event) => event.type === "session.prompt_result")).toMatchObject({ result: { type: "failed" } });
+  });
+
+  it("suggests a better tier once and keeps the chat where it is", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    for (const [id, text] of [["m2", "plan it"], ["m3", "plan more"]] as const) {
+      const turn = t.created[0]!.sent.length;
+      t.created[0]!.emit({ type: "turn_started", turnId: `t${turn}` });
+      t.created[0]!.emit({ type: "turn_completed", turnId: `t${turn}` });
+      await t.prompt(id, text);
+      await until(() => t.created[0]!.sent.length === turn + 1);
+    }
+    expect(t.notes().filter((message) => message.startsWith("This message fits Complex"))).toHaveLength(1);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("keeps the old binding and archives the new delegate when it refuses the message", async () => {
+    const t = await setup({
+      create: async (agent) => {
+        agent.sendError = new Error("model overloaded");
+      },
+    });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.turnState("m1").includes("failed"));
+    await until(() => t.created[0]!.archived);
+    expect(t.persisted()?.persistence.data.binding).toBeUndefined();
+  });
+
+  it("restarts on a thinking change with a warning that the history is summarised", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await t.send({ type: "session.configure", sessionId: "s1", requestId: "cfg", changes: { thinkingOption: "high" } });
+    await until(() => t.events.some((event) => event.type === "request.completed" && event.requestId === "cfg"));
+    expect(t.notes().at(-1)).toMatch(/summary of this chat, not the full history/);
+  });
+
+  it("notes that Speed does nothing on a non-Codex model", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await t.send({ type: "session.configure", sessionId: "s1", requestId: "cfg", changes: { providerOptions: { speed: "fast" } } });
+    await until(() => t.events.some((event) => event.type === "request.completed" && event.requestId === "cfg"));
+    expect(t.notes().at(-1)).toMatch(/Speed applies to Codex models only/);
+  });
+
+  it("falls back to the default tier when a lost delegate's tier was removed", async () => {
+    const t = await setup({ values: RoutingValuesSchema.parse({ tiers: [VALUES.tiers[1]], defaultTierId: "medium" }) });
+    await t.open({ key: "k", binding: { target: "claude/opus", reason: "matched", delegateId: "missing", tierId: "complex", entryId: "c1" } });
+    await t.prompt("m1", "Hello again");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.notes().some((message) => /this chat's tier was removed/.test(message))).toBe(true);
+  });
+});

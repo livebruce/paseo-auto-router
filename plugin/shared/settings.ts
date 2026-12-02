@@ -18,6 +18,29 @@ export function isValidPattern(pattern: string): boolean {
   }
 }
 
+/**
+ * True for a pattern with a repeat inside a repeated group, such as `(a+)+` or `(\w*,)*x`. Those
+ * can take exponential time on some text and would stall the daemon, so Auto does not run them.
+ */
+export function isRiskyPattern(pattern: string): boolean {
+  // Strip escapes and character classes, then look for a quantified group whose body repeats.
+  const plain = pattern.replace(/\\./g, "x").replace(/\[(?:[^\]\\]|\\.)*\]/g, "x");
+  const stack: boolean[] = [];
+  for (let index = 0; index < plain.length; index++) {
+    const char = plain[index]!;
+    if (char === "(") stack.push(false);
+    else if (char === ")") {
+      const repeats = stack.pop() ?? false;
+      const next = plain[index + 1];
+      const quantified = next === "+" || next === "*" || next === "{";
+      if (repeats && quantified) return true;
+      if (repeats && stack.length) stack[stack.length - 1] = true;
+      if (quantified && stack.length) stack[stack.length - 1] = true;
+    } else if ((char === "+" || char === "*" || char === "{") && stack.length) stack[stack.length - 1] = true;
+  }
+  return false;
+}
+
 export const EntrySchema = z.object({
   id: z.string().min(1),
   provider: z
@@ -26,7 +49,10 @@ export const EntrySchema = z.object({
     .refine((value) => value !== AUTO_PROVIDER_ID, "Auto cannot route to itself"),
   /** Empty means the provider's default model. */
   model: z.string().default(""),
-  /** Empty means the model's default thinking level. */
+  /**
+   * Empty means Auto's default: Medium, or the nearest level the model has, unless the chat's
+   * Thinking control names a level.
+   */
   thinking: z.string().default(""),
   readsImages: z.boolean().default(true),
   enabled: z.boolean().default(true),
@@ -51,9 +77,11 @@ export const TierSchema = z.object({
 
 export type TierPick = Tier["pick"];
 
+/**
+ * Tiers match in this order, so Complex comes first: "refactor this and fix the typo" is complex
+ * work, not a typo fix.
+ */
 export const DEFAULT_TIERS: Tier[] = [
-  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order" },
-  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order" },
   {
     id: "complex",
     name: "Complex",
@@ -62,6 +90,8 @@ export const DEFAULT_TIERS: Tier[] = [
     entries: [],
     pick: "order",
   },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order" },
+  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order" },
 ];
 
 export const RoutingValuesSchema = z
@@ -115,9 +145,22 @@ function slug(text: string, taken: Set<string>): string {
  * target, then the default, then the fallbacks. The default and fallbacks become the default tier.
  */
 export function migrateV1(input: unknown): RoutingValues {
-  const old = V1Schema.parse(input ?? {});
+  const parsed = V1Schema.safeParse(input ?? {});
+  // Unreadable v0.1 settings start over rather than leave every chat failing.
+  if (!parsed.success) return RoutingValuesSchema.parse({});
+  const old = parsed.data;
   const textOnly = new Set(old.textOnlyTargets);
   const taken = new Set<string>();
+  const usable = (target: string) => TARGET_PATTERN.test(target) && !target.startsWith(`${AUTO_PROVIDER_ID}/`) && target !== AUTO_PROVIDER_ID;
+  const names = new Set<string>(["default"]);
+  /** A tier name the schema accepts and no other tier has. */
+  const nameFor = (wanted: string, fallback: string) => {
+    const base = (wanted.trim() || fallback).slice(0, 26);
+    let name = base;
+    for (let index = 2; names.has(name.toLowerCase()); index++) name = `${base} ${index}`;
+    names.add(name.toLowerCase());
+    return name;
+  };
   let entryCount = 0;
   const entry = (target: string): Entry => {
     const [provider = "", ...model] = target.split("/");
@@ -133,27 +176,29 @@ export function migrateV1(input: unknown): RoutingValues {
     };
   };
   const chain = (first: string) =>
-    [...new Set([first, old.defaultTarget, ...old.fallbacks].filter((target) => TARGET_PATTERN.test(target)))]
+    [...new Set([first, old.defaultTarget, ...old.fallbacks].filter(usable))]
       .slice(0, MAX_ENTRIES)
       .map(entry);
 
   const groups = new Map<string, { labels: string[]; patterns: string[] }>();
   for (const rule of old.rules) {
+    // A rule with a broken pattern or an unusable target never matched in v0.1 either.
+    if (!usable(rule.target) || !isValidPattern(rule.pattern)) continue;
     const group = groups.get(rule.target) ?? { labels: [], patterns: [] };
     group.labels.push(rule.label);
     group.patterns.push(rule.pattern);
     groups.set(rule.target, group);
   }
   const ruleTiers: Tier[] = [...groups.entries()].slice(0, MAX_TIERS - 1).map(([target, group]) => ({
-    id: slug(group.labels[0]!, taken),
-    name: group.labels.join(" / ").slice(0, 30),
+    id: slug(group.labels.find((label) => label.trim()) ?? target, taken),
+    name: nameFor(group.labels.filter((label) => label.trim()).join(" / "), target),
     keywords: [],
     pattern: group.patterns.length === 1 ? group.patterns[0]! : group.patterns.map((pattern) => `(?:${pattern})`).join("|"),
     entries: chain(target),
     pick: "order",
   }));
   const defaultId = slug("Default", taken);
-  const defaultEntries = old.defaultTarget ? chain(old.defaultTarget) : [...new Set(old.fallbacks)].slice(0, MAX_ENTRIES).map(entry);
+  const defaultEntries = usable(old.defaultTarget) ? chain(old.defaultTarget) : [...new Set(old.fallbacks.filter(usable))].slice(0, MAX_ENTRIES).map(entry);
   return RoutingValuesSchema.parse({
     tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order" }],
     defaultTierId: defaultId,

@@ -21,7 +21,7 @@ export interface ProviderInfo {
   /** Models ticked in Settings → Providers. Empty or missing means the user has not chosen. */
   shownModels?: readonly string[];
   /** Permission modes, which decide how Auto's own modes translate. */
-  modes?: ReadonlyArray<{ id: string }>;
+  modes?: ReadonlyArray<{ id: string; label?: string }>;
   defaultModeId?: string | null;
 }
 

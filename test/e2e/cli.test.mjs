@@ -55,7 +55,7 @@ async function scenarios() {
   assert.match(log, /Reading the request with high thinking\./, "the entry's thinking level should reach the delegate");
   // The reply streams as three growing snapshots; a broken merge would duplicate or cut it.
   assert.equal(log.split("received 0 image(s), attachments []: Plan a verification task").length, 2);
-  assert.match(log, /inspect/i, "the delegate's tool call should reach the Auto chat");
+  assert.match(log, /inspect|ls fixtures/i, "the delegate's tool call should reach the Auto chat");
   console.log("PASS: first message routed by tier keyword with its thinking level, streamed reply merged, tool call relayed");
 
   assert.equal(send(autoId, "Implement the follow-up").status, "completed");
@@ -87,7 +87,7 @@ async function scenarios() {
   assert.equal(fallback.status, "completed");
   log = logs(fallback.agentId);
   answeredBy(log, "fixture-planner", "Plan a fallback [fail-start]");
-  assert.match(await notes(fallback.agentId), /Auto → Broken first · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched its pattern\. Skipped fixture-broken\/fixture \(thinking: Low, Medium not offered\) \(failed to start/);
+  assert.match(await notes(fallback.agentId), /Auto → Broken first · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched its pattern\. Also matched Planning; \/reroute planning moves the chat there\. Skipped fixture-broken\/fixture \(thinking: Low, Medium not offered\) \(failed to start/);
   console.log("PASS: a model that failed to start fell through to the next model in its tier");
 
   const failing = run("Plan then fail [fail-after-send]", ["--no-wait"]);
@@ -131,7 +131,14 @@ async function scenarios() {
   assert.match(await notes(autoId), /Auto → fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/);
   assert.equal(send(autoId, "Keep going").status, "completed");
   assert.equal(answeredBy(logs(autoId), "fixture-builder", "Keep going").key, builder.key);
-  console.log("PASS: /reroute moved the chat with a handoff summary, and follow-ups stay on the new delegate");
+  await eventually(() => delegatesOf(autoId).length === 1, "the old delegate to be archived after /reroute");
+  console.log("PASS: /reroute moved the chat with a handoff summary, archived the old delegate, and follow-ups stay on the new delegate");
+
+  // The bound model's own commands are listed beside /reroute and reach it as commands.
+  await eventually(async () => (await (await hostClient()).listCommands(autoId)).commands?.some((item) => item.name === "tidy"), "the delegate's /tidy in Auto's commands");
+  assert.equal(send(autoId, "/tidy the notes").status, "completed");
+  assert.match(logs(autoId), new RegExp(`fixture-builder ${builder.key} ran /tidy the notes`));
+  console.log("PASS: the delegate's own /tidy command was listed on Auto and ran on the delegate");
 
   const builderDelegate = delegatesOf(autoId).find((agent) => agent.provider.startsWith("fixture-builder"));
   command(["agent", "archive", idOf(builderDelegate)]);
@@ -224,7 +231,7 @@ async function scenarios() {
 
   await client.setAgentMode(plain.agentId, "full-access");
   assert.equal((await live(plainDelegate)).currentModeId, "auto", "a mode waits for the next message");
-  await eventually(async () => /Permissions: Full access\. fixture-builder\/fixture uses it from your next message\./.test(await notes(plain.agentId)), "the mode note");
+  await eventually(async () => /Permissions: Full access \(“Full Access”\)\. fixture-builder\/fixture uses it from your next message\./.test(await notes(plain.agentId)), "the mode note");
   send(plain.agentId, "Write the next section");
   assert.equal((await live(plainDelegate)).currentModeId, "full-access");
   assert.match(logs(plainDelegate), /Running in full-access mode with options \{"service_tier":"priority","plan_mode":false\}/);
@@ -233,12 +240,13 @@ async function scenarios() {
   console.log("PASS: a permission change reached the running model with the next message, and Plan set Codex's Plan toggle");
 
   await client.setAgentThinkingOption(plain.agentId, "high");
-  await eventually(async () => /Thinking: High\. fixture-builder\/fixture cannot change thinking while it runs, so your next message restarts it/.test(await notes(plain.agentId)), "the restart note");
+  await eventually(async () => /Thinking: High\. fixture-builder\/fixture cannot change thinking while it runs, so your next message starts a new fixture-builder\/fixture chat with High\. It gets a summary of this chat, not the full history/.test(await notes(plain.agentId)), "the restart note");
   assert.equal(delegatesOf(plain.agentId).length, 1, "nothing restarts before the next message");
   send(plain.agentId, "Write the summary again");
-  assert.equal(delegatesOf(plain.agentId).length, 2);
   const restarted = onlyDelegate(plain.agentId);
   assert.notEqual(restarted, plainDelegate);
+  // The old model's work is in the handoff, so its chat is archived once the new one has the message.
+  await eventually(() => delegatesOf(plain.agentId).length === 1, "the replaced delegate to be archived");
   delegate = await live(restarted);
   assert.equal(delegate.thinkingOptionId, "high");
   assert.equal(delegate.currentModeId, "auto");

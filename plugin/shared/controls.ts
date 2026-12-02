@@ -5,7 +5,7 @@
  */
 
 export const AUTO_MODES = [
-  { id: "ask", label: "Ask", description: "Ask before running tools or editing files", icon: "Shield", colorTier: "safe" },
+  { id: "ask", label: "Ask", description: "The provider's standard mode, which asks before risky actions", icon: "Shield", colorTier: "safe" },
   { id: "accept-edits", label: "Accept edits", description: "Edit files without asking; ask before other tools", icon: "ShieldPlus", colorTier: "moderate" },
   { id: "auto-review", label: "Auto-review", description: "Let the provider's reviewer approve routine requests", icon: "ShieldCheck", colorTier: "moderate" },
   { id: "full-access", label: "Full access", description: "Run tools and edit files without asking (use with caution)", icon: "ShieldOff", colorTier: "dangerous" },
@@ -184,3 +184,17 @@ export function thinkingFromNative(thinkingId: string | null | undefined, entryT
   if (!thinkingId || thinkingId === entryThinking) return DEFAULT_THINKING;
   return isThinking(thinkingId) ? thinkingId : DEFAULT_THINKING;
 }
+
+/**
+ * The provider's own name for a translated mode, e.g. `“Default” with Plan mode on`, for route notes.
+ * Empty when the provider keeps its default because its modes are unknown.
+ */
+export function nativeModeLabel(translation: ModeTranslation, modes: ReadonlyArray<{ id: string; label?: string }>): string {
+  if (!translation.modeId) return "";
+  const label = modes.find((mode) => mode.id === translation.modeId)?.label ?? translation.modeId;
+  const toggles = [translation.options.plan_mode === true ? "Plan mode on" : "", translation.options.auto_accept === true ? "Auto-accept on" : ""].filter(Boolean);
+  return `“${label}”${toggles.length ? ` with ${toggles.join(" and ")}` : ""}`;
+}
+
+/** True when Auto's Speed control changes anything on this provider. */
+export const speedApplies = (provider: ProviderModes) => familyOf(provider.modes) === "codex";

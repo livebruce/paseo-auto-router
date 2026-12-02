@@ -8,6 +8,7 @@ Adds an **Auto** model to the model picker. Auto reads the first message of a ch
 - **Quota aware:** each model shows its provider's usage, and Auto skips models above your limit (90% by default) while another has room.
 - **Thinking, Permissions and Speed** in the composer, as on any other model. Auto translates them for the provider the chat runs on, such as Plan becoming Claude's Plan Mode or Codex's Plan toggle, and keeps them across `/reroute`. Thinking defaults to the tier's setting or Medium, permissions to Ask.
 - **`/reroute [tier | provider/model] [instructions]`** moves the chat to the next model, another tier, or a specific provider. The new model gets a bounded summary of the conversation, in the same format as Paseo's own provider switch.
+- **The model's own commands and steering:** once a chat has a model, its slash commands appear beside `/reroute`, and a message sent mid-turn joins the running turn.
 - **Try it:** type a message in the settings to see where Auto would send it.
 
 ## Setup
@@ -21,6 +22,7 @@ Configure it in **Settings → Plugins → Auto router**, or run **Configure Aut
 - Your messages, images and attachments go to the provider model the chat is routed to, the same as if you had picked that model yourself. When a chat moves to another model, through `/reroute`, a thinking change or a replaced delegate, a summary of the recent conversation goes to the new model as well. Chats switched to Auto from another provider pass on the history Paseo includes.
 - Routing runs on the daemon. Auto matches keywords locally and makes no network requests of its own. It reads your providers' model lists and the usage reported by Paseo's usage sources.
 - Routing settings are stored in Paseo's plugin settings on the daemon. Each chat's choice of model is stored with the chat.
+- When a chat moves to another model, Auto archives the previous delegate. Its chat stays readable under archived agents.
 - Auto starts delegate agents in the chat's workspace. They run with the permission mode you pick on the Auto chat, and their permission requests appear on the Auto chat for you to answer.
 
 ## Limits

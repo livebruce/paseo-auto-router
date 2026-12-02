@@ -168,7 +168,7 @@ try {
   assert.match(scratch.command(["agent", "logs", plannerDelegate.id ?? plannerDelegate.Id]), /Running in plan mode/, "Plan should reach the Claude-style delegate as its Plan mode");
   console.log("PASS UI: an Auto chat showed Thinking, Permissions and Speed; Plan and Fast chosen in the composer reached the delegate");
   // The timeline folds tool, reasoning and notification rows into one group until it is opened.
-  await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
+  await page.getByRole("button", { name: /^(Used \d+ other tools?|Ran \d+ commands?)$/ }).last().click();
   await page.getByText(/Auto → Docs · fixture-planner \(thinking: High\) · matched “docs”/).waitFor();
   await send("Implement the follow-up");
   assert.equal(await reply("fixture-planner", "Implement the follow-up"), planner);
@@ -201,7 +201,7 @@ try {
   await page.getByText("Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary").first().waitFor();
   await send("/reroute fixture-builder/fixture Finish with the builder.");
   const builder = await reply("fixture-builder", "Finish with the builder.", { attachments: "handoff-summary" });
-  await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
+  await page.getByRole("button", { name: /^(Used \d+ other tools?|Ran \d+ commands?)$/ }).last().click();
   await page.getByText(/Auto → fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/).waitFor();
   await send("Keep going");
   assert.equal(await reply("fixture-builder", "Keep going"), builder);
