@@ -6,8 +6,26 @@ Adds an **Auto** model to the model picker. Auto reads the first message of a ch
 - **Pick per tier:** the first model that can start, or the one whose provider has the most usage headroom, so chats spread across your quotas.
 - **Fallback before sending only:** if a model cannot start, cannot read an attached image, or its provider is over your usage limit, Auto tries the next model in the tier. Once a message has been sent, Auto never sends it again elsewhere.
 - **Quota aware:** each model shows its provider's usage, and Auto skips models above your limit (90% by default) while another has room.
-- **`/reroute [tier | provider/model] [instructions]`** moves the chat to the next model, another tier, or a specific provider. The new model gets a bounded summary of the conversation, in the same format as Paseo's own provider switch.
 - **Thinking, Permissions and Speed** in the composer, as on any other model. Auto translates them for the provider the chat runs on, such as Plan becoming Claude's Plan Mode or Codex's Plan toggle, and keeps them across `/reroute`. Thinking defaults to the tier's setting or Medium, permissions to Ask.
+- **`/reroute [tier | provider/model] [instructions]`** moves the chat to the next model, another tier, or a specific provider. The new model gets a bounded summary of the conversation, in the same format as Paseo's own provider switch.
 - **Try it:** type a message in the settings to see where Auto would send it.
 
-Configure it in **Settings → Plugins → Auto router**, or run **Configure Auto routing** from the Command Center.
+## Setup
+
+Auto router needs Paseo 0.19.0-beta.1 or later on both the daemon and the app. It routes only to providers you have already set up and enabled in Settings → Providers, such as Claude Code, Codex or OpenCode, and uses their existing logins. It adds no accounts or tokens of its own.
+
+Configure it in **Settings → Plugins → Auto router**, or run **Configure Auto routing** from the Command Center. Until you add a model, Auto uses the first available provider and points you to the settings.
+
+## Data and permissions
+
+- Your messages, images and attachments go to the provider model the chat is routed to, the same as if you had picked that model yourself. When a chat moves to another model, through `/reroute`, a thinking change or a replaced delegate, a summary of the recent conversation goes to the new model as well. Chats switched to Auto from another provider pass on the history Paseo includes.
+- Routing runs on the daemon. Auto matches keywords locally and makes no network requests of its own. It reads your providers' model lists and the usage reported by Paseo's usage sources.
+- Routing settings are stored in Paseo's plugin settings on the daemon. Each chat's choice of model is stored with the chat.
+- Auto starts delegate agents in the chat's workspace. They run with the permission mode you pick on the Auto chat, and their permission requests appear on the Auto chat for you to answer.
+
+## Limits
+
+- Routing is keyword-based. Auto does not classify prompts with a model or move a chat between tiers on its own.
+- Paseo cannot change thinking or the permission mode of a running model. A thinking change restarts the same model with your next message and a conversation summary. A permission change applies from your next message.
+- Speed affects only Codex models. A mode a provider lacks falls back to the next safer one, and the chat says so.
+- Stop closes and reopens the delegate's session, because plugins have no direct interrupt.
