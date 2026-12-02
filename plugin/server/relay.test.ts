@@ -155,4 +155,11 @@ describe("splitContent", () => {
       ] as never),
     ).toEqual({ text: "a\nb", images: [{ data: "AAA", mimeType: "image/png" }], attachments: [attachment] });
   });
+
+  it("keeps the history from a provider switch out of the routed text and forwards it", () => {
+    const history = "<chat-history-summary>\nChat history from this Paseo conversation before switching from claude to auto-router.\n\n[User] Plan and review the architecture\n</chat-history-summary>";
+    const work = splitContent([{ type: "text", text: `${history}\n\nWrite a summary` }] as never);
+    expect(work.text).toBe("Write a summary");
+    expect(work.attachments).toEqual([{ type: "text", mimeType: "text/plain", title: "Chat history", text: history }]);
+  });
 });

@@ -126,14 +126,23 @@ export function mapPermission(request: DelegatePermission): ProviderPermissionRe
   };
 }
 
+/** Paseo's chat history from switching an existing chat to Auto. It arrives inlined in the prompt text. */
+const SWITCH_HISTORY = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
+
 export function splitContent(content: readonly ProviderContent[]): Omit<Work, "reroute"> {
   const text: string[] = [];
   const images: Work["images"] = [];
   const attachments: SendAttachment[] = [];
   for (const block of content) {
     // A text attachment shares `type: "text"` with plain text; only the attachment has a MIME type.
-    if (block.type === "text" && !("mimeType" in block)) text.push(block.text);
-    else if (block.type === "image") images.push({ data: block.data, mimeType: block.mimeType });
+    if (block.type === "text" && !("mimeType" in block)) {
+      // The history is context for the delegate. Routing and the shown message use only what the user typed.
+      for (const history of block.text.match(SWITCH_HISTORY) ?? []) {
+        attachments.push({ type: "text", mimeType: "text/plain", title: "Chat history", text: history.trim() } as SendAttachment);
+      }
+      const typed = block.text.replace(SWITCH_HISTORY, "").trim();
+      if (typed) text.push(typed);
+    } else if (block.type === "image") images.push({ data: block.data, mimeType: block.mimeType });
     else attachments.push(block as SendAttachment);
   }
   return { text: text.join("\n"), images, attachments };

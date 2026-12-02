@@ -158,14 +158,21 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   }
 
   let client;
-  /** Reads the agent's stored timeline, notifications included, through the daemon client. */
-  async function timeline(agentId) {
+  async function hostClient() {
     if (!client) {
       const { createHostClient } = await import(pathToFileURL(join(prefix, "node_modules/@getpaseo/client/dist/node/index.js")));
       client = createHostClient(endpoint, { clientId: "auto-router-e2e", clientType: "cli" });
       await client.connect();
     }
-    const page = await client.fetchAgentTimeline(agentId, { direction: "tail", limit: 400 });
+    return client;
+  }
+  /** Moves an existing chat to another provider, as the app's provider picker does, and sends `text` there. */
+  async function switchProvider(agentId, provider, model, text) {
+    return (await hostClient()).switchAgentProvider(agentId, { provider, model, text });
+  }
+  /** Reads the agent's stored timeline, notifications included, through the daemon client. */
+  async function timeline(agentId) {
+    const page = await (await hostClient()).fetchAgentTimeline(agentId, { direction: "tail", limit: 400 });
     return page.entries.map(({ item }) => item);
   }
   async function notes(agentId) {
@@ -197,5 +204,5 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     await stop();
     throw error;
   }
-  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes };
+  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes, switchProvider };
 }

@@ -8,7 +8,7 @@ const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const serveUi = process.argv.includes("--serve-ui");
 const scratch = await createScratch({ prefix, web: serveUi });
-const { json, command, eventually, workspace, image, notes } = scratch;
+const { json, command, eventually, workspace, image, notes, switchProvider } = scratch;
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 
 const AUTO = "auto-router/auto";
@@ -177,6 +177,16 @@ async function scenarios() {
   answeredBy(logs(spread.agentId), "fixture-planner", "Take over.");
   assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture · chosen with \/reroute\./);
   console.log("PASS: a most-usage-headroom tier chose the model with known room over the first one, and /reroute moved to the other");
+
+  // Switching a chat to Auto prepends its history; only the new message decides the tier.
+  const existing = json("run", "--workspace", workspace, "--provider", "fixture-builder/fixture", "--wait-timeout", "15s", "Plan and review the release");
+  assert.equal(existing.status, "completed");
+  await switchProvider(existing.agentId, "auto-router", "auto", "Write a summary");
+  await eventually(async () => inspect(existing.agentId).Status.toLowerCase() === "idle" && /Auto →/.test(await notes(existing.agentId)), "the switched chat's reply");
+  assert.match(await notes(existing.agentId), /Auto → Default · fixture-builder\/fixture · no keywords matched/);
+  const switched = answeredBy(logs(existing.agentId), "fixture-builder", "Write a summary");
+  assert.equal(switched.attachments, "handoff-summary", "the delegate should still get the chat history");
+  console.log("PASS: a chat switched to Auto routed on the new message, not its history, and passed the history on");
 
   const v2 = { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread").map(({ pick: _pick, ...tier }) => tier) };
   setRouting(v2, 2);
