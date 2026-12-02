@@ -8,7 +8,7 @@ const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const serveUi = process.argv.includes("--serve-ui");
 const scratch = await createScratch({ prefix, web: serveUi });
-const { json, command, eventually, workspace, image, notes, switchProvider } = scratch;
+const { json, command, eventually, workspace, image, notes, switchProvider, hostClient } = scratch;
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 
 const AUTO = "auto-router/auto";
@@ -80,14 +80,14 @@ async function scenarios() {
   assert.equal(withImage.status, "completed");
   log = logs(withImage.agentId);
   assert.equal(answeredBy(log, "fixture-builder", "Plan with the supplied pixel").images, 1);
-  assert.match(await notes(withImage.agentId), /Auto → Planning · fixture-builder\/fixture · matched “plan”\. Skipped fixture-planner\/fixture \(thinking: High\) \(cannot read images\)/);
+  assert.match(await notes(withImage.agentId), /Auto → Planning · fixture-builder\/fixture \(thinking: Medium\) · matched “plan”\. Skipped fixture-planner\/fixture \(thinking: High\) \(cannot read images\)/);
   console.log("PASS: a model that cannot read images was skipped for the tier's fallback, and the image reached it");
 
   const fallback = run("Plan a fallback [fail-start]");
   assert.equal(fallback.status, "completed");
   log = logs(fallback.agentId);
   answeredBy(log, "fixture-planner", "Plan a fallback [fail-start]");
-  assert.match(await notes(fallback.agentId), /Auto → Broken first · fixture-planner\/fixture · matched its pattern\. Skipped fixture-broken\/fixture \(failed to start/);
+  assert.match(await notes(fallback.agentId), /Auto → Broken first · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched its pattern\. Skipped fixture-broken\/fixture \(thinking: Low, Medium not offered\) \(failed to start/);
   console.log("PASS: a model that failed to start fell through to the next model in its tier");
 
   const failing = run("Plan then fail [fail-after-send]", ["--no-wait"]);
@@ -128,7 +128,7 @@ async function scenarios() {
   log = logs(autoId);
   const builder = answeredBy(log, "fixture-builder", "Finish the task with the builder.");
   assert.equal(builder.attachments, "handoff-summary");
-  assert.match(await notes(autoId), /Auto → fixture-builder\/fixture · chosen with \/reroute/);
+  assert.match(await notes(autoId), /Auto → fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/);
   assert.equal(send(autoId, "Keep going").status, "completed");
   assert.equal(answeredBy(logs(autoId), "fixture-builder", "Keep going").key, builder.key);
   console.log("PASS: /reroute moved the chat with a handoff summary, and follow-ups stay on the new delegate");
@@ -146,12 +146,12 @@ async function scenarios() {
   const quota = run("Check the quota");
   assert.equal(quota.status, "completed");
   answeredBy(logs(quota.agentId), "fixture-planner", "Check the quota");
-  assert.match(await notes(quota.agentId), /Auto → Quota · fixture-planner\/fixture · matched “quota”\. Skipped fixture-builder\/fixture \(5-hour usage at 60%\)/);
+  assert.match(await notes(quota.agentId), /Auto → Quota · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched “quota”\. Skipped fixture-builder\/fixture \(5-hour usage at 60%\)/);
   console.log("PASS: a model over its usage limit was skipped for the next model in its tier");
 
   assert.equal(send(quota.agentId, "/reroute Carry on elsewhere.").status, "completed");
   assert.equal(answeredBy(logs(quota.agentId), "fixture-builder", "Carry on elsewhere.").attachments, "handoff-summary");
-  assert.match(await notes(quota.agentId), /Auto → Default · fixture-builder\/fixture · chosen with \/reroute/);
+  assert.match(await notes(quota.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/);
   assert.equal(send(quota.agentId, "/reroute planning Plan it properly.").status, "completed");
   assert.match(logs(quota.agentId), /Reading the request with high thinking\./);
   answeredBy(logs(quota.agentId), "fixture-planner", "Plan it properly.");
@@ -172,18 +172,93 @@ async function scenarios() {
   const spread = run("Spread the load");
   assert.equal(spread.status, "completed");
   answeredBy(logs(spread.agentId), "fixture-builder", "Spread the load");
-  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-builder\/fixture · matched “spread” · most usage headroom \(5-hour 60%\)\./);
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-builder\/fixture \(thinking: Medium\) · matched “spread” · most usage headroom \(5-hour 60%\)\./);
   assert.equal(send(spread.agentId, "/reroute Take over.").status, "completed");
   answeredBy(logs(spread.agentId), "fixture-planner", "Take over.");
-  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture · chosen with \/reroute\./);
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · chosen with \/reroute\./);
   console.log("PASS: a most-usage-headroom tier chose the model with known room over the first one, and /reroute moved to the other");
+
+  // Auto's own composer controls, translated per provider. fixture-builder names its modes like
+  // Codex and has its speed and Plan options; fixture-planner names them like Claude Code.
+  const client = await hostClient();
+  const live = async (id) => (await client.fetchAgent({ agentId: id })).agent;
+  /** The chat's newest delegate. */
+  const onlyDelegate = (autoId) =>
+    delegatesOf(autoId)
+      .map((agent) => inspect(idOf(agent)))
+      .sort((a, b) => a.CreatedAt.localeCompare(b.CreatedAt))
+      .at(-1).Id;
+  const plain = run("Write the release notes");
+  const plainAuto = inspect(plain.agentId);
+  assert.deepEqual(plainAuto.AvailableModes.map((mode) => mode.id), ["ask", "accept-edits", "auto-review", "full-access", "plan"]);
+  assert.equal(plainAuto.Mode, "ask");
+  assert.equal(plainAuto.Thinking, "auto");
+  assert.deepEqual((await live(plain.agentId)).options, { speed: "normal" });
+  let delegate = await live(onlyDelegate(plain.agentId));
+  assert.equal(delegate.currentModeId, "auto", "Ask is Codex's Default Permissions");
+  assert.equal(delegate.thinkingOptionId, "medium", "Auto thinking with a blank entry is Medium");
+  assert.deepEqual(delegate.options, { service_tier: "default", plan_mode: false });
+  assert.match(await notes(plain.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: Medium\) · no keywords matched/);
+  console.log("PASS: a new Auto chat offers Ask…Plan, Auto thinking and Speed, and starts a Codex-style model on its default mode with Medium");
+
+  const planned = run("Write the plan outline [two-messages]", ["--mode", "plan", "--thinking", "max"]);
+  assert.match(await notes(planned.agentId), /fixture-planner\/fixture \(thinking: High, Max not offered\)/);
+  delegate = await live(onlyDelegate(planned.agentId));
+  assert.equal(delegate.currentModeId, "plan");
+  assert.equal(delegate.thinkingOptionId, "high");
+  const careful = run("Write the changelog entry", ["--mode", "accept-edits"]);
+  assert.match(await notes(careful.agentId), /Permissions: Accept edits is not offered here, so it runs with Ask\./);
+  assert.equal((await live(onlyDelegate(careful.agentId))).currentModeId, "auto");
+  const editor = run("Plan the edit", ["--mode", "accept-edits"]);
+  assert.equal((await live(onlyDelegate(editor.agentId))).currentModeId, "acceptEdits");
+  console.log("PASS: chosen modes map to each provider's own, Max steps down to High, and Accept edits falls back to Ask where it has no equivalent");
+
+  const plainDelegate = onlyDelegate(plain.agentId);
+  await client.setAgentOptions(plain.agentId, { speed: "fast" });
+  assert.equal((await live(plainDelegate)).options.service_tier, "priority", "Speed applies to the running model at once");
+  await assert.rejects(client.setAgentOptions(plain.agentId, { speed: "flex" }), /flex/);
+  assert.equal((await live(plain.agentId)).options.speed, "fast", "a refused change keeps the old value");
+  assert.equal((await live(plainDelegate)).options.service_tier, "priority");
+  await eventually(async () => /fixture-builder\/fixture could not change its settings now: .*fixture-builder has no flex tier/.test(await notes(plain.agentId)), "the refusal note");
+  console.log("PASS: Speed reached the running model straight away, and a refused Speed kept the old value with a note saying why");
+
+  await client.setAgentMode(plain.agentId, "full-access");
+  assert.equal((await live(plainDelegate)).currentModeId, "auto", "a mode waits for the next message");
+  await eventually(async () => /Permissions: Full access\. fixture-builder\/fixture uses it from your next message\./.test(await notes(plain.agentId)), "the mode note");
+  send(plain.agentId, "Write the next section");
+  assert.equal((await live(plainDelegate)).currentModeId, "full-access");
+  assert.match(logs(plainDelegate), /Running in full-access mode with options \{"service_tier":"priority","plan_mode":false\}/);
+  await client.setAgentMode(plain.agentId, "plan");
+  assert.equal((await live(plainDelegate)).options.plan_mode, true, "Codex plans through its toggle, applied at once");
+  console.log("PASS: a permission change reached the running model with the next message, and Plan set Codex's Plan toggle");
+
+  await client.setAgentThinkingOption(plain.agentId, "high");
+  await eventually(async () => /Thinking: High\. fixture-builder\/fixture cannot change thinking while it runs, so your next message restarts it/.test(await notes(plain.agentId)), "the restart note");
+  assert.equal(delegatesOf(plain.agentId).length, 1, "nothing restarts before the next message");
+  send(plain.agentId, "Write the summary again");
+  assert.equal(delegatesOf(plain.agentId).length, 2);
+  const restarted = onlyDelegate(plain.agentId);
+  assert.notEqual(restarted, plainDelegate);
+  delegate = await live(restarted);
+  assert.equal(delegate.thinkingOptionId, "high");
+  assert.equal(delegate.currentModeId, "auto");
+  assert.deepEqual(delegate.options, { service_tier: "priority", plan_mode: true }, "the restart keeps the other settings");
+  assert.match(await notes(plain.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: High\) · thinking changed/);
+  assert.equal(answeredBy(logs(plain.agentId), "fixture-builder", "Write the summary again").attachments, "handoff-summary");
+  console.log("PASS: a thinking change restarted the same model with the new level, its other settings and a handoff summary");
+
+  send(plain.agentId, "/reroute planning");
+  delegate = await live(onlyDelegate(plain.agentId));
+  assert.equal(delegate.currentModeId, "plan", "Plan carries over to a Claude-style model as its Plan mode");
+  assert.equal(delegate.thinkingOptionId, "high");
+  console.log("PASS: /reroute carried the chat's permissions and thinking to the next model");
 
   // Switching a chat to Auto prepends its history; only the new message decides the tier.
   const existing = json("run", "--workspace", workspace, "--provider", "fixture-builder/fixture", "--wait-timeout", "15s", "Plan and review the release");
   assert.equal(existing.status, "completed");
   await switchProvider(existing.agentId, "auto-router", "auto", "Write a summary");
   await eventually(async () => inspect(existing.agentId).Status.toLowerCase() === "idle" && /Auto →/.test(await notes(existing.agentId)), "the switched chat's reply");
-  assert.match(await notes(existing.agentId), /Auto → Default · fixture-builder\/fixture · no keywords matched/);
+  assert.match(await notes(existing.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: Medium\) · no keywords matched/);
   const switched = answeredBy(logs(existing.agentId), "fixture-builder", "Write a summary");
   assert.equal(switched.attachments, "handoff-summary", "the delegate should still get the chat history");
   console.log("PASS: a chat switched to Auto routed on the new message, not its history, and passed the history on");
@@ -199,17 +274,17 @@ async function scenarios() {
   const migrated = run("Review the migration");
   assert.equal(migrated.status, "completed");
   answeredBy(logs(migrated.agentId), "fixture-planner", "Review the migration");
-  assert.match(await notes(migrated.agentId), /Auto → Planning · fixture-planner\/fixture · matched its pattern/);
+  assert.match(await notes(migrated.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched its pattern/);
   const unmatched = run("Write the changelog");
   assert.equal(unmatched.status, "completed");
   answeredBy(logs(unmatched.agentId), "fixture-builder", "Write the changelog");
-  assert.match(await notes(unmatched.agentId), /Auto → Default · fixture-builder\/fixture · no keywords matched/);
+  assert.match(await notes(unmatched.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: Medium\) · no keywords matched/);
   console.log("PASS: v0.1 settings were migrated to tiers and routed the same way");
 
   setRouting({ tiers: [{ id: "only", name: "Only", entries: [{ id: "x", provider: "fixture-broken", model: "fixture" }] }], defaultTierId: "only" });
   const unstartable = run("Write a summary", ["--no-wait"]);
   await eventually(() => inspect(unstartable.agentId).Status.toLowerCase().includes("error"), "the start failure");
-  assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture: failed to start: fixture-broken cannot start/);
+  assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture \(thinking: Low, Medium not offered\): failed to start: fixture-broken cannot start/);
   console.log("PASS: when no model can start, the chat shows why");
 
 

@@ -204,5 +204,5 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     await stop();
     throw error;
   }
-  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes, switchProvider };
+  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes, switchProvider, hostClient };
 }

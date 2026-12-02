@@ -8,11 +8,60 @@ import {
 } from "@getpaseo/plugin/server/provider";
 
 type Input<T extends ProviderInput["type"]> = Extract<ProviderInput, { type: T }>;
-const THINKING = [
-  { id: "low", label: "Low", isDefault: true },
-  { id: "high", label: "High" },
-];
-const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: THINKING, defaultThinkingOptionId: "low" }];
+type Options = Record<string, unknown>;
+
+/**
+ * fixture-planner names its modes like Claude Code and offers no Medium thinking; fixture-builder
+ * names them like Codex and has Codex's speed and Plan options. Auto translates its controls from
+ * those mode names, so the tests exercise the real tables.
+ */
+function profileOf(id: string) {
+  if (id === "fixture-builder") {
+    return {
+      modes: [
+        { id: "auto", label: "Default Permissions" },
+        { id: "auto-review", label: "Auto-review" },
+        { id: "full-access", label: "Full Access" },
+      ],
+      defaultMode: "auto",
+      thinking: [
+        { id: "low", label: "Low", isDefault: true },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+      ],
+      controls: [
+        { type: "select" as const, key: "service_tier", label: "Speed", defaultValue: "default", choices: [{ value: "default", label: "Normal" }, { value: "flex", label: "Flex" }, { value: "priority", label: "Fast" }] },
+        { type: "toggle" as const, key: "plan_mode", label: "Plan", defaultValue: false },
+      ],
+      options: { service_tier: "default", plan_mode: false } as Options,
+    };
+  }
+  return {
+    modes: [
+      { id: "plan", label: "Plan Mode" },
+      { id: "default", label: "Always Ask" },
+      { id: "acceptEdits", label: "Accept File Edits" },
+      { id: "auto", label: "Auto mode" },
+      { id: "bypassPermissions", label: "Bypass" },
+    ],
+    defaultMode: "default",
+    thinking: [
+      { id: "low", label: "Low", isDefault: true },
+      { id: "high", label: "High" },
+    ],
+    controls: [],
+    options: {} as Options,
+  };
+}
+
+/** Rejects what the real provider would, plus Flex, so a test can see a refused change. */
+function checkOptions(id: string, known: Options, patch: Options): string | null {
+  for (const [key, value] of Object.entries(patch)) {
+    if (!(key in known)) return `${id} has no option ${key}`;
+    if (key === "service_tier" && value === "flex") return `${id} has no flex tier`;
+  }
+  return null;
+}
 interface Active {
   id: string;
   timers: Array<ReturnType<typeof setTimeout>>;
@@ -27,6 +76,8 @@ interface Active {
  * row names the thinking level the session opened with.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
+  const profile = profileOf(id);
+  const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }];
   return {
     id,
     label: `${id} (test)`,
@@ -35,9 +86,10 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "prompt.message",
         "prompt.image",
         "session.persistence",
+        "session.configure",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; thinking: string; active?: Active }>();
+      const sessions = new Map<string, { key: string; thinking: string; mode: string; options: Options; active?: Active }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -58,10 +110,50 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         }
         const key = typeof input.persistence?.data === "string" ? input.persistence.data : randomUUID();
         const thinking = input.config.thinkingOption ?? "low";
-        sessions.set(input.sessionId, { key, thinking });
+        const mode = input.config.mode ?? profile.defaultMode;
+        const given = (input.config.providerOptions ?? {}) as Options;
+        const problem = profile.modes.some((item) => item.id === mode) ? checkOptions(id, profile.options, given) : `${id} has no mode ${mode}`;
+        if (problem) {
+          emit({ type: "request.failed", requestId: input.requestId, error: { message: problem } });
+          return;
+        }
+        const session = { key, thinking, mode, options: { ...profile.options, ...given } };
+        sessions.set(input.sessionId, session);
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
-        emit({ type: "session.config", sessionId: input.sessionId, config: { model: "fixture", models: MODELS, modes: [], thinkingOptions: THINKING, thinkingOption: thinking } });
+        publishConfig(input.sessionId, session);
         emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+      }
+
+      function publishConfig(sessionId: string, session: { thinking: string; mode: string; options: Options }) {
+        emit({
+          type: "session.config",
+          sessionId,
+          config: {
+            model: "fixture",
+            models: MODELS,
+            modes: profile.modes,
+            mode: session.mode,
+            thinkingOptions: profile.thinking,
+            thinkingOption: session.thinking,
+            controls: profile.controls,
+            providerOptions: session.options as Record<string, never>,
+          },
+        });
+      }
+
+      function configure(input: Input<"session.configure">) {
+        const session = sessions.get(input.sessionId);
+        const { changes } = input;
+        const fail = (message: string) => emit({ type: "request.failed", requestId: input.requestId, error: { message } });
+        if (!session) return fail("Fixture session is not open");
+        if (changes.mode && !profile.modes.some((item) => item.id === changes.mode)) return fail(`${id} has no mode ${changes.mode}`);
+        const problem = checkOptions(id, profile.options, (changes.providerOptions ?? {}) as Options);
+        if (problem) return fail(problem);
+        if (changes.mode !== undefined) session.mode = changes.mode ?? profile.defaultMode;
+        if (changes.thinkingOption !== undefined) session.thinking = changes.thinkingOption ?? "low";
+        session.options = { ...session.options, ...(changes.providerOptions ?? {}) };
+        publishConfig(input.sessionId, session);
+        emit({ type: "request.completed", requestId: input.requestId });
       }
 
       function prompt(input: Input<"session.prompt">) {
@@ -87,6 +179,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         const reply = `${id} ${session.key} received ${images} image(s), attachments [${attachments.join(", ")}]: ${text}`;
         const later = (ms: number, step: () => void) => active.timers.push(setTimeout(step, ms));
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
+        item(sessionId, { id: `config:${active.id}`, type: "reasoning", text: `Running in ${session.mode} mode with options ${JSON.stringify(session.options)}.` });
         item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looking around" } });
         const stream = () => {
           item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "completed", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looked around" } });
@@ -120,7 +213,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
       async function dispatch(input: ProviderInput) {
         switch (input.type) {
           case "catalog":
-            emit({ type: "catalog", requestId: input.requestId, catalog: { models: MODELS, modes: [], defaultModel: "fixture" } });
+            emit({ type: "catalog", requestId: input.requestId, catalog: { models: MODELS, modes: profile.modes, defaultModel: "fixture", defaultMode: profile.defaultMode } });
             return;
           case "sessions":
             emit({ type: "sessions", requestId: input.requestId, sessions: [] });
@@ -131,6 +224,8 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             return prompt(input);
           case "session.permission":
             return sessions.get(input.sessionId)?.active?.respond?.(input);
+          case "session.configure":
+            return configure(input);
           case "session.interrupt": {
             const active = sessions.get(input.sessionId)?.active;
             if (active) finish(input.sessionId, active, "canceled");

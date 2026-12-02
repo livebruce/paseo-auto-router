@@ -77,8 +77,8 @@ try {
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
 
-  // On a busy machine the daemon reports its server ID, and the app its plugin list, a little late.
-  const serverId = await scratch.eventually(() => JSON.stringify(scratch.json("daemon", "status")).match(/srv_[A-Za-z0-9]+/)?.[0], "the daemon's server ID");
+  // Server IDs may contain "_" and "-", so read the field rather than matching a pattern.
+  const serverId = await scratch.eventually(() => scratch.json("daemon", "status").serverId, "the daemon's server ID");
   const openSettings = () =>
     scratch.eventually(async () => {
       await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
@@ -147,8 +147,26 @@ try {
   await openWorkspace();
   await openDraft();
   await chooseModel("auto-router", "auto");
+  // Auto's own controls: thinking, permissions and speed, with Auto, Ask and Normal by default.
+  const control = (id) => page.getByTestId(id).filter({ visible: true }).first();
+  const shows = async (id, text) => assert.equal((await control(id).innerText()).trim(), text, `${id} should show ${text}`);
+  await shows("agent-thinking-selector", "Auto");
+  await shows("mode-control", "Ask");
+  await shows("agent-feature-speed", "Normal");
+  await control("mode-control").click();
+  for (const name of ["Ask", "Accept edits", "Auto-review", "Full access", "Plan"]) await picker.getByText(name, { exact: true }).waitFor();
+  await picker.getByText("Plan", { exact: true }).click();
+  await control("agent-feature-speed").click();
+  await picker.getByText("Fast", { exact: true }).click();
+  await shows("mode-control", "Plan");
+  await shows("agent-feature-speed", "Fast");
   await send("Update the docs");
   const planner = await reply("fixture-planner", "Update the docs");
+  await shows("mode-control", "Plan");
+  await shows("agent-feature-speed", "Fast");
+  const plannerDelegate = scratch.json("agent", "ls", "--global").find((agent) => (agent.name ?? agent.Name ?? "").startsWith("Auto · fixture-planner"));
+  assert.match(scratch.command(["agent", "logs", plannerDelegate.id ?? plannerDelegate.Id]), /Running in plan mode/, "Plan should reach the Claude-style delegate as its Plan mode");
+  console.log("PASS UI: an Auto chat showed Thinking, Permissions and Speed; Plan and Fast chosen in the composer reached the delegate");
   // The timeline folds tool, reasoning and notification rows into one group until it is opened.
   await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
   await page.getByText(/Auto → Docs · fixture-planner \(thinking: High\) · matched “docs”/).waitFor();
@@ -184,7 +202,7 @@ try {
   await send("/reroute fixture-builder/fixture Finish with the builder.");
   const builder = await reply("fixture-builder", "Finish with the builder.", { attachments: "handoff-summary" });
   await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
-  await page.getByText(/Auto → fixture-builder\/fixture · chosen with \/reroute/).waitFor();
+  await page.getByText(/Auto → fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/).waitFor();
   await send("Keep going");
   assert.equal(await reply("fixture-builder", "Keep going"), builder);
   await page.screenshot({ path: join(scratch.root, "auto-chat.png") });

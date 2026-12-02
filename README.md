@@ -59,6 +59,21 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 - **Sticky delegate.** The first message picks the tier and creates a delegate agent (a child of the Auto chat, in the same workspace). Later messages go to it, and the tier never changes on its own. The binding lives in Auto's provider persistence, so it survives daemon restarts.
 - **Fallback only before sending, within the tier.** Models that are missing, disabled, unavailable, over their usage limit, or unable to read an attached image are skipped, and a creation failure moves on to the next model in the same tier. After `send`, a failure is reported and nothing is retried elsewhere.
 - **Route note.** Each new delegate is announced in the chat, for example `Auto → Complex · claude/opus (thinking: High) · matched “review”. Skipped codex/gpt-5.5 (5-hour usage at 93%).`
+- **Composer controls.** An Auto chat has its own Thinking, Permissions and Speed controls, set before the first message or at any time after. Auto translates them for whichever provider the chat runs on, and `/reroute` and a replacement delegate keep them.
+  - **Thinking:** Auto (the default) uses the tier entry's thinking, or Medium when the entry has none. Low, Medium, High or Max overrides the entry. A level the model lacks becomes the nearest lower one, and the route note says so: `(thinking: High, Max not offered)`. Paseo cannot change thinking on a running model, so a change mid-chat restarts the same model with your next message, with a handoff summary.
+  - **Permissions:** Ask (the default), Accept edits, Auto-review, Full access and Plan. A mode the provider lacks falls back to the next safer one, with a note. A change reaches the running model with your next message.
+
+    | Auto | Claude Code | Codex | OpenCode |
+    | --- | --- | --- | --- |
+    | Ask | Always Ask | Default Permissions | Build |
+    | Accept edits | Accept File Edits | Default Permissions (fallback) | Build (fallback) |
+    | Auto-review | Auto mode | Auto-review | Build (fallback) |
+    | Full access | Bypass | Full Access | Build + Auto-accept |
+    | Plan | Plan Mode | Default Permissions + Plan | Plan |
+
+    Auto picks the column from the mode IDs a provider reports, so a provider that names its modes like one of these gets the same table. Any other provider keeps its default mode for Ask and gets Plan only if it has a mode called `plan`.
+  - **Speed:** Normal (the default), Flex or Fast. Only Codex has a speed setting, and the change applies at once; other providers ignore it.
+  - **Chats from before v0.4** show the closest values to what their model runs with, and nothing changes until you pick one.
 - **Usage on a running chat.** A chat whose model goes over its limit stays on it. Auto warns once per usage window and suggests `/reroute`.
 - **Relayed output.** Assistant text, reasoning, tool calls, todos, errors and notifications from the delegate appear in the Auto chat. Its permission requests appear on Auto and the answer goes back to the delegate.
 - **`/reroute [tier | provider/model] [instructions]`.** Starts a new delegate with a `<chat-history-summary>` text attachment. With a tier name, Auto uses that tier. With a target, Auto uses exactly that. With neither, Auto moves to the next model in the chat's tier (in a most-headroom tier, the one with the most headroom other than the current), then to the default tier.
@@ -73,6 +88,8 @@ Auto does not classify prompts with a model, weigh providers against each other,
 - **Reload agent** on the Auto chat logs a "diverged" provider-history warning. Paseo owns Auto's history, so Auto replays nothing. The chat is unchanged.
 - Auto learns its own agent ID from an `agent.open.before` hook, because provider connections receive neither the Paseo API nor the agent ID.
 - Route notes and reasoning appear inside the timeline's collapsed tool group.
+- A control change the provider refuses, such as during a turn, keeps the old value, and the chat says why.
+- Provider-only extras such as Claude's Ultracode or OpenCode's Auto-accept on its own are not shown on Auto.
 - Usage comes from Paseo's usage sources, which are keyed by source ID. Auto matches a source to the provider with the same ID (for example the `codex` source to the `codex` provider). A provider with no matching source shows "usage unknown".
 
 ## Test
@@ -83,10 +100,12 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
-node test/e2e/cli.test.mjs "$prefix"     # 21 scenarios, fixture providers, no credentials
-node test/e2e/ui.test.mjs "$prefix"      # 8 scenarios in the bundled web UI, needs Google Chrome
+node test/e2e/cli.test.mjs "$prefix"     # 28 scenarios, fixture providers, no credentials
+node test/e2e/ui.test.mjs "$prefix"      # 9 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/installed.mjs "$prefix"    # 8 scenarios on your running daemon with the plugin installed; real usage
+node test/e2e/settings-check.mjs "$prefix"            # your saved tiers on your daemon, incl. Plan/High/Fast on every model; real usage
+node test/e2e/settings-check.mjs "$prefix" --scratch  # the same on a scratch daemon with this checkout's plugin
 node test/e2e/cli.test.mjs "$prefix" --serve-ui   # starts the scratch daemon for manual testing
 ```
 

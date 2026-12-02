@@ -1,9 +1,14 @@
 // Live check of the routing settings saved on an existing daemon. It does not change them.
-// Usage: node test/e2e/settings-check.mjs /npm-prefix-with-@getpaseo/cli [--host 127.0.0.1:6767] [--home ~/.paseo]
+// Usage: node test/e2e/settings-check.mjs /npm-prefix-with-@getpaseo/cli [--host 127.0.0.1:6767] [--home ~/.paseo] [--scratch]
 //
 // For each tier it sends a message that should land there, checks the route, then uses /reroute to
-// reach every other enabled model in the tier and checks that each one answers. It costs real usage
-// (one short reply per model). Chats and the workspace are archived at the end.
+// reach every other enabled model in the tier and checks that each one answers. Then it opens a chat
+// in Plan with High thinking, sets Fast, and /reroutes through the tier again, checking that each
+// model was started with Auto's controls translated for its provider. It costs real usage (a few
+// short replies per model). Chats and the workspace are archived at the end.
+//
+// --scratch runs it on a throwaway daemon with this checkout's plugin and the saved settings,
+// using your real provider logins, so a new build can be checked before it is installed.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
@@ -16,8 +21,17 @@ const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
 const prefix = args[0] && resolve(args[0]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
-const host = option("--host", "127.0.0.1:6767");
-const home = option("--home", join(homedir(), ".paseo"));
+let host = option("--host", "127.0.0.1:6767");
+let home = option("--home", join(homedir(), ".paseo"));
+const savedSettings = JSON.parse(readFileSync(join(home, "plugin-settings/auto-router/routing.json"), "utf8"));
+let scratch;
+if (args.includes("--scratch")) {
+  const { createScratch } = await import("./harness.mjs");
+  scratch = await createScratch({ prefix, enable: ["claude", "codex", "opencode"], routing: savedSettings.values });
+  host = scratch.endpoint;
+  home = scratch.home;
+  console.log(`Scratch daemon ${scratch.version} at ${scratch.root}`);
+}
 
 const cli = join(prefix, "node_modules/.bin/paseo");
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_")));
@@ -73,7 +87,7 @@ async function turn(id, text, { fresh = false } = {}) {
     if (agent.PendingPermissions?.length) throw Object.assign(new Error(`unexpected permission ${JSON.stringify(agent.PendingPermissions)}`), { fatal: true });
     const status = agent.Status.toLowerCase();
     if (status.includes("error")) {
-      const error = items.slice(start + 1).filter((item) => /error/i.test(item.type) || item.level === "error" || item.type === "notification").map((item) => item.message ?? item.text ?? JSON.stringify(item)).join(" | ");
+      const error = items.slice(start + 1).filter((item) => (/error/i.test(item.type) || item.level === "error" || item.type === "notification") && !/^Auto → /.test(item.message ?? "")).map((item) => item.message ?? item.text ?? JSON.stringify(item)).join(" | ");
       throw Object.assign(new Error(`turn failed: ${error || JSON.stringify(agent.LastError ?? agent.Status)}`), { fatal: true });
     }
     if (status !== "idle") return false;
@@ -126,8 +140,60 @@ async function checkTier(values, tier) {
   }
 }
 
+/** What each provider should get for Plan, and its speed option for Fast. */
+const EXPECTED = {
+  claude: { mode: "plan", options: {} },
+  codex: { mode: "auto", options: { plan_mode: true, service_tier: "priority" } },
+  opencode: { mode: "plan", options: { auto_accept: false } },
+};
+
+async function checkControls(values, tier) {
+  const entries = tier.entries.filter((entry) => entry.enabled !== false);
+  const keyword = tier.keywords[0];
+  if (!keyword && tier.id !== values.defaultTierId) return;
+  const text = keyword ? `${keyword}: reply with exactly the word READY` : "Reply with exactly the word READY";
+  const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--mode", "plan", "--thinking", "high", "--no-wait", text).agentId;
+  created.push(id);
+  await turn(id, text, { fresh: true });
+  await client.setAgentOptions(id, { speed: "fast" });
+  const checkDelegate = async (target) => {
+    const delegates = json("agent", "ls", "--global").map((agent) => inspect(idOf(agent))).filter((agent) => agent.ParentAgentId === id);
+    const newest = delegates.sort((a, b) => a.CreatedAt.localeCompare(b.CreatedAt)).at(-1);
+    const agent = (await client.fetchAgent({ agentId: newest.Id })).agent;
+    const provider = target.split("/")[0];
+    const expected = EXPECTED[provider];
+    const note = (await routeNotes(id)).at(-1);
+    assert(note.includes(target), `expected ${target}: ${note}`);
+    if (expected) assert.equal(agent.currentModeId, expected.mode, `${target} mode`);
+    for (const [key, value] of Object.entries(expected?.options ?? {})) assert.equal(agent.options?.[key], value, `${target} option ${key}`);
+    const offered = (await client.listProviderModels(provider).catch(() => ({ models: [] }))).models?.find((model) => model.id === target.slice(provider.length + 1))?.thinkingOptions?.map((option) => option.id) ?? [];
+    const thinking = offered.includes("high") ? "high" : agent.thinkingOptionId;
+    assert.equal(agent.thinkingOptionId, thinking, `${target} thinking`);
+    console.log(`PASS: ${tier.name} in Plan/High/Fast → ${target} runs mode ${agent.currentModeId}, thinking ${agent.thinkingOptionId}, options ${JSON.stringify(agent.options ?? {})}`);
+  };
+  const startNote = (await routeNotes(id))[0];
+  const chosen = entries.find((entry) => startNote.includes(` · ${targetOf(entry)}`));
+  try {
+    await checkDelegate(targetOf(chosen));
+  } catch (error) {
+    failures.push(`${tier.name} controls → ${targetOf(chosen)}: ${error.message.split("\n")[0]}`);
+    console.log(`FAIL: ${tier.name} controls → ${targetOf(chosen)}: ${error.message.split("\n")[0]}`);
+  }
+  for (const entry of entries.filter((candidate) => candidate !== chosen)) {
+    const target = targetOf(entry);
+    try {
+      await turn(id, `/reroute ${target} Reply with exactly the word MOVED`);
+      await checkDelegate(target);
+    } catch (error) {
+      failures.push(`${tier.name} controls → ${target}: ${error.message.split("\n")[0]}`);
+      console.log(`FAIL: ${tier.name} controls → ${target}: ${error.message.split("\n")[0]}`);
+      if (inspect(id).Status.toLowerCase().includes("running")) command(["agent", "stop", id]);
+    }
+  }
+}
+
 try {
-  const settings = JSON.parse(readFileSync(join(home, "plugin-settings/auto-router/routing.json"), "utf8"));
+  const settings = savedSettings;
   console.log(`Settings schema v${settings.version}, ${settings.values.tiers.length} tiers, default ${settings.values.defaultTierId}`);
   workspace = json("workspace", "create", "--isolation", "local", "--path", cwd, "--title", "Auto router settings check").workspaceId;
   for (const tier of settings.values.tiers) {
@@ -136,6 +202,16 @@ try {
     } catch (error) {
       failures.push(`${tier.name}: ${error.message.split("\n")[0]}`);
       console.log(`FAIL: ${tier.name}: ${error.message.split("\n")[0]}`);
+    }
+  }
+  if (!args.includes("--skip-controls")) {
+    for (const tier of settings.values.tiers) {
+      try {
+        await checkControls(settings.values, tier);
+      } catch (error) {
+        failures.push(`${tier.name} controls: ${error.message.split("\n")[0]}`);
+        console.log(`FAIL: ${tier.name} controls: ${error.message.split("\n")[0]}`);
+      }
     }
   }
   for (const id of created) command(["agent", "archive", id]);
@@ -167,4 +243,5 @@ try {
     }
   }
   await client.close().catch(() => undefined);
+  await scratch?.stop();
 }
