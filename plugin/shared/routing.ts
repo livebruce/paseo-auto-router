@@ -21,6 +21,8 @@ export interface Candidate {
   /** `claude/opus (thinking: high)` */
   label: string;
   quota?: QuotaState;
+  /** Why this model came first in a "most usage headroom" tier, e.g. `most usage headroom (5-hour 22%)`. */
+  why?: string;
 }
 
 export interface RoutePlan {
@@ -123,7 +125,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
-    plan.candidates = fine;
+    plan.candidates = byHeadroom(fine, entries);
     for (const candidate of over) {
       const peak = candidate.quota!.peak!;
       plan.skipped.push({ label: candidate.label, reason: `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
@@ -139,6 +141,34 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     plan.error = `No model in ${tier.name} can read images. Turn on “Can read images” for one in Settings → Plugins → Auto router, remove the image, or use /reroute with a provider that reads images.`;
   }
   return plan;
+}
+
+/**
+ * In a tier set to "most usage headroom", models with known usage under the limit come first,
+ * lowest peak first, then models with unknown usage in list order. Ties keep list order. Runs of
+ * candidates from other tiers keep their order.
+ */
+function byHeadroom(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tier: Tier }>): Candidate[] {
+  const pickOf = new Map(entries.map(({ tier }) => [tier.id, tier.pick]));
+  const out: Candidate[] = [];
+  for (let start = 0; start < fine.length; ) {
+    let end = start;
+    while (end < fine.length && fine[end]!.tierId === fine[start]!.tierId) end += 1;
+    const run = fine.slice(start, end);
+    if (pickOf.get(run[0]!.tierId ?? "") === "headroom") {
+      const known = run.filter((candidate) => candidate.quota?.level === "ok").sort((a, b) => a.quota!.peak!.usedPct - b.quota!.peak!.usedPct);
+      const unknown = run.filter((candidate) => candidate.quota?.level !== "ok");
+      const sorted = [...known, ...unknown];
+      const first = sorted[0]!;
+      const peak = first.quota?.peak;
+      sorted[0] = { ...first, why: peak ? `most usage headroom (${peak.label} ${Math.round(peak.usedPct)}%)` : "most usage headroom (usage unknown)" };
+      out.push(...sorted);
+    } else {
+      out.push(...run);
+    }
+    start = end;
+  }
+  return out;
 }
 
 /** Routes the first message of a chat: picks a tier, then orders that tier's entries. */
@@ -172,7 +202,8 @@ export function planNext(values: RoutingValues, current: CurrentRoute, options: 
   const tier = findTier(values, current.tierId) ?? defaultTier(values);
   const own = enabledEntries(tier);
   const at = own.findIndex((entry) => entry.id === current.entryId || targetOf(entry) === current.target);
-  const rotated = at === -1 ? own : [...own.slice(at + 1), ...own.slice(0, at + 1)];
+  // A headroom tier is ordered by usage, not position; moving the current model last is enough.
+  const rotated = at === -1 || tier.pick === "headroom" ? own : [...own.slice(at + 1), ...own.slice(0, at + 1)];
   const fallback = defaultTier(values);
   const ordered = [
     ...rotated.map((entry) => ({ entry, tier })),
@@ -255,7 +286,7 @@ export function firstRunCandidates(
 
 /** `Auto → Complex · claude/opus (thinking: high) · matched “review”. Skipped …` */
 export function routeNote(plan: Pick<RoutePlan, "tier" | "reason" | "skipped" | "notes">, chosen: Candidate, extraSkipped: RoutePlan["skipped"] = []): string {
-  const parts = `Auto → ${[chosen.tierName ?? plan.tier?.name, chosen.label, plan.reason].filter(Boolean).join(" · ")}`;
+  const parts = `Auto → ${[chosen.tierName ?? plan.tier?.name, chosen.label, plan.reason, chosen.why].filter(Boolean).join(" · ")}`;
   const skipped = [...plan.skipped, ...extraSkipped];
   const tail = [
     ...plan.notes,

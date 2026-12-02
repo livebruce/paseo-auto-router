@@ -36,6 +36,8 @@ export const ROUTING = {
       pattern: "",
       entries: [entry("planning-main", "fixture-planner", { thinking: "high", readsImages: false }), entry("planning-next", "fixture-builder")],
     },
+    // Listed second, but fixture-builder has known usage headroom and fixture-planner has none known.
+    { id: "spread", name: "Spread", keywords: ["spread"], pattern: "", pick: "headroom", entries: [entry("spread-main", "fixture-planner"), entry("spread-next", "fixture-builder")] },
     { id: "default", name: "Default", keywords: [], pattern: "", entries: [entry("default-main", "fixture-builder")] },
   ],
   defaultTierId: "default",
@@ -86,7 +88,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   }));
   // Host settings live in $PASEO_HOME/plugin-settings/<installation>/<settings id>.json.
   mkdirSync(join(home, "plugin-settings/auto-router"), { recursive: true });
-  writeFileSync(join(home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 2, values: routing }));
+  writeFileSync(join(home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 3, values: routing }));
 
   const version = execFileSync(cli, ["--version"], { env, encoding: "utf8" }).trim();
   if (expectedVersion) assert.equal(version, expectedVersion);

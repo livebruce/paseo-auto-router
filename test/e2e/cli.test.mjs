@@ -35,7 +35,7 @@ function delegatesOf(autoId) {
 async function scenarios() {
   // The settings store reads its file on every read, so a test can change routes while the daemon runs.
   const settingsFile = join(scratch.home, "plugin-settings/auto-router/routing.json");
-  const setRouting = (values, version = 2) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
+  const setRouting = (values, version = 3) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
   // First, on a fresh daemon: providers still report `loading` until their catalogue is probed.
   setRouting({});
   const fresh = run("Write a summary");
@@ -168,6 +168,22 @@ async function scenarios() {
   assert.equal(warnings.length, 1, "the usage warning appears once per window");
   setRouting(ROUTING);
   console.log("PASS: a running chat over its limit stayed put and warned once");
+
+  const spread = run("Spread the load");
+  assert.equal(spread.status, "completed");
+  answeredBy(logs(spread.agentId), "fixture-builder", "Spread the load");
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-builder\/fixture · matched “spread” · most usage headroom \(5-hour 60%\)\./);
+  assert.equal(send(spread.agentId, "/reroute Take over.").status, "completed");
+  answeredBy(logs(spread.agentId), "fixture-planner", "Take over.");
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture · chosen with \/reroute\./);
+  console.log("PASS: a most-usage-headroom tier chose the model with known room over the first one, and /reroute moved to the other");
+
+  const v2 = { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread").map(({ pick: _pick, ...tier }) => tier) };
+  setRouting(v2, 2);
+  const fromV2 = run("Plan from v2 settings");
+  assert.equal(fromV2.status, "completed");
+  assert.match(await notes(fromV2.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · matched “plan”\./);
+  console.log("PASS: v2 settings were migrated to v3 and route in order as before");
 
   setRouting(ROUTING_V1, 1);
   const migrated = run("Review the migration");

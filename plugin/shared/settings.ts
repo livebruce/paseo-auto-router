@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export const AUTO_PROVIDER_ID = "auto-router";
 export const MAX_TIERS = 5;
-export const MAX_ENTRIES = 5;
+export const MAX_ENTRIES = 10;
 
 const PROVIDER_ID = /^[a-z][a-z0-9._-]*$/;
 /** `provider` or `provider/model`, the same form `paseo run --provider` accepts. */
@@ -42,17 +42,25 @@ export const TierSchema = z.object({
   /** Optional case-insensitive regular expression, checked after the keywords. */
   pattern: z.string().default("").refine((value) => value === "" || isValidPattern(value), "Enter a valid regular expression"),
   entries: z.array(EntrySchema).max(MAX_ENTRIES, `A tier holds at most ${MAX_ENTRIES} models`).default([]),
+  /**
+   * How a new chat picks among the tier's models: the first that can start, or the one whose
+   * provider has the most usage headroom. Either way the rest are fallbacks.
+   */
+  pick: z.enum(["order", "headroom"]).default("order"),
 });
 
+export type TierPick = Tier["pick"];
+
 export const DEFAULT_TIERS: Tier[] = [
-  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [] },
-  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [] },
+  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order" },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order" },
   {
     id: "complex",
     name: "Complex",
     keywords: ["plan", "review", "architecture", "design", "refactor", "investigate", "debug"],
     pattern: "",
     entries: [],
+    pick: "order",
   },
 ];
 
@@ -142,20 +150,29 @@ export function migrateV1(input: unknown): RoutingValues {
     keywords: [],
     pattern: group.patterns.length === 1 ? group.patterns[0]! : group.patterns.map((pattern) => `(?:${pattern})`).join("|"),
     entries: chain(target),
+    pick: "order",
   }));
   const defaultId = slug("Default", taken);
   const defaultEntries = old.defaultTarget ? chain(old.defaultTarget) : [...new Set(old.fallbacks)].slice(0, MAX_ENTRIES).map(entry);
   return RoutingValuesSchema.parse({
-    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries }],
+    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order" }],
     defaultTierId: defaultId,
     handoffBudgetChars: Math.min(100_000, Math.max(2_000, old.handoffBudgetChars)),
   });
 }
 
+/**
+ * v1 (rules) becomes tiers; v2 tiers gain `pick`, which the schema defaults to "order", so a
+ * migrated tier routes exactly as before.
+ */
+export function migrate(values: unknown, fromVersion: number): unknown {
+  return fromVersion === 1 ? migrateV1(values) : values;
+}
+
 export const routingSettings = defineSettings({
   id: "routing",
   scope: "host",
-  version: 2,
+  version: 3,
   schema: RoutingValuesSchema,
-  migrate: (values, fromVersion) => (fromVersion === 1 ? migrateV1(values) : values),
+  migrate,
 });

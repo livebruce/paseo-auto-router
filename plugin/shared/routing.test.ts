@@ -14,7 +14,7 @@ import {
   planRoute,
   routeNote,
 } from "./routing";
-import { DEFAULT_TIERS, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
+import { DEFAULT_TIERS, migrate, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
 
 let next = 0;
 const entry = (provider: string, model = "", extra: Partial<Entry> = {}): Entry => ({
@@ -147,6 +147,54 @@ describe("quota", () => {
   });
 });
 
+describe("most usage headroom", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  const usage = usageMap([
+    { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 70 }] },
+    { providerId: "pi", windows: [{ id: "5h", label: "5-hour", usedPct: 20 }] },
+    { providerId: "omp", windows: [{ id: "5h", label: "5-hour", usedPct: 95 }] },
+  ]);
+  const spread = RoutingValuesSchema.parse({
+    tiers: [
+      {
+        id: "spread",
+        name: "Spread",
+        pick: "headroom",
+        entries: [entry("claude", "opus"), entry("codex", "gpt"), entry("omp", "x"), entry("pi", "y"), entry("gemini", "z")],
+      },
+    ],
+    defaultTierId: "spread",
+  });
+
+  it("puts known headroom first, then unknown usage in list order, then models over the limit", () => {
+    const plan = planRoute(spread, "anything", { hasImages: false, usage, now });
+    expect(targets(plan)).toEqual(["pi/y", "codex/gpt", "claude/opus", "gemini/z"]);
+    expect(plan.skipped).toEqual([{ label: "omp/x", reason: "5-hour usage at 95%" }]);
+    expect(routeNote(plan, plan.candidates[0]!)).toBe(
+      "Auto → Spread · pi/y · no keywords matched · most usage headroom (5-hour 20%). Skipped omp/x (5-hour usage at 95%).",
+    );
+  });
+
+  it("says when no model's usage is known", () => {
+    expect(planRoute(spread, "x", { hasImages: false, now }).candidates[0]).toMatchObject({ target: "claude/opus", why: "most usage headroom (usage unknown)" });
+  });
+
+  it("moves a reroute to the model with the most headroom other than the current one", () => {
+    const current = spread.tiers[0]!.entries[3]!;
+    expect(targets(planNext(spread, { target: "pi/y", tierId: "spread", entryId: current.id }, { hasImages: false, usage, now }))).toEqual([
+      "codex/gpt",
+      "claude/opus",
+      "gemini/z",
+      "pi/y",
+    ]);
+  });
+
+  it("keeps list order in an in-order tier", () => {
+    const ordered = { ...spread, tiers: [{ ...spread.tiers[0]!, pick: "order" as const }] };
+    expect(targets(planRoute(ordered, "x", { hasImages: false, usage, now }))).toEqual(["claude/opus", "codex/gpt", "pi/y", "gemini/z"]);
+  });
+});
+
 describe("reroute", () => {
   const known = new Set(["codex", "claude"]);
   it("parses a tier name, a target, or plain instructions", () => {
@@ -245,6 +293,19 @@ describe("settings", () => {
     expect(migrated.defaultTierId).toBe("default");
     expect(migrated.handoffBudgetChars).toBe(2000);
     expect(planRoute(migrated, "plan the docs", none).candidates[0]?.target).toBe("claude/opus");
+  });
+
+  it("migrates v2 tiers to v3 with in-order picking, and v1 through to v3", () => {
+    const v2 = { tiers: [{ id: "a", name: "A", keywords: ["x"], pattern: "", entries: [entry("codex")] }], defaultTierId: "a" };
+    const parsed = RoutingValuesSchema.parse(migrate(v2, 2));
+    expect(parsed.tiers[0]).toMatchObject({ pick: "order", keywords: ["x"], entries: [{ provider: "codex" }] });
+    expect(RoutingValuesSchema.parse(migrate({ defaultTarget: "codex" }, 1)).tiers[0]?.pick).toBe("order");
+  });
+
+  it("allows ten models in a tier, not eleven", () => {
+    const tier = (count: number) => ({ tiers: [{ id: "a", name: "A", entries: Array.from({ length: count }, () => entry("codex")) }], defaultTierId: "a" });
+    expect(RoutingValuesSchema.safeParse(tier(10)).success).toBe(true);
+    expect(RoutingValuesSchema.safeParse(tier(11)).success).toBe(false);
   });
 
   it("migrates empty v0.1 settings to an unconfigured default tier", () => {

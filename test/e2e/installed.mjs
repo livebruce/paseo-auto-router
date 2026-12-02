@@ -68,7 +68,7 @@ const settingsFile = join(home, "plugin-settings/auto-router/routing.json");
 const originalSettings = existsSync(settingsFile) ? readFileSync(settingsFile, "utf8") : null;
 const setRouting = (values) => {
   mkdirSync(join(home, "plugin-settings/auto-router"), { recursive: true });
-  writeFileSync(settingsFile, JSON.stringify({ version: 2, values }));
+  writeFileSync(settingsFile, JSON.stringify({ version: 3, values }));
 };
 const clearRouting = () => rmSync(settingsFile, { force: true });
 

@@ -6,9 +6,9 @@ A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a t
 
 Requires Paseo `0.19.0-beta.1` or later.
 
-| A tier's models | Try it, with a model skipped for usage | Auto chat after `/reroute` |
-| --- | --- | --- |
-| ![A tier with a main model and a fallback](docs/screenshots/settings.png) | ![Try it preview](docs/screenshots/settings-preview.png) | ![Auto chat](docs/screenshots/auto-chat.png) |
+| Overview and Try it | A tier tab | Adding models | Auto chat after `/reroute` |
+| --- | --- | --- | --- |
+| ![Overview tab with tier summaries and the Try it preview](docs/screenshots/settings-preview.png) | ![A tier tab with two models, one expanded](docs/screenshots/settings.png) | ![The model picker](docs/screenshots/settings-picker.png) | ![Auto chat](docs/screenshots/auto-chat.png) |
 
 ## Layout
 
@@ -36,20 +36,23 @@ Auto works right away. Opening **Settings → Plugins → Auto router** for the 
 
 ## Configure
 
-Settings save as you change them. Dropdowns, switches and reordering save at once. Text fields save after you stop typing for a moment, because the SDK's text input has no blur event.
+The settings screen has an **Overview** tab and one tab per tier, plus **＋** to add a tier. A tier's tab shows a warning dot when none of its models can start or every one is over its usage limit. The screen opens on Overview each time; the SDK gives settings screens no URL to remember a tab in, and the tier tabs follow your tiers, so the bar is drawn by the plugin rather than the host.
+
+Settings save as you change them. Dropdowns, switches, ticks and reordering save at once. Text fields save after you stop typing for a moment, because the SDK's text input has no blur event.
 
 | Setting | Meaning |
 | --- | --- |
-| Tiers | Up to 5, checked in the order shown. A tier matches when one of its keywords appears in the first message as a whole word or phrase, in any case. An optional regular expression (under **Pattern**) is checked after the keywords. The first match wins. |
+| Tiers | Up to 5, checked top to bottom on Overview (left to right in the tabs); reorder with ↑/↓ there or **Move left / right** on a tier's tab. A tier matches when one of its keywords appears in the first message as a whole word or phrase, in any case. An optional regular expression (under **Pattern**) is checked after the keywords. The first match wins. |
 | Chats that match no keywords go to | The default tier. It catches everything else, so it has no keywords. |
-| Models in a tier | Up to 5. The first is the main model, the rest are fallbacks tried in order. Each has a **Provider** and **Model** dropdown, and **Thinking** when the model has thinking levels. Models come from the ones you ticked in Settings → Providers, or every current model when you ticked none. |
+| Models in a tier | Up to 10. **Add models** opens a checklist grouped by provider: each provider's default model, then the models you ticked in Settings → Providers (or every current model when you ticked none). Tick several at once; new ones go to the end, unticking removes. Unavailable providers are greyed out with the reason. Each model is one row with its usage, an on/off switch, ↑/↓ and Remove; **Edit** shows its Model, **Thinking** (when the model has levels), Can read images and usage limit. |
+| Pick | **In order** (default): a new chat goes to the first model that can start. **Most usage headroom**: it goes to the model whose provider has the lowest usage peak. Models with unknown usage come after those with known room, models over the limit last, and ties keep list order. Either way the rest are fallbacks. |
 | Can read images | When off, the model is skipped for messages with images. If no model in the tier can read images, the message fails before anything is sent, with guidance. |
 | Use this model | Turn a model off without removing it. A tier with no model turned on sends its chats to the default tier. |
 | Skip a model when its usage is above | The usage limit, 90% by default, with an optional per-model override. Auto reads the usage windows Paseo shows in Settings → Usage and skips a model whose provider is over the limit while another model in the tier has room. When every model is over, Auto uses the one with the most headroom and says so. Unknown usage never blocks a model. Balances are not counted. |
-| Try it | Type a message to see which tier, model and fallbacks Auto would use, with current provider status and usage. |
+| Try it | On Overview. Type a message to see which tier, model and fallbacks Auto would use, and why, with current provider status and usage. |
 | Advanced | Handoff size (characters of history a replacement delegate receives) and **Reset to defaults**, which asks for confirmation. |
 
-Settings from v0.1 migrate on first read. Each rule becomes a tier with the rule's regular expression, trying the rule's target, then the old default, then the old fallbacks. The old default and fallbacks become the default tier, and text-only targets have **Can read images** turned off.
+Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they route exactly as before. From v0.1, each rule becomes a tier with the rule's regular expression, trying the rule's target, then the old default, then the old fallbacks. The old default and fallbacks become the default tier, and text-only targets have **Can read images** turned off.
 
 ## How it behaves
 
@@ -58,7 +61,7 @@ Settings from v0.1 migrate on first read. Each rule becomes a tier with the rule
 - **Route note.** Each new delegate is announced in the chat, for example `Auto → Complex · claude/opus (thinking: High) · matched “review”. Skipped codex/gpt-5.5 (5-hour usage at 93%).`
 - **Usage on a running chat.** A chat whose model goes over its limit stays on it. Auto warns once per usage window and suggests `/reroute`.
 - **Relayed output.** Assistant text, reasoning, tool calls, todos, errors and notifications from the delegate appear in the Auto chat. Its permission requests appear on Auto and the answer goes back to the delegate.
-- **`/reroute [tier | provider/model] [instructions]`.** Starts a new delegate with a `<chat-history-summary>` text attachment. With a tier name, Auto uses that tier. With a target, Auto uses exactly that. With neither, Auto moves to the next model in the chat's tier, then to the default tier.
+- **`/reroute [tier | provider/model] [instructions]`.** Starts a new delegate with a `<chat-history-summary>` text attachment. With a tier name, Auto uses that tier. With a target, Auto uses exactly that. With neither, Auto moves to the next model in the chat's tier (in a most-headroom tier, the one with the most headroom other than the current), then to the default tier.
 - **Lost delegate.** If the delegate was archived or deleted, the next message starts a new one in the same tier with a handoff summary.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
@@ -80,7 +83,7 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
-node test/e2e/cli.test.mjs "$prefix"     # 19 scenarios, fixture providers, no credentials
+node test/e2e/cli.test.mjs "$prefix"     # 21 scenarios, fixture providers, no credentials
 node test/e2e/ui.test.mjs "$prefix"      # 8 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/installed.mjs "$prefix"    # 8 scenarios on your running daemon with the plugin installed; real usage

@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createScratch } from "./harness.mjs";
+import { createScratch, ROUTING } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli and playwright-core");
 const { chromium } = await import(pathToFileURL(join(prefix, "node_modules/playwright-core/index.mjs")));
-const scratch = await createScratch({ prefix, web: true });
+// Four tiers, so the test can add a fifth.
+const scratch = await createScratch({ prefix, web: true, routing: { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread") } });
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 const url = `http://${scratch.endpoint}/`;
 const browser = await chromium.launch({ executablePath: process.env.PASEO_E2E_CHROME ?? "/usr/bin/google-chrome", headless: true });
@@ -76,41 +77,71 @@ try {
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
 
-  const serverId = JSON.stringify(scratch.json("daemon", "status")).match(/srv_[A-Za-z0-9]+/)?.[0];
-  assert(serverId, "daemon status should report a server ID");
-  await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
+  // On a busy machine the daemon reports its server ID, and the app its plugin list, a little late.
+  const serverId = await scratch.eventually(() => JSON.stringify(scratch.json("daemon", "status")).match(/srv_[A-Za-z0-9]+/)?.[0], "the daemon's server ID");
+  const openSettings = () =>
+    scratch.eventually(async () => {
+      await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
+      return page.getByTestId("auto-router-settings").waitFor({ timeout: 10_000 }).then(() => true, () => false);
+    }, "the Auto router settings screen", 6);
+  await openSettings();
   await page.getByTestId("auto-router-settings").waitFor();
-  assert.equal(await (await field("auto-router-tier-2-name")).inputValue(), "Planning");
-  await page.getByTestId("auto-router-tier-1-entry-0-usage").getByText(/5-hour 60%\. Over the limit/).waitFor();
+  const tabs = page.getByRole("tab");
+  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Broken first", "Quota", "Planning", "Default"]);
+  await page.getByTestId("auto-router-overview-tier-2").getByText(/Main: fixture-planner\/fixture \(thinking: High\) \+ 1 more · 2 keywords · in order/).waitFor();
   await (await field("auto-router-preview-input")).fill("Please review this");
   await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();
-  console.log("PASS UI: the screen showed the tiers and live usage, and Try it previewed a route");
+  await page.getByTestId("auto-router-tab-tier-1").click();
+  await page.getByTestId("auto-router-tier-1-entry-0").getByText(/5-hour 60% · over the limit/).waitFor();
+  console.log("PASS UI: Overview summarised each tier and previewed a route; a tier tab showed live usage on compact rows");
 
-  await page.getByTestId("auto-router-add-tier").getByRole("button").first().click();
+  await page.getByTestId("auto-router-tab-add").click();
+  assert.equal(await (await field("auto-router-tier-4-name")).inputValue(), "Tier 5");
+  assert.equal(await page.getByTestId("auto-router-tab-add").count(), 0, "a sixth tier cannot be added");
   await (await field("auto-router-tier-4-name")).fill("Docs");
   await (await field("auto-router-tier-4-keywords")).fill("docs, readme");
-  await page.getByTestId("auto-router-tier-4-add-entry").getByRole("button").first().click();
-  await choose("auto-router-tier-4-entry-0-provider", "fixture-planner (test)");
+  await page.getByTestId("auto-router-tier-4-add-models").getByRole("button").first().click();
+  await page.getByTestId("auto-router-picker").waitFor();
+  await page.getByTestId("auto-router-pick-fixture-planner-default").click();
+  await page.getByTestId("auto-router-pick-fixture-builder-fixture").click();
+  await page.getByTestId("auto-router-pick-fixture-broken-default").click();
+  await page.getByTestId("auto-router-pick-fixture-broken-default").click();
+  assert.equal(await page.getByTestId("auto-router-pick-fixture-builder-fixture").getAttribute("aria-checked"), "true");
+  await page.getByTestId("auto-router-picker-done").click();
+  await page.getByTestId("auto-router-picker").waitFor({ state: "detached" });
+  await page.getByTestId("auto-router-tier-4-entry-0-edit").click();
   await choose("auto-router-tier-4-entry-0-thinking", "High");
+  await page.getByTestId("auto-router-tier-4-entry-0-edit").click();
+  await choose("auto-router-tier-4-pick", "Most usage headroom");
   await page.getByTestId("auto-router-tier-4-pattern-toggle").getByRole("button").first().click();
   await (await field("auto-router-tier-4-pattern")).fill("(");
   await page.getByText("Enter a valid regular expression").first().waitFor();
   await page.getByText("Fix the highlighted fields to save").waitFor();
   await (await field("auto-router-tier-4-pattern")).fill("\\bchangelog\\b");
-  await page.getByTestId("auto-router-tier-4-up").click();
+  await page.getByTestId("auto-router-tier-4-left").click();
+  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Broken first", "Quota", "Planning", "Docs", "Default"]);
+
+  await page.getByTestId("auto-router-tab-overview").click();
+  await (await field("auto-router-preview-input")).fill("Update the docs");
+  await page.getByTestId("auto-router-preview-result").getByText("Docs · fixture-builder/fixture · matched “docs” · most usage headroom (5-hour 60%)").waitFor();
+  await page.getByTestId("auto-router-overview-tier-3-open").click();
+  await choose("auto-router-tier-3-pick", "In order");
   await page.getByText("Saved. Changes apply to new chats.").waitFor();
   const stored = await scratch.eventually(() => {
     const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
-    return values.tiers[3]?.name === "Docs" && values.tiers[3].pattern === "\\bchangelog\\b" ? values : false;
+    return values.tiers[3]?.name === "Docs" && values.tiers[3].pattern === "\\bchangelog\\b" && values.tiers[3].pick === "order" ? values : false;
   }, "the Docs tier to be saved");
   assert.deepEqual(stored.tiers.map((tier) => tier.name), ["Broken first", "Quota", "Planning", "Docs", "Default"]);
   assert.deepEqual(stored.tiers[3].keywords, ["docs", "readme"]);
   assert.deepEqual(
-    { provider: stored.tiers[3].entries[0].provider, model: stored.tiers[3].entries[0].model, thinking: stored.tiers[3].entries[0].thinking },
-    { provider: "fixture-planner", model: "", thinking: "high" },
+    stored.tiers[3].entries.map(({ provider, model, thinking }) => ({ provider, model, thinking })),
+    [
+      { provider: "fixture-planner", model: "", thinking: "high" },
+      { provider: "fixture-builder", model: "fixture", thinking: "" },
+    ],
   );
-  await page.screenshot({ path: join(scratch.root, "settings.png"), fullPage: true });
-  console.log("PASS UI: a new tier was named, given keywords, a model and thinking from dropdowns, rejected a bad pattern, moved up, and saved itself");
+  await page.screenshot({ path: join(scratch.root, "settings.png") });
+  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the headroom pick; it all saved itself");
 
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
@@ -159,7 +190,7 @@ try {
   await page.screenshot({ path: join(scratch.root, "auto-chat.png") });
   console.log("PASS UI: /reroute appeared in the composer, moved the chat with a handoff, and the next message stayed");
 
-  await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
+  await openSettings();
   await page.getByTestId("auto-router-advanced").getByRole("button").first().click();
   await page.getByTestId("auto-router-reset").getByRole("button").first().click();
   await page.getByText("Reset every tier and setting?").waitFor();
