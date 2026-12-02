@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const repo = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+export const pluginDir = join(repo, "plugin");
+export const fixtureDir = join(repo, "test/fixture-providers");
+
+export const ROUTING = {
+  rules: [
+    { id: "broken", label: "Broken first", pattern: "\\[fail-start\\]", target: "fixture-broken/fixture" },
+    { id: "planning", label: "Planning", pattern: "\\b(plan|review)\\b", target: "fixture-planner/fixture" },
+  ],
+  defaultTarget: "fixture-builder/fixture",
+  fallbacks: ["fixture-builder/fixture"],
+  textOnlyTargets: ["fixture-planner/fixture"],
+  handoffBudgetChars: 24000,
+};
+
+async function loopbackAddress() {
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  await new Promise((done, fail) => server.close((error) => (error ? fail(error) : done())));
+  return `127.0.0.1:${port}`;
+}
+
+/** Starts an isolated daemon from the npm prefix holding @getpaseo/cli, with both plugins installed. */
+export async function createScratch({ prefix, web = false, expectedVersion, routing = ROUTING, enable = [] }) {
+  const cli = join(prefix, "node_modules/.bin/paseo");
+  const root = mkdtempSync(join(tmpdir(), "paseo-auto-router-e2e-"));
+  const home = join(root, "daemon");
+  const cwd = join(root, "routing-playground");
+  const image = join(root, "one-pixel.png");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_")));
+  for (const path of [home, cwd]) mkdirSync(path, { mode: 0o700 });
+  execFileSync("git", ["init", "-q", "-b", "main", cwd], { env });
+  execFileSync("git", ["-C", cwd, "-c", "user.name=Auto router test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "Initialize fixture"], { env });
+  writeFileSync(image, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1sAAAAASUVORK5CYII=", "base64"));
+  writeFileSync(join(home, "config.json"), JSON.stringify({
+    version: 1,
+    pluginsEnabled: true,
+    daemon: { relay: { enabled: false } },
+    agents: {
+      skills: { selection: { mode: "custom", skills: [] } },
+      providers: Object.fromEntries(["claude", "codex", "pi", "opencode", "copilot", "omp", "antigravity"].filter((id) => !enable.includes(id)).map((id) => [id, { enabled: false }])),
+    },
+    features: { dictation: { enabled: false }, voiceMode: { enabled: false }, webUi: { enabled: web } },
+  }));
+  // Host settings live in $PASEO_HOME/plugin-settings/<installation>/<settings id>.json.
+  mkdirSync(join(home, "plugin-settings/auto-router"), { recursive: true });
+  writeFileSync(join(home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 1, values: routing }));
+
+  const version = execFileSync(cli, ["--version"], { env, encoding: "utf8" }).trim();
+  if (expectedVersion) assert.equal(version, expectedVersion);
+  const endpoint = web ? await loopbackAddress() : join(home, "paseo.sock");
+  let daemon;
+
+  const command = (args) => {
+    try {
+      return execFileSync(cli, [...args, "--host", endpoint], { env, cwd, encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+    } catch (error) {
+      throw new Error(`paseo ${args.join(" ")} failed: ${error.stdout || ""}\n${error.stderr || error.message}`, { cause: error });
+    }
+  };
+  const json = (...args) => JSON.parse(command([...args, "--json"]));
+
+  async function eventually(check, name, attempts = 60) {
+    let last;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const result = await check();
+        if (result) return result;
+      } catch (error) {
+        if (error?.fatal) throw error;
+        last = error;
+      }
+      await delay(200);
+    }
+    throw new Error(`Timed out waiting for ${name}`, { cause: last });
+  }
+
+  async function start() {
+    const log = openSync(join(root, "daemon-console.log"), "a");
+    daemon = spawn(cli, ["daemon", "run", "--home", home], {
+      cwd,
+      env: { ...env, PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false" },
+      stdio: ["ignore", log, log],
+    });
+    closeSync(log);
+    await eventually(() => {
+      if (daemon.exitCode !== null) throw new Error(`Daemon exited ${daemon.exitCode}`);
+      return JSON.stringify(json("daemon", "status")).includes(version);
+    }, "the daemon to report ready");
+  }
+
+  async function stop() {
+    await closeClient();
+    if (!daemon || daemon.exitCode !== null || daemon.signalCode !== null) return;
+    const exited = once(daemon, "exit");
+    try {
+      command(["daemon", "stop"]);
+    } catch {
+      daemon.kill("SIGTERM");
+    }
+    const done = await Promise.race([exited.then(() => true), delay(8000, false, { ref: false })]);
+    if (!done) {
+      daemon.kill("SIGTERM");
+      await exited;
+    }
+  }
+
+  async function restart() {
+    const previous = daemon.pid;
+    await closeClient();
+    await stop();
+    await start();
+    assert.notEqual(daemon.pid, previous);
+  }
+
+  let client;
+  /** Reads the agent's stored timeline, notifications included, through the daemon client. */
+  async function timeline(agentId) {
+    if (!client) {
+      const { createHostClient } = await import(pathToFileURL(join(prefix, "node_modules/@getpaseo/client/dist/node/index.js")));
+      client = createHostClient(endpoint, { clientId: "auto-router-e2e", clientType: "cli" });
+      await client.connect();
+    }
+    const page = await client.fetchAgentTimeline(agentId, { direction: "tail", limit: 400 });
+    return page.entries.map(({ item }) => item);
+  }
+  async function notes(agentId) {
+    return (await timeline(agentId)).filter((item) => item.type === "notification").map((item) => item.message).join("\n");
+  }
+  async function closeClient() {
+    await client?.close().catch(() => undefined);
+    client = undefined;
+  }
+
+  function failureContext() {
+    try {
+      return readFileSync(join(root, "daemon-console.log"), "utf8")
+        .split("\n")
+        .filter((line) => /auto-router|fixture/.test(line) && /fail|error|warn/i.test(line))
+        .slice(-10)
+        .join("\n");
+    } catch {
+      return "";
+    }
+  }
+
+  let workspace;
+  try {
+    await start();
+    for (const dir of [fixtureDir, pluginDir]) assert.equal(json("plugin", "install", dir).status, "running", `install ${dir}`);
+    workspace = json("workspace", "create", "--isolation", "local", "--path", cwd, "--title", "Routing playground").workspaceId;
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes };
+}
