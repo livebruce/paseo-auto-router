@@ -2,7 +2,10 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const AUTO_PROVIDER_ID = "auto-router";
+export const MAX_TIERS = 5;
+export const MAX_ENTRIES = 5;
 
+const PROVIDER_ID = /^[a-z][a-z0-9._-]*$/;
 /** `provider` or `provider/model`, the same form `paseo run --provider` accepts. */
 export const TARGET_PATTERN = /^[a-z][a-z0-9._-]*(\/\S+)?$/;
 
@@ -15,38 +18,144 @@ export function isValidPattern(pattern: string): boolean {
   }
 }
 
-const target = z
-  .string()
-  .trim()
-  .regex(TARGET_PATTERN, "Use provider or provider/model, for example codex/gpt-5.5")
-  .refine((value) => value.split("/")[0] !== AUTO_PROVIDER_ID, "Auto cannot route to itself");
-
-export const RouteRuleSchema = z.object({
+export const EntrySchema = z.object({
   id: z.string().min(1),
-  label: z.string().trim().min(1, "Name the rule").max(60),
-  pattern: z.string().min(1, "Enter a pattern").refine(isValidPattern, "Enter a valid regular expression"),
-  target,
+  provider: z
+    .string()
+    .regex(PROVIDER_ID, "Choose a provider")
+    .refine((value) => value !== AUTO_PROVIDER_ID, "Auto cannot route to itself"),
+  /** Empty means the provider's default model. */
+  model: z.string().default(""),
+  /** Empty means the model's default thinking level. */
+  thinking: z.string().default(""),
+  readsImages: z.boolean().default(true),
+  enabled: z.boolean().default(true),
+  /** Overrides the global quota threshold for this entry; null uses the global one. */
+  quotaThreshold: z.number().int().min(1).max(100).nullable().default(null),
 });
 
-export const RoutingValuesSchema = z.object({
-  /** Checked in order against the first message; every match is tried before the default. */
-  rules: z.array(RouteRuleSchema).max(20).default([]),
-  /** Used when no rule matches. Empty means Auto is not configured yet. */
-  defaultTarget: z.union([target, z.literal("")]).default(""),
-  /** Tried in order when every earlier candidate fails to start. */
-  fallbacks: z.array(target).max(5).default([]),
-  /** Targets skipped for a message that carries images. */
-  textOnlyTargets: z.array(target).max(20).default([]),
-  /** Largest handoff summary sent to a replacement delegate. */
-  handoffBudgetChars: z.number().int().min(2_000).max(100_000).default(24_000),
+export const TierSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().trim().min(1, "Name the tier").max(30, "Use 30 characters or fewer"),
+  /** Whole words or phrases, matched case-insensitively. */
+  keywords: z.array(z.string().trim().min(1)).max(40).default([]),
+  /** Optional case-insensitive regular expression, checked after the keywords. */
+  pattern: z.string().default("").refine((value) => value === "" || isValidPattern(value), "Enter a valid regular expression"),
+  entries: z.array(EntrySchema).max(MAX_ENTRIES, `A tier holds at most ${MAX_ENTRIES} models`).default([]),
 });
 
-export type RouteRule = z.infer<typeof RouteRuleSchema>;
+export const DEFAULT_TIERS: Tier[] = [
+  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [] },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [] },
+  {
+    id: "complex",
+    name: "Complex",
+    keywords: ["plan", "review", "architecture", "design", "refactor", "investigate", "debug"],
+    pattern: "",
+    entries: [],
+  },
+];
+
+export const RoutingValuesSchema = z
+  .object({
+    tiers: z.array(TierSchema).min(1).max(MAX_TIERS, `Use at most ${MAX_TIERS} tiers`).default(DEFAULT_TIERS),
+    /** The tier for chats that match no keywords. */
+    defaultTierId: z.string().default("medium"),
+    /** Skip an entry when any of its provider's usage windows is above this percentage. */
+    quotaThreshold: z.number().int().min(1).max(100).default(90),
+    /** Largest handoff summary sent to a replacement delegate. */
+    handoffBudgetChars: z.number().int().min(2_000).max(100_000).default(24_000),
+    setupBannerDismissed: z.boolean().default(false),
+  })
+  .superRefine((values, context) => {
+    if (!values.tiers.some((tier) => tier.id === values.defaultTierId)) {
+      context.addIssue({ code: "custom", path: ["defaultTierId"], message: "Choose a default tier" });
+    }
+    const names = values.tiers.map((tier) => tier.name.toLowerCase());
+    names.forEach((name, index) => {
+      if (names.indexOf(name) !== index) {
+        context.addIssue({ code: "custom", path: ["tiers", index, "name"], message: "Another tier has this name" });
+      }
+    });
+    const ids = values.tiers.flatMap((tier) => [tier.id, ...tier.entries.map((entry) => entry.id)]);
+    if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", path: ["tiers"], message: "Duplicate IDs" });
+  });
+
+export type Entry = z.infer<typeof EntrySchema>;
+export type Tier = z.infer<typeof TierSchema>;
 export type RoutingValues = z.infer<typeof RoutingValuesSchema>;
+
+const V1Schema = z.object({
+  rules: z.array(z.object({ id: z.string(), label: z.string(), pattern: z.string(), target: z.string() })).default([]),
+  defaultTarget: z.string().default(""),
+  fallbacks: z.array(z.string()).default([]),
+  textOnlyTargets: z.array(z.string()).default([]),
+  handoffBudgetChars: z.number().default(24_000),
+});
+
+function slug(text: string, taken: Set<string>): string {
+  const base = text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "tier";
+  let id = base;
+  for (let index = 2; taken.has(id); index++) id = `${base}-${index}`;
+  taken.add(id);
+  return id;
+}
+
+/**
+ * Converts v0.1 settings (regex rules, a default, fallbacks) into tiers. Rules sharing a target
+ * become one tier whose regex joins theirs. A rule tier keeps v0.1's order of attempts: its own
+ * target, then the default, then the fallbacks. The default and fallbacks become the default tier.
+ */
+export function migrateV1(input: unknown): RoutingValues {
+  const old = V1Schema.parse(input ?? {});
+  const textOnly = new Set(old.textOnlyTargets);
+  const taken = new Set<string>();
+  let entryCount = 0;
+  const entry = (target: string): Entry => {
+    const [provider = "", ...model] = target.split("/");
+    entryCount += 1;
+    return {
+      id: `entry-${entryCount}`,
+      provider,
+      model: model.join("/"),
+      thinking: "",
+      readsImages: !textOnly.has(target),
+      enabled: true,
+      quotaThreshold: null,
+    };
+  };
+  const chain = (first: string) =>
+    [...new Set([first, old.defaultTarget, ...old.fallbacks].filter((target) => TARGET_PATTERN.test(target)))]
+      .slice(0, MAX_ENTRIES)
+      .map(entry);
+
+  const groups = new Map<string, { labels: string[]; patterns: string[] }>();
+  for (const rule of old.rules) {
+    const group = groups.get(rule.target) ?? { labels: [], patterns: [] };
+    group.labels.push(rule.label);
+    group.patterns.push(rule.pattern);
+    groups.set(rule.target, group);
+  }
+  const ruleTiers: Tier[] = [...groups.entries()].slice(0, MAX_TIERS - 1).map(([target, group]) => ({
+    id: slug(group.labels[0]!, taken),
+    name: group.labels.join(" / ").slice(0, 30),
+    keywords: [],
+    pattern: group.patterns.length === 1 ? group.patterns[0]! : group.patterns.map((pattern) => `(?:${pattern})`).join("|"),
+    entries: chain(target),
+  }));
+  const defaultId = slug("Default", taken);
+  const defaultEntries = old.defaultTarget ? chain(old.defaultTarget) : [...new Set(old.fallbacks)].slice(0, MAX_ENTRIES).map(entry);
+  return RoutingValuesSchema.parse({
+    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries }],
+    defaultTierId: defaultId,
+    handoffBudgetChars: Math.min(100_000, Math.max(2_000, old.handoffBudgetChars)),
+  });
+}
 
 export const routingSettings = defineSettings({
   id: "routing",
   scope: "host",
-  version: 1,
+  version: 2,
   schema: RoutingValuesSchema,
+  migrate: (values, fromVersion) => (fromVersion === 1 ? migrateV1(values) : values),
 });

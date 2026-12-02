@@ -8,6 +8,11 @@ import {
 } from "@getpaseo/plugin/server/provider";
 
 type Input<T extends ProviderInput["type"]> = Extract<ProviderInput, { type: T }>;
+const THINKING = [
+  { id: "low", label: "Low", isDefault: true },
+  { id: "high", label: "High" },
+];
+const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: THINKING, defaultThinkingOptionId: "low" }];
 interface Active {
   id: string;
   timers: Array<ReturnType<typeof setTimeout>>;
@@ -18,7 +23,8 @@ interface Active {
  * A deterministic provider. Its reply names the provider and its session key, so a test can tell
  * which native session answered. Markers in the prompt choose behavior:
  * `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
- * `[two-messages]` answers with two assistant messages. `fixture-broken` never opens.
+ * `[two-messages]` answers with two assistant messages. `fixture-broken` never opens. The reasoning
+ * row names the thinking level the session opened with.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
   return {
@@ -31,7 +37,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "session.persistence",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; active?: Active }>();
+      const sessions = new Map<string, { key: string; thinking: string; active?: Active }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -51,9 +57,10 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           return;
         }
         const key = typeof input.persistence?.data === "string" ? input.persistence.data : randomUUID();
-        sessions.set(input.sessionId, { key });
+        const thinking = input.config.thinkingOption ?? "low";
+        sessions.set(input.sessionId, { key, thinking });
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
-        emit({ type: "session.config", sessionId: input.sessionId, config: { model: "fixture", models: [{ id: "fixture", label: "Fixture" }], modes: [], thinkingOptions: [] } });
+        emit({ type: "session.config", sessionId: input.sessionId, config: { model: "fixture", models: MODELS, modes: [], thinkingOptions: THINKING, thinkingOption: thinking } });
         emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
       }
 
@@ -79,7 +86,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
 
         const reply = `${id} ${session.key} received ${images} image(s), attachments [${attachments.join(", ")}]: ${text}`;
         const later = (ms: number, step: () => void) => active.timers.push(setTimeout(step, ms));
-        item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: "Reading the request." });
+        item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
         item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looking around" } });
         const stream = () => {
           item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "completed", error: null, detail: { type: "plain_text", label: "Inspect", text: "Looked around" } });
@@ -113,7 +120,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
       async function dispatch(input: ProviderInput) {
         switch (input.type) {
           case "catalog":
-            emit({ type: "catalog", requestId: input.requestId, catalog: { models: [{ id: "fixture", label: "Fixture", isDefault: true }], modes: [], defaultModel: "fixture" } });
+            emit({ type: "catalog", requestId: input.requestId, catalog: { models: MODELS, modes: [], defaultModel: "fixture" } });
             return;
           case "sessions":
             emit({ type: "sessions", requestId: input.requestId, sessions: [] });

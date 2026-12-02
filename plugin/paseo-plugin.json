@@ -1,11 +1,12 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "An Auto provider that picks a provider for each chat from your routing rules and keeps the chat there.",
+  "description": "An Auto provider that sorts each chat into a tier by its first message, starts that tier's model, and keeps the chat there.",
   "icon": "icon.png",
   "media": [
     "media/auto-chat.png",
-    "media/settings.png"
+    "media/settings.png",
+    "media/settings-preview.png"
   ],
   "requirements": {
     "paseo": ">=0.19.0-beta.1"

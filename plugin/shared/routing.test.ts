@@ -1,0 +1,276 @@
+import { describe, expect, it } from "vitest";
+import { modelChoices, providerMap, quotaState, usageMap, type ProviderInfo } from "./catalog";
+import {
+  FIRST_RUN_REASON,
+  firstRunCandidates,
+  isUnconfigured,
+  matchesKeyword,
+  matchTier,
+  parseKeywords,
+  parseReroute,
+  planExplicit,
+  planNext,
+  planReroute,
+  planRoute,
+  routeNote,
+} from "./routing";
+import { DEFAULT_TIERS, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
+
+let next = 0;
+const entry = (provider: string, model = "", extra: Partial<Entry> = {}): Entry => ({
+  id: `e${++next}`,
+  provider,
+  model,
+  thinking: "",
+  readsImages: true,
+  enabled: true,
+  quotaThreshold: null,
+  ...extra,
+});
+
+const values = RoutingValuesSchema.parse({
+  tiers: [
+    { id: "simple", name: "Simple", keywords: ["typo", "quick fix"], entries: [entry("codex", "mini")] },
+    { id: "medium", name: "Medium", entries: [entry("codex", "gpt"), entry("claude", "sonnet")] },
+    {
+      id: "complex",
+      name: "Complex",
+      keywords: ["plan", "review"],
+      pattern: "\\barchitect",
+      entries: [entry("claude", "opus", { thinking: "high", readsImages: false }), entry("codex", "gpt", { thinking: "xhigh" })],
+    },
+  ],
+  defaultTierId: "medium",
+});
+const targets = (plan: { candidates: Array<{ target: string }> }) => plan.candidates.map((candidate) => candidate.target);
+const none = { hasImages: false };
+
+describe("keywords", () => {
+  it("match whole words and phrases, case-insensitively", () => {
+    expect(matchesKeyword("Please REVIEW this", "review")).toBe(true);
+    expect(matchesKeyword("a reviewer said", "review")).toBe(false);
+    expect(matchesKeyword("needs a quick  fix.", "quick fix")).toBe(true);
+    expect(matchesKeyword("c++ code", "c++")).toBe(true);
+  });
+  it("parse from comma-separated text without blanks or repeats", () => {
+    expect(parseKeywords(" plan, review ,, plan,quick   fix ")).toEqual(["plan", "review", "quick fix"]);
+  });
+});
+
+describe("matchTier", () => {
+  it("uses the first matching tier in display order", () => {
+    expect(matchTier(values, "Fix this typo, then review").tier.id).toBe("simple");
+    expect(matchTier(values, "Review the plan")).toMatchObject({ tier: { id: "complex" }, reason: "matched “plan”" });
+  });
+  it("checks the pattern after the keywords", () => {
+    expect(matchTier(values, "Architecture notes")).toMatchObject({ tier: { id: "complex" }, reason: "matched its pattern" });
+  });
+  it("sends everything else to the default tier, whose keywords are ignored", () => {
+    const withDefaultKeywords = { ...values, tiers: values.tiers.map((tier) => (tier.id === "medium" ? { ...tier, keywords: ["fix"] } : tier)) };
+    expect(matchTier(withDefaultKeywords, "Fix the bug")).toMatchObject({ tier: { id: "medium" }, reason: "no keywords matched" });
+  });
+});
+
+describe("planRoute", () => {
+  it("tries the tier's entries in order, with their thinking level", () => {
+    const plan = planRoute(values, "Plan it", none);
+    expect(targets(plan)).toEqual(["claude/opus", "codex/gpt"]);
+    expect(plan.candidates[0]).toMatchObject({ thinking: "high", tierId: "complex", label: "claude/opus (thinking: high)" });
+  });
+
+  it("falls back within the tier only", () => {
+    expect(targets(planRoute(values, "typo", none))).toEqual(["codex/mini"]);
+  });
+
+  it("skips turned-off entries, and falls through to the default tier when a tier has none", () => {
+    const off = { ...values, tiers: values.tiers.map((tier) => (tier.id === "simple" ? { ...tier, entries: tier.entries.map((e) => ({ ...e, enabled: false })) } : tier)) };
+    const plan = planRoute(off, "typo", none);
+    expect(plan.tier?.id).toBe("medium");
+    expect(targets(plan)).toEqual(["codex/gpt", "claude/sonnet"]);
+    expect(plan.notes).toEqual(["Simple has no models, so Auto used Medium."]);
+  });
+
+  it("skips entries that cannot read images, and fails when none in the tier can", () => {
+    const plan = planRoute(values, "Plan this", { hasImages: true });
+    expect(targets(plan)).toEqual(["codex/gpt"]);
+    expect(plan.skipped).toEqual([{ label: "claude/opus (thinking: high)", reason: "cannot read images" }]);
+    const textOnly = { ...values, tiers: values.tiers.map((tier) => ({ ...tier, entries: tier.entries.map((e) => ({ ...e, readsImages: false })) })) };
+    expect(planRoute(textOnly, "Plan this", { hasImages: true }).error).toMatch(/No model in Complex can read images/);
+  });
+
+  it("skips providers that are missing, disabled or unavailable", () => {
+    const providers = providerMap([
+      { provider: "claude", status: "unavailable", error: "not signed in" },
+      { provider: "codex", status: "ready", enabled: false },
+    ]);
+    const plan = planRoute(values, "Plan it", { hasImages: false, providers });
+    expect(plan.candidates).toEqual([]);
+    expect(plan.skipped.map((item) => item.reason)).toEqual(["unavailable: not signed in", "provider disabled"]);
+    expect(planRoute(values, "x", { hasImages: false, providers: providerMap([]) }).skipped[0]?.reason).toBe("provider not found");
+  });
+});
+
+describe("quota", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  const usage = usageMap([
+    { providerId: "claude", fetchedAt: "2026-12-02T11:59:00Z", windows: [{ id: "5h", label: "5-hour", usedPct: 95, resetsAt: "2026-12-02T14:00:00Z" }] },
+    { providerId: "codex", fetchedAt: "2026-12-02T09:00:00Z", windows: [{ id: "5h", label: "5-hour", usedPct: 40 }, { id: "wk", label: "weekly", usedPct: 85 }] },
+  ]);
+
+  it("reports the fullest window and old readings", () => {
+    expect(quotaState(usage, "claude", 90, now)).toMatchObject({ level: "over", peak: { id: "5h" }, summary: "5-hour 95%" });
+    expect(quotaState(usage, "codex", 95, now)).toMatchObject({ level: "ok", summary: "5-hour 40% · weekly 85%", age: "from 3 h ago" });
+    expect(quotaState(usage, "gemini", 90, now)).toEqual({ level: "unknown", summary: "usage unknown" });
+  });
+
+  it("ignores windows that have already reset", () => {
+    expect(quotaState(usage, "claude", 90, Date.parse("2026-12-02T15:00:00Z")).level).toBe("unknown");
+  });
+
+  it("skips entries over their limit while another has room", () => {
+    const plan = planRoute(values, "Plan it", { hasImages: false, usage, now });
+    expect(targets(plan)).toEqual(["codex/gpt"]);
+    expect(plan.candidates[0]?.quota?.level).toBe("ok");
+    expect(plan.skipped).toEqual([{ label: "claude/opus (thinking: high)", reason: "5-hour usage at 95%" }]);
+  });
+
+  it("honours a per-entry threshold", () => {
+    const strict = { ...values, quotaThreshold: 99 };
+    expect(targets(planRoute(strict, "Plan it", { hasImages: false, usage, now }))).toEqual(["claude/opus", "codex/gpt"]);
+  });
+
+  it("uses the entry with the most headroom when the whole tier is over", () => {
+    const tight = { ...values, quotaThreshold: 30 };
+    const plan = planRoute(tight, "Plan it", { hasImages: false, usage, now });
+    expect(targets(plan)).toEqual(["codex/gpt", "claude/opus"]);
+    expect(plan.notes[0]).toMatch(/most headroom/);
+  });
+});
+
+describe("reroute", () => {
+  const known = new Set(["codex", "claude"]);
+  it("parses a tier name, a target, or plain instructions", () => {
+    expect(parseReroute("complex  Review it\nthen fix", values, known)).toMatchObject({ tier: { id: "complex" }, instructions: "Review it\nthen fix" });
+    expect(parseReroute("claude/opus go", values, known)).toEqual({ target: "claude/opus", instructions: "go" });
+    expect(parseReroute("review the plan", values, known)).toEqual({ instructions: "review the plan" });
+    expect(parseReroute("auto-router/auto x", values, new Set(["auto-router"]))).toEqual({ instructions: "auto-router/auto x" });
+    expect(parseReroute("  ", values, known)).toEqual({ instructions: "" });
+  });
+
+  it("moves to the next entry in the tier, then the default tier, and the current one last", () => {
+    const complex = values.tiers[2]!;
+    const plan = planNext(values, { target: "claude/opus", tierId: "complex", entryId: complex.entries[0]!.id }, none);
+    expect(plan.candidates.map((c) => c.label)).toEqual(["codex/gpt (thinking: xhigh)", "codex/gpt", "claude/sonnet", "claude/opus (thinking: high)"]);
+  });
+
+  it("names the tier a reroute landed in", () => {
+    const simple = values.tiers[0]!;
+    const plan = planNext(values, { target: "codex/mini", tierId: "simple", entryId: simple.entries[0]!.id }, none);
+    expect(routeNote(plan, plan.candidates[0]!)).toBe("Auto → Medium · codex/gpt · chosen with /reroute.");
+  });
+
+  it("moves to another tier, away from the current target", () => {
+    expect(targets(planReroute(values, values.tiers[1]!, { target: "codex/gpt" }, none))).toEqual(["claude/sonnet", "codex/gpt"]);
+  });
+
+  it("goes exactly where an explicit target says", () => {
+    expect(planExplicit("codex/gpt-5.5", none)).toMatchObject({ candidates: [{ target: "codex/gpt-5.5" }], reason: "chosen with /reroute" });
+    expect(planExplicit("pi", { hasImages: false, providers: providerMap([]) }).error).toMatch(/provider not found/);
+  });
+});
+
+describe("route note", () => {
+  it("names the tier, the model and why", () => {
+    const plan = planRoute(values, "Review please", { hasImages: true });
+    expect(routeNote(plan, plan.candidates[0]!, [{ label: "x", reason: "failed to start: boom" }])).toBe(
+      "Auto → Complex · codex/gpt (thinking: xhigh) · matched “review”. Skipped claude/opus (thinking: high) (cannot read images), x (failed to start: boom).",
+    );
+  });
+});
+
+describe("models", () => {
+  const provider: ProviderInfo = {
+    provider: "codex",
+    models: [
+      { id: "a", isDefault: true },
+      { id: "b", legacy: true },
+      { id: "c", isSelectable: false },
+      { id: "d" },
+    ],
+  };
+  it("offers the models ticked in Settings → Providers, else the current selectable ones", () => {
+    expect(modelChoices({ ...provider, shownModels: ["b", "d"] })).toEqual({ models: [{ id: "b", legacy: true }, { id: "d" }], fromShown: true });
+    expect(modelChoices(provider).models.map((model) => model.id)).toEqual(["a", "d"]);
+  });
+});
+
+describe("settings", () => {
+  it("defaults to Simple, Medium and Complex with Medium as the default tier", () => {
+    const defaults = RoutingValuesSchema.parse({});
+    expect(defaults.tiers.map((tier) => tier.name)).toEqual(["Simple", "Medium", "Complex"]);
+    expect(defaults.defaultTierId).toBe("medium");
+    expect(defaults.tiers).toEqual(DEFAULT_TIERS);
+  });
+
+  it("rejects bad patterns, duplicate names, routing to Auto and a missing default tier", () => {
+    const result = RoutingValuesSchema.safeParse({
+      tiers: [
+        { id: "a", name: "Same", pattern: "(", entries: [entry("auto-router")] },
+        { id: "b", name: "same" },
+      ],
+      defaultTierId: "zzz",
+    });
+    expect(result.error?.issues.map((issue) => issue.path.join("."))).toEqual(
+      expect.arrayContaining(["tiers.0.pattern", "tiers.0.entries.0.provider", "tiers.1.name", "defaultTierId"]),
+    );
+  });
+
+  it("migrates v0.1 rules into tiers that keep the old order of attempts", () => {
+    const migrated = migrateV1({
+      rules: [
+        { id: "a", label: "Planning", pattern: "\\bplan\\b", target: "claude/opus" },
+        { id: "b", label: "Review", pattern: "review", target: "claude/opus" },
+        { id: "c", label: "Docs", pattern: "docs?", target: "codex" },
+      ],
+      defaultTarget: "codex/gpt",
+      fallbacks: ["claude/sonnet"],
+      textOnlyTargets: ["claude/opus"],
+      handoffBudgetChars: 500,
+    });
+    expect(migrated.tiers.map((tier) => [tier.name, tier.pattern, tier.entries.map((e) => `${e.provider}/${e.model}:${e.readsImages}`)])).toEqual([
+      ["Planning / Review", "(?:\\bplan\\b)|(?:review)", ["claude/opus:false", "codex/gpt:true", "claude/sonnet:true"]],
+      ["Docs", "docs?", ["codex/:true", "codex/gpt:true", "claude/sonnet:true"]],
+      ["Default", "", ["codex/gpt:true", "claude/sonnet:true"]],
+    ]);
+    expect(migrated.defaultTierId).toBe("default");
+    expect(migrated.handoffBudgetChars).toBe(2000);
+    expect(planRoute(migrated, "plan the docs", none).candidates[0]?.target).toBe("claude/opus");
+  });
+
+  it("migrates empty v0.1 settings to an unconfigured default tier", () => {
+    const migrated = migrateV1({});
+    expect(isUnconfigured(migrated)).toBe(true);
+    expect(migrated.tiers).toHaveLength(1);
+  });
+});
+
+describe("first run", () => {
+  it("treats settings with no model turned on as unconfigured", () => {
+    expect(isUnconfigured(RoutingValuesSchema.parse({}))).toBe(true);
+    expect(isUnconfigured(values)).toBe(false);
+  });
+
+  it("offers enabled providers that may work, in host order, never Auto itself", () => {
+    const candidates = firstRunCandidates([
+      { provider: "auto-router", status: "ready" },
+      { provider: "claude", status: "ready" },
+      { provider: "pi", status: "ready", enabled: false },
+      { provider: "opencode", status: "unavailable" },
+      { provider: "copilot", status: "error" },
+      // A fresh daemon reports this until the provider's catalogue is probed.
+      { provider: "codex", status: "loading" },
+    ]);
+    expect(candidates.map((candidate) => candidate.target)).toEqual(["claude", "codex"]);
+    expect(FIRST_RUN_REASON).toMatch(/first available provider/);
+  });
+});

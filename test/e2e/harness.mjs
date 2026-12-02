@@ -12,13 +12,43 @@ const repo = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const pluginDir = join(repo, "plugin");
 export const fixtureDir = join(repo, "test/fixture-providers");
 
+const entry = (id, provider, extra = {}) => ({
+  id,
+  provider,
+  model: "fixture",
+  thinking: "",
+  readsImages: true,
+  enabled: true,
+  quotaThreshold: null,
+  ...extra,
+});
+
+/** Routing settings (schema v2) shared by the scratch-daemon suites. */
 export const ROUTING = {
-  rules: [
-    { id: "broken", label: "Broken first", pattern: "\\[fail-start\\]", target: "fixture-broken/fixture" },
-    { id: "planning", label: "Planning", pattern: "\\b(plan|review)\\b", target: "fixture-planner/fixture" },
+  tiers: [
+    { id: "broken", name: "Broken first", keywords: [], pattern: "\\[fail-start\\]", entries: [entry("broken-main", "fixture-broken"), entry("broken-next", "fixture-planner")] },
+    // fixture-builder reports 60% usage, which is over this entry's own limit.
+    { id: "quota", name: "Quota", keywords: ["quota"], pattern: "", entries: [entry("quota-main", "fixture-builder", { quotaThreshold: 50 }), entry("quota-next", "fixture-planner")] },
+    {
+      id: "planning",
+      name: "Planning",
+      keywords: ["plan", "review"],
+      pattern: "",
+      entries: [entry("planning-main", "fixture-planner", { thinking: "high", readsImages: false }), entry("planning-next", "fixture-builder")],
+    },
+    { id: "default", name: "Default", keywords: [], pattern: "", entries: [entry("default-main", "fixture-builder")] },
   ],
+  defaultTierId: "default",
+  quotaThreshold: 90,
+  handoffBudgetChars: 24000,
+  setupBannerDismissed: true,
+};
+
+/** v0.1 settings, to check that the daemon migrates them. */
+export const ROUTING_V1 = {
+  rules: [{ id: "planning", label: "Planning", pattern: "\\b(plan|review)\\b", target: "fixture-planner/fixture" }],
   defaultTarget: "fixture-builder/fixture",
-  fallbacks: ["fixture-builder/fixture"],
+  fallbacks: [],
   textOnlyTargets: ["fixture-planner/fixture"],
   handoffBudgetChars: 24000,
 };
@@ -56,7 +86,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   }));
   // Host settings live in $PASEO_HOME/plugin-settings/<installation>/<settings id>.json.
   mkdirSync(join(home, "plugin-settings/auto-router"), { recursive: true });
-  writeFileSync(join(home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 1, values: routing }));
+  writeFileSync(join(home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 2, values: routing }));
 
   const version = execFileSync(cli, ["--version"], { env, encoding: "utf8" }).trim();
   if (expectedVersion) assert.equal(version, expectedVersion);

@@ -22,8 +22,15 @@ const stop = page.getByRole("button", { name: "Stop agent", exact: true });
 
 async function field(testId) {
   const container = page.getByTestId(testId);
+  await container.waitFor();
   const inner = container.locator("input, textarea");
   return (await inner.count()) > 0 ? inner.first() : container;
+}
+
+/** Picks `option` in the SettingsSelect with this test ID. */
+async function choose(testId, option) {
+  await page.getByTestId(testId).getByRole("button").first().click();
+  await page.getByRole("menuitem", { name: option, exact: true }).click();
 }
 
 async function openWorkspace() {
@@ -73,19 +80,37 @@ try {
   assert(serverId, "daemon status should report a server ID");
   await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
   await page.getByTestId("auto-router-settings").waitFor();
-  assert.equal(await (await field("auto-router-default-target")).inputValue(), "fixture-builder/fixture");
-  await page.getByTestId("auto-router-add-rule").getByRole("button").first().click();
-  await (await field("auto-router-rule-2-label")).fill("Docs");
-  await (await field("auto-router-rule-2-pattern")).fill("(");
-  await page.getByText(/valid regular expression/).first().waitFor();
-  await (await field("auto-router-rule-2-pattern")).fill("\\bdocs\\b");
-  await (await field("auto-router-rule-2-target")).fill("fixture-planner/fixture");
-  await page.getByTestId("auto-router-save").getByRole("button").first().click();
-  await page.getByText("Saved", { exact: true }).waitFor();
-  const stored = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8"));
-  assert.deepEqual(stored.values.rules.at(-1), { id: stored.values.rules.at(-1).id, label: "Docs", pattern: "\\bdocs\\b", target: "fixture-planner/fixture" });
+  assert.equal(await (await field("auto-router-tier-2-name")).inputValue(), "Planning");
+  await page.getByTestId("auto-router-tier-1-entry-0-usage").getByText(/5-hour 60%\. Over the limit/).waitFor();
+  await (await field("auto-router-preview-input")).fill("Please review this");
+  await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();
+  console.log("PASS UI: the screen showed the tiers and live usage, and Try it previewed a route");
+
+  await page.getByTestId("auto-router-add-tier").getByRole("button").first().click();
+  await (await field("auto-router-tier-4-name")).fill("Docs");
+  await (await field("auto-router-tier-4-keywords")).fill("docs, readme");
+  await page.getByTestId("auto-router-tier-4-add-entry").getByRole("button").first().click();
+  await choose("auto-router-tier-4-entry-0-provider", "fixture-planner (test)");
+  await choose("auto-router-tier-4-entry-0-thinking", "High");
+  await page.getByTestId("auto-router-tier-4-pattern-toggle").getByRole("button").first().click();
+  await (await field("auto-router-tier-4-pattern")).fill("(");
+  await page.getByText("Enter a valid regular expression").first().waitFor();
+  await page.getByText("Fix the highlighted fields to save").waitFor();
+  await (await field("auto-router-tier-4-pattern")).fill("\\bchangelog\\b");
+  await page.getByTestId("auto-router-tier-4-up").click();
+  await page.getByText("Saved. Changes apply to new chats.").waitFor();
+  const stored = await scratch.eventually(() => {
+    const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
+    return values.tiers[3]?.name === "Docs" && values.tiers[3].pattern === "\\bchangelog\\b" ? values : false;
+  }, "the Docs tier to be saved");
+  assert.deepEqual(stored.tiers.map((tier) => tier.name), ["Broken first", "Quota", "Planning", "Docs", "Default"]);
+  assert.deepEqual(stored.tiers[3].keywords, ["docs", "readme"]);
+  assert.deepEqual(
+    { provider: stored.tiers[3].entries[0].provider, model: stored.tiers[3].entries[0].model, thinking: stored.tiers[3].entries[0].thinking },
+    { provider: "fixture-planner", model: "", thinking: "high" },
+  );
   await page.screenshot({ path: join(scratch.root, "settings.png"), fullPage: true });
-  console.log("PASS UI: the settings screen showed the routes, rejected a bad pattern, and saved a new rule");
+  console.log("PASS UI: a new tier was named, given keywords, a model and thinking from dropdowns, rejected a bad pattern, moved up, and saved itself");
 
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
@@ -95,10 +120,10 @@ try {
   const planner = await reply("fixture-planner", "Update the docs");
   // The timeline folds tool, reasoning and notification rows into one group until it is opened.
   await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
-  await page.getByText(/Auto → fixture-planner\/fixture · matched rule “Docs”/).waitFor();
+  await page.getByText(/Auto → Docs · fixture-planner \(thinking: High\) · matched “docs”/).waitFor();
   await send("Implement the follow-up");
   assert.equal(await reply("fixture-planner", "Implement the follow-up"), planner);
-  console.log("PASS UI: Auto used the rule saved in the UI, showed the route, streamed the reply, and kept the delegate");
+  console.log("PASS UI: Auto used the tier saved in the UI, showed the route, streamed the reply, and kept the delegate");
 
   await send("Check the approval [approve]");
   await page.getByTestId("permission-request-question").waitFor();
@@ -124,7 +149,7 @@ try {
   console.log("PASS UI: after a daemon restart the chat kept its history and its delegate");
 
   await composer.fill("/rer");
-  await page.getByText("Move this chat to another provider with a handoff summary").first().waitFor();
+  await page.getByText("Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary").first().waitFor();
   await send("/reroute fixture-builder/fixture Finish with the builder.");
   const builder = await reply("fixture-builder", "Finish with the builder.", { attachments: "handoff-summary" });
   await page.getByRole("button", { name: /^Used \d+ other tools?$/ }).last().click();
@@ -133,6 +158,24 @@ try {
   assert.equal(await reply("fixture-builder", "Keep going"), builder);
   await page.screenshot({ path: join(scratch.root, "auto-chat.png") });
   console.log("PASS UI: /reroute appeared in the composer, moved the chat with a handoff, and the next message stayed");
+
+  await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
+  await page.getByTestId("auto-router-advanced").getByRole("button").first().click();
+  await page.getByTestId("auto-router-reset").getByRole("button").first().click();
+  await page.getByText("Reset every tier and setting?").waitFor();
+  await page.getByTestId("auto-router-reset").getByRole("button", { name: "Confirm reset" }).click();
+  await scratch.eventually(() => !readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8").includes("Docs"), "the reset");
+  await page.reload();
+  await page.getByTestId("auto-router-banner").getByText("Auto put every chat on Medium.").waitFor();
+  const prefilled = await scratch.eventually(() => {
+    const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
+    return values.tiers?.find((tier) => tier.id === "medium")?.entries.length === 1 ? values : false;
+  }, "the prefilled Medium tier");
+  assert.match(prefilled.tiers.find((tier) => tier.id === "medium").entries[0].provider, /^fixture-/, "a ready provider, never one that is still loading or unavailable");
+  await page.getByTestId("auto-router-banner-dismiss").getByRole("button").first().click();
+  await page.getByTestId("auto-router-banner").waitFor({ state: "detached" });
+  await page.screenshot({ path: join(scratch.root, "settings-fresh.png"), fullPage: true });
+  console.log("PASS UI: Reset asked for confirmation; a fresh screen put Medium on a ready provider and showed a dismissible banner");
 } catch (error) {
   await page.screenshot({ path: join(scratch.root, "ui-failure.png") }).catch(() => undefined);
   console.error(error);

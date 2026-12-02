@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createScratch, ROUTING } from "./harness.mjs";
+import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -34,13 +34,13 @@ function delegatesOf(autoId) {
 
 async function scenarios() {
   // The settings store reads its file on every read, so a test can change routes while the daemon runs.
-  const setRouting = (values) =>
-    writeFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 1, values }));
+  const settingsFile = join(scratch.home, "plugin-settings/auto-router/routing.json");
+  const setRouting = (values, version = 2) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
   // First, on a fresh daemon: providers still report `loading` until their catalogue is probed.
   setRouting({});
   const fresh = run("Write a summary");
   assert.equal(fresh.status, "completed");
-  assert.match(await notes(fresh.agentId), /Auto has no routes yet, so it used the first available provider/);
+  assert.match(await notes(fresh.agentId), /Auto → fixture-(planner|builder) · Auto has no models yet, so it used the first available provider/);
   assert.match(await notes(fresh.agentId), /Choose where Auto sends chats in Settings → Plugins → Auto router/);
   assert.match(logs(fresh.agentId), /fixture-(planner|builder) [0-9a-f-]+ received/);
   console.log("PASS: with no routes, Auto used an available provider and pointed to its settings");
@@ -51,11 +51,12 @@ async function scenarios() {
   const autoId = first.agentId;
   let log = logs(autoId);
   const planner = answeredBy(log, "fixture-planner", "Plan a verification task");
-  assert.match(await notes(autoId), /Auto → fixture-planner\/fixture · matched rule “Planning”/);
+  assert.match(await notes(autoId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · matched “plan”/);
+  assert.match(log, /Reading the request with high thinking\./, "the entry's thinking level should reach the delegate");
   // The reply streams as three growing snapshots; a broken merge would duplicate or cut it.
   assert.equal(log.split("received 0 image(s), attachments []: Plan a verification task").length, 2);
   assert.match(log, /inspect/i, "the delegate's tool call should reach the Auto chat");
-  console.log("PASS: first message routed by rule, streamed reply merged, tool call relayed");
+  console.log("PASS: first message routed by tier keyword with its thinking level, streamed reply merged, tool call relayed");
 
   assert.equal(send(autoId, "Implement the follow-up").status, "completed");
   assert.equal(answeredBy(logs(autoId), "fixture-planner", "Implement the follow-up").key, planner.key);
@@ -72,22 +73,22 @@ async function scenarios() {
 
   const blocked = send(autoId, "Plan around this pixel", ["--image", image]);
   assert.notEqual(blocked.status, "completed");
-  assert.match(logs(autoId) + JSON.stringify(inspect(autoId)), /set as text-only/);
-  console.log("PASS: an image for a chat bound to a text-only target failed before dispatch with guidance");
+  assert.match(logs(autoId) + JSON.stringify(inspect(autoId)), /set not to read images/);
+  console.log("PASS: an image for a chat bound to a model that cannot read images failed before dispatch with guidance");
 
   const withImage = run("Plan with the supplied pixel", ["--image", image]);
   assert.equal(withImage.status, "completed");
   log = logs(withImage.agentId);
   assert.equal(answeredBy(log, "fixture-builder", "Plan with the supplied pixel").images, 1);
-  assert.match(await notes(withImage.agentId), /Skipped fixture-planner\/fixture \(cannot read images\)/);
-  console.log("PASS: a text-only target was skipped for an image, and the image reached the delegate");
+  assert.match(await notes(withImage.agentId), /Auto → Planning · fixture-builder\/fixture · matched “plan”\. Skipped fixture-planner\/fixture \(thinking: High\) \(cannot read images\)/);
+  console.log("PASS: a model that cannot read images was skipped for the tier's fallback, and the image reached it");
 
   const fallback = run("Plan a fallback [fail-start]");
   assert.equal(fallback.status, "completed");
   log = logs(fallback.agentId);
   answeredBy(log, "fixture-planner", "Plan a fallback [fail-start]");
-  assert.match(await notes(fallback.agentId), /Skipped fixture-broken\/fixture \(failed to start/);
-  console.log("PASS: a target that failed to start fell through to the next candidate");
+  assert.match(await notes(fallback.agentId), /Auto → Broken first · fixture-planner\/fixture · matched its pattern\. Skipped fixture-broken\/fixture \(failed to start/);
+  console.log("PASS: a model that failed to start fell through to the next model in its tier");
 
   const failing = run("Plan then fail [fail-after-send]", ["--no-wait"]);
   await eventually(() => inspect(failing.agentId).Status.toLowerCase().includes("error"), "the post-dispatch failure");
@@ -142,11 +143,48 @@ async function scenarios() {
   assert.notEqual(replacement.key, planner.key);
   console.log("PASS: an archived delegate was replaced with a handoff summary");
 
-  setRouting({ defaultTarget: "fixture-broken/fixture" });
+  const quota = run("Check the quota");
+  assert.equal(quota.status, "completed");
+  answeredBy(logs(quota.agentId), "fixture-planner", "Check the quota");
+  assert.match(await notes(quota.agentId), /Auto → Quota · fixture-planner\/fixture · matched “quota”\. Skipped fixture-builder\/fixture \(5-hour usage at 60%\)/);
+  console.log("PASS: a model over its usage limit was skipped for the next model in its tier");
+
+  assert.equal(send(quota.agentId, "/reroute Carry on elsewhere.").status, "completed");
+  assert.equal(answeredBy(logs(quota.agentId), "fixture-builder", "Carry on elsewhere.").attachments, "handoff-summary");
+  assert.match(await notes(quota.agentId), /Auto → Default · fixture-builder\/fixture · chosen with \/reroute/);
+  assert.equal(send(quota.agentId, "/reroute planning Plan it properly.").status, "completed");
+  assert.match(logs(quota.agentId), /Reading the request with high thinking\./);
+  answeredBy(logs(quota.agentId), "fixture-planner", "Plan it properly.");
+  assert.match(await notes(quota.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · chosen with \/reroute/);
+  console.log("PASS: /reroute with no target moved to the next model, then to the default tier; /reroute <tier> chose a tier");
+
+  assert.equal(send(quota.agentId, "/reroute default Back to the builder.").status, "completed");
+  setRouting({ ...ROUTING, quotaThreshold: 50 });
+  for (const text of ["Over the limit", "Still over the limit"]) {
+    assert.equal(send(quota.agentId, text).status, "completed");
+    answeredBy(logs(quota.agentId), "fixture-builder", text);
+  }
+  const warnings = (await notes(quota.agentId)).match(/fixture-builder\/fixture is at 60% of its 5-hour limit\. This chat stays on it; use \/reroute/g) ?? [];
+  assert.equal(warnings.length, 1, "the usage warning appears once per window");
+  setRouting(ROUTING);
+  console.log("PASS: a running chat over its limit stayed put and warned once");
+
+  setRouting(ROUTING_V1, 1);
+  const migrated = run("Review the migration");
+  assert.equal(migrated.status, "completed");
+  answeredBy(logs(migrated.agentId), "fixture-planner", "Review the migration");
+  assert.match(await notes(migrated.agentId), /Auto → Planning · fixture-planner\/fixture · matched its pattern/);
+  const unmatched = run("Write the changelog");
+  assert.equal(unmatched.status, "completed");
+  answeredBy(logs(unmatched.agentId), "fixture-builder", "Write the changelog");
+  assert.match(await notes(unmatched.agentId), /Auto → Default · fixture-builder\/fixture · no keywords matched/);
+  console.log("PASS: v0.1 settings were migrated to tiers and routed the same way");
+
+  setRouting({ tiers: [{ id: "only", name: "Only", entries: [{ id: "x", provider: "fixture-broken", model: "fixture" }] }], defaultTierId: "only" });
   const unstartable = run("Write a summary", ["--no-wait"]);
   await eventually(() => inspect(unstartable.agentId).Status.toLowerCase().includes("error"), "the start failure");
   assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture: failed to start: fixture-broken cannot start/);
-  console.log("PASS: when no route can start, the chat shows why");
+  console.log("PASS: when no model can start, the chat shows why");
 
 
   command(["agent", "archive", autoId]);

@@ -11,11 +11,12 @@ const scratch = await createScratch({
   prefix,
   enable: ["claude", "codex"],
   routing: {
-    rules: [{ id: "review", label: "Review", pattern: "\\breview\\b", target: "claude" }],
-    defaultTarget: "codex",
-    fallbacks: [],
-    textOnlyTargets: [],
-    handoffBudgetChars: 24000,
+    tiers: [
+      { id: "review", name: "Review", keywords: ["review"], pattern: "", entries: [{ id: "claude", provider: "claude", model: "" }] },
+      { id: "default", name: "Default", keywords: [], pattern: "", entries: [{ id: "codex", provider: "codex", model: "" }] },
+    ],
+    defaultTierId: "default",
+    setupBannerDismissed: true,
   },
 });
 const { json, command, eventually, workspace, timeline } = scratch;
@@ -54,7 +55,7 @@ try {
   await settle(autoId, "claude turn");
   let items = await timeline(autoId);
   console.log(summary(items).join("\n"));
-  assert(items.some((item) => item.type === "notification" && /Auto → claude · matched rule “Review”/.test(item.message)));
+  assert(items.some((item) => item.type === "notification" && /Auto → Review · claude · matched “review”/.test(item.message)));
   assert(items.some((item) => item.type === "tool_call"), "Claude's tool call should appear in the Auto chat");
   const answer = items.filter((item) => item.type === "assistant_message").at(-1);
   assert(answer && answer.text.length > 10, "Claude's streamed answer should arrive whole");

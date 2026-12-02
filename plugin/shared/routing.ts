@@ -1,0 +1,265 @@
+import {
+  describeEntry,
+  providerProblem,
+  quotaState,
+  targetOf,
+  thresholdOf,
+  type ProviderMap,
+  type QuotaState,
+  type UsageMap,
+} from "./catalog";
+import { AUTO_PROVIDER_ID, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
+
+export interface Candidate {
+  /** `provider/model`, or the bare provider for its default model. */
+  target: string;
+  provider: string;
+  thinking: string;
+  tierId?: string;
+  tierName?: string;
+  entryId?: string;
+  /** `claude/opus (thinking: high)` */
+  label: string;
+  quota?: QuotaState;
+}
+
+export interface RoutePlan {
+  tier?: Tier;
+  /** Why this tier, e.g. `matched “review”`. */
+  reason: string;
+  /** Entries in the order to try. */
+  candidates: Candidate[];
+  /** Entries left out before any start attempt, with the reason shown to the user. */
+  skipped: Array<{ label: string; reason: string }>;
+  /** Sentences for the route note, such as a fall-through to the default tier. */
+  notes: string[];
+  /** Set when the message cannot be routed at all; shown instead of starting anything. */
+  error?: string;
+}
+
+export interface PlanOptions {
+  hasImages: boolean;
+  /** The host's providers; null when unknown, which skips the provider checks. */
+  providers?: ProviderMap | null;
+  usage?: UsageMap | null;
+  now?: number;
+}
+
+export function providerOf(target: string): string {
+  return target.split("/")[0]!;
+}
+
+export function defaultTier(values: RoutingValues): Tier {
+  return values.tiers.find((tier) => tier.id === values.defaultTierId) ?? values.tiers[0]!;
+}
+
+export function findTier(values: RoutingValues, id: string | undefined): Tier | undefined {
+  return values.tiers.find((tier) => tier.id === id);
+}
+
+function escape(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. */
+export function matchesKeyword(text: string, keyword: string): boolean {
+  const words = keyword.trim().split(/\s+/).map(escape).join("\\s+");
+  return words !== "" && new RegExp(`(?:^|[^\\p{L}\\p{N}_])${words}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(text);
+}
+
+/** Splits the keyword field's text into keywords. */
+export function parseKeywords(text: string): string[] {
+  return [...new Set(text.split(",").map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
+}
+
+/** The first tier in display order whose keywords or pattern match; otherwise the default tier. */
+export function matchTier(values: RoutingValues, text: string): { tier: Tier; reason: string } {
+  for (const tier of values.tiers) {
+    if (tier.id === values.defaultTierId) continue;
+    const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
+    if (keyword) return { tier, reason: `matched “${keyword}”` };
+    if (tier.pattern && new RegExp(tier.pattern, "i").test(text)) return { tier, reason: "matched its pattern" };
+  }
+  return { tier: defaultTier(values), reason: "no keywords matched" };
+}
+
+function candidateOf(entry: Entry, tier: Tier, options: PlanOptions): Candidate {
+  return {
+    target: targetOf(entry),
+    provider: entry.provider,
+    thinking: entry.thinking,
+    tierId: tier.id,
+    tierName: tier.name,
+    entryId: entry.id,
+    label: describeEntry(entry, options.providers),
+  };
+}
+
+const enabledEntries = (tier: Tier) => tier.entries.filter((entry) => entry.enabled);
+
+/**
+ * Filters entries to the ones that can take this message and orders them. Entries over their
+ * usage limit are skipped while another entry has room; when none has, they are tried with the
+ * most headroom first.
+ */
+function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry: Entry; tier: Tier }>, options: PlanOptions, reason: string): RoutePlan {
+  const plan: RoutePlan = { tier, reason, candidates: [], skipped: [], notes: [] };
+  const fine: Candidate[] = [];
+  const over: Candidate[] = [];
+  let blockedByImages = 0;
+  for (const { entry, tier: owner } of entries) {
+    const candidate = candidateOf(entry, owner, options);
+    const problem = providerProblem(options.providers, entry.provider);
+    if (problem) {
+      plan.skipped.push({ label: candidate.label, reason: problem });
+      continue;
+    }
+    if (options.hasImages && !entry.readsImages) {
+      blockedByImages += 1;
+      plan.skipped.push({ label: candidate.label, reason: "cannot read images" });
+      continue;
+    }
+    candidate.quota = quotaState(options.usage, entry.provider, thresholdOf(entry, values.quotaThreshold), options.now);
+    (candidate.quota.level === "over" ? over : fine).push(candidate);
+  }
+  if (fine.length > 0) {
+    plan.candidates = fine;
+    for (const candidate of over) {
+      const peak = candidate.quota!.peak!;
+      plan.skipped.push({ label: candidate.label, reason: `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
+    }
+  } else if (over.length > 0) {
+    plan.candidates = over.sort((a, b) => a.quota!.peak!.usedPct - b.quota!.peak!.usedPct);
+    plan.notes.push(
+      over.length === 1
+        ? `${plan.candidates[0]!.label} is over its usage limit, but it is the only model left.`
+        : `Every model is over its usage limit, so Auto used the one with the most headroom.`,
+    );
+  } else if (blockedByImages > 0) {
+    plan.error = `No model in ${tier.name} can read images. Turn on “Can read images” for one in Settings → Plugins → Auto router, remove the image, or use /reroute with a provider that reads images.`;
+  }
+  return plan;
+}
+
+/** Routes the first message of a chat: picks a tier, then orders that tier's entries. */
+export function planRoute(values: RoutingValues, text: string, options: PlanOptions): RoutePlan {
+  const matched = matchTier(values, text);
+  return planTier(values, matched.tier, matched.reason, options);
+}
+
+/** Orders one tier's entries. An empty tier falls through to the default tier. */
+export function planTier(values: RoutingValues, tier: Tier, reason: string, options: PlanOptions): RoutePlan {
+  const fallback = defaultTier(values);
+  if (enabledEntries(tier).length === 0 && tier.id !== fallback.id) {
+    const plan = rank(values, fallback, enabledEntries(fallback).map((entry) => ({ entry, tier: fallback })), options, reason);
+    plan.notes.unshift(`${tier.name} has no models, so Auto used ${fallback.name}.`);
+    return plan;
+  }
+  return rank(values, tier, enabledEntries(tier).map((entry) => ({ entry, tier })), options, reason);
+}
+
+export interface CurrentRoute {
+  target: string;
+  tierId?: string;
+  entryId?: string;
+}
+
+/**
+ * `/reroute` with no target: the entries after the current one in its tier, then the rest of that
+ * tier, then the default tier. The current target is tried last, so the chat moves when it can.
+ */
+export function planNext(values: RoutingValues, current: CurrentRoute, options: PlanOptions): RoutePlan {
+  const tier = findTier(values, current.tierId) ?? defaultTier(values);
+  const own = enabledEntries(tier);
+  const at = own.findIndex((entry) => entry.id === current.entryId || targetOf(entry) === current.target);
+  const rotated = at === -1 ? own : [...own.slice(at + 1), ...own.slice(0, at + 1)];
+  const fallback = defaultTier(values);
+  const ordered = [
+    ...rotated.map((entry) => ({ entry, tier })),
+    ...(fallback.id === tier.id ? [] : enabledEntries(fallback).map((entry) => ({ entry, tier: fallback }))),
+  ];
+  // The same target may appear in both tiers with different limits; each entry is judged on its own.
+  const plan = rank(values, tier, ordered, options, "chosen with /reroute");
+  return moveCurrentLast(plan, current.target);
+}
+
+/** `/reroute <tier>`: that tier's entries, away from the current target when another can start. */
+export function planReroute(values: RoutingValues, tier: Tier, current: CurrentRoute | undefined, options: PlanOptions): RoutePlan {
+  const plan = planTier(values, tier, "chosen with /reroute", options);
+  return current ? moveCurrentLast(plan, current.target) : plan;
+}
+
+function moveCurrentLast(plan: RoutePlan, target: string): RoutePlan {
+  const rest = plan.candidates.filter((candidate) => candidate.target !== target);
+  if (rest.length === 0 || rest.length === plan.candidates.length) return plan;
+  return { ...plan, candidates: [...rest, ...plan.candidates.filter((candidate) => candidate.target === target)] };
+}
+
+/** `/reroute provider/model`: exactly that target. */
+export function planExplicit(target: string, options: PlanOptions): RoutePlan {
+  const provider = providerOf(target);
+  const plan: RoutePlan = { reason: "chosen with /reroute", candidates: [], skipped: [], notes: [] };
+  const problem = providerProblem(options.providers, provider);
+  if (problem) plan.error = `${target} cannot start: ${problem}.`;
+  else plan.candidates.push({ target, provider, thinking: "", label: target, quota: quotaState(options.usage, provider, 100, options.now) });
+  return plan;
+}
+
+export interface RerouteRequest {
+  tier?: Tier;
+  target?: string;
+  instructions: string;
+}
+
+/**
+ * Parses `/reroute [tier | provider/model] [instructions]`. A tier name matches case-insensitively
+ * and may contain spaces; a target must name a known provider. Anything else is instructions.
+ */
+export function parseReroute(args: string, values: RoutingValues, knownProviders: ReadonlySet<string>): RerouteRequest {
+  const trimmed = args.trim();
+  const lower = trimmed.toLowerCase();
+  const tiers = [...values.tiers].sort((a, b) => b.name.length - a.name.length);
+  for (const tier of tiers) {
+    const name = tier.name.toLowerCase();
+    if (lower.startsWith(name) && (lower.length === name.length || /\s/.test(lower[name.length]!))) {
+      return { tier, instructions: trimmed.slice(name.length).trim() };
+    }
+  }
+  const first = trimmed.split(/\s/, 1)[0] ?? "";
+  if (first && TARGET_PATTERN.test(first) && knownProviders.has(providerOf(first)) && providerOf(first) !== AUTO_PROVIDER_ID) {
+    return { target: first, instructions: trimmed.slice(first.length).trim() };
+  }
+  return { instructions: trimmed };
+}
+
+/** True when no tier has a model turned on. */
+export function isUnconfigured(values: RoutingValues): boolean {
+  return values.tiers.every((tier) => enabledEntries(tier).length === 0);
+}
+
+export const FIRST_RUN_REASON = "Auto has no models yet, so it used the first available provider";
+
+/**
+ * Candidates for a host where Auto has no models: every enabled provider that is not known to be
+ * unavailable, in the order the host lists them, so a fresh install answers its first message.
+ * A fresh daemon reports providers as `loading` until their catalogue is probed; one that cannot
+ * start fails at creation and Auto moves on.
+ */
+export function firstRunCandidates(
+  entries: ReadonlyArray<{ provider: string; enabled?: boolean; status?: string }>,
+): Candidate[] {
+  return entries
+    .filter((entry) => entry.provider !== AUTO_PROVIDER_ID && entry.enabled !== false && entry.status !== "unavailable" && entry.status !== "error")
+    .map((entry) => ({ target: entry.provider, provider: entry.provider, thinking: "", label: entry.provider }));
+}
+
+/** `Auto → Complex · claude/opus (thinking: high) · matched “review”. Skipped …` */
+export function routeNote(plan: Pick<RoutePlan, "tier" | "reason" | "skipped" | "notes">, chosen: Candidate, extraSkipped: RoutePlan["skipped"] = []): string {
+  const parts = `Auto → ${[chosen.tierName ?? plan.tier?.name, chosen.label, plan.reason].filter(Boolean).join(" · ")}`;
+  const skipped = [...plan.skipped, ...extraSkipped];
+  const tail = [
+    ...plan.notes,
+    ...(skipped.length ? [`Skipped ${skipped.map((item) => `${item.label} (${item.reason})`).join(", ")}.`] : []),
+  ];
+  return `${parts}.${tail.length ? ` ${tail.join(" ")}` : ""}`;
+}

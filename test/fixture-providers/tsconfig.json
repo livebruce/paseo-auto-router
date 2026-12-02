@@ -1,5 +1,5 @@
 {
   "extends": "../../plugin/tsconfig.json",
-  "compilerOptions": { "baseUrl": ".", "paths": { "@getpaseo/plugin/*": ["../../plugin/node_modules/@getpaseo/plugin/dist/*"] }, "typeRoots": ["../../plugin/node_modules/@types"] },
+  "compilerOptions": { "baseUrl": ".", "paths": { "@getpaseo/plugin/*": ["../../plugin/node_modules/@getpaseo/plugin/dist/*"], "zod": ["../../plugin/node_modules/zod"] }, "typeRoots": ["../../plugin/node_modules/@types"] },
   "include": ["**/*.ts"]
 }

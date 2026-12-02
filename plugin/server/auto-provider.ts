@@ -10,10 +10,26 @@ import {
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { AUTO_PROVIDER_ID, type RoutingValues } from "../shared/settings";
+import { quotaState, thresholdOf, usageMap, type ProviderMap, type UsageMap } from "../shared/catalog";
+import {
+  FIRST_RUN_REASON,
+  findTier,
+  firstRunCandidates,
+  isUnconfigured,
+  parseReroute,
+  planExplicit,
+  planNext,
+  planReroute,
+  planRoute,
+  planTier,
+  routeNote,
+  type Candidate,
+  type PlanOptions,
+  type RoutePlan,
+} from "../shared/routing";
+import { AUTO_PROVIDER_ID, type Entry, type RoutingValues } from "../shared/settings";
 import { buildHandoff, type HandoffEntry } from "./handoff";
 import { TimelineRelay } from "./relay";
-import { firstRunCandidates, isUnconfigured, parseReroute, planRoutes, type RoutePlan } from "./routing";
 import type { AgentHandle, DelegatePermission, PaseoApi, SendAttachment } from "./types";
 
 /** Set by the plugin's `agent.open.before` hook so the provider knows which Paseo agent it serves. */
@@ -23,8 +39,24 @@ const MODEL_LABEL = "Auto";
 const HANDOFF_TAIL = 80;
 const CONTINUE_PROMPT = "Continue the conversation from the handoff summary.";
 
-const BindingSchema = z.object({ target: z.string(), reason: z.string(), delegateId: z.string() });
-const PersistedSchema = z.object({ key: z.string(), binding: BindingSchema.optional() });
+const USAGE_TTL_MS = 60_000;
+const USAGE_WAIT_MS = 3_000;
+
+const BindingSchema = z.object({
+  target: z.string(),
+  reason: z.string(),
+  delegateId: z.string(),
+  // Absent for chats routed by v0.1, which had no tiers.
+  tierId: z.string().optional(),
+  entryId: z.string().optional(),
+  thinking: z.string().optional(),
+});
+const PersistedSchema = z.object({
+  key: z.string(),
+  binding: BindingSchema.optional(),
+  /** Usage windows this chat has already warned about, as `provider:window:resetsAt`. */
+  quotaWarned: z.array(z.string()).optional(),
+});
 type Binding = z.infer<typeof BindingSchema>;
 type Persisted = z.infer<typeof PersistedSchema>;
 type Input<T extends ProviderInput["type"]> = Extract<ProviderInput, { type: T }>;
@@ -53,8 +85,8 @@ interface Work {
   text: string;
   images: Array<{ data: string; mimeType: string }>;
   attachments: SendAttachment[];
-  /** Present for `/reroute`; `target` and `instructions` are parsed once providers are known. */
-  reroute?: { args: string; target?: string; instructions: string };
+  /** Present for `/reroute`; `instructions` is filled in once the arguments are parsed. */
+  reroute?: { args: string; instructions: string };
 }
 
 export interface AutoProviderDependencies {
@@ -111,7 +143,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
   return {
     id: AUTO_PROVIDER_ID,
     label: "Auto",
-    description: "Sends each chat to a provider chosen by your routing rules and keeps it there.",
+    description: "Sends each chat to a model chosen by your routing tiers and keeps it there.",
     icon: "icon.svg",
     async connect(request) {
       const capabilities = negotiateProviderCapabilities(request.capabilities, [
@@ -205,8 +237,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             commands: [
               {
                 name: "reroute",
-                description: "Move this chat to another provider with a handoff summary",
-                argumentHint: "[provider/model] [instructions]",
+                description: "Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary",
+                argumentHint: "[tier | provider/model] [instructions]",
               },
             ],
           });
@@ -224,6 +256,26 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
+      // Usage changes slowly and fetching it can be slow. A reading is reused for a minute, and an
+      // older one is used while a new one loads, so only the first lookup waits, for at most a few
+      // seconds. No reading means usage is unknown, which never blocks a route.
+      let usage: { at: number; value: UsageMap | null } | undefined;
+      let usageLoad: Promise<UsageMap | null> | undefined;
+      function currentUsage(api: PaseoApi): Promise<UsageMap | null> {
+        if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
+        usageLoad ??= api.providers
+          .listUsage()
+          .then((result) => usageMap(result.providers))
+          .catch(() => usage?.value ?? null)
+          .then((value) => {
+            usage = { at: Date.now(), value };
+            usageLoad = undefined;
+            return value;
+          });
+        if (usage) return Promise.resolve(usage.value);
+        return Promise.race([usageLoad, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS))]);
+      }
+
       /** Paseo creates agents from `provider/model`; a bare provider target uses its default model. */
       async function resolveModel(
         api: PaseoApi,
@@ -238,44 +290,31 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return `${target}/${model.id}`;
       }
 
-      async function startDelegate(api: PaseoApi, session: Session, turn: Turn, plan: RoutePlan) {
-        const skipped = [...plan.skipped];
-        const providers = await knownProviders(api);
+      async function startDelegate(api: PaseoApi, session: Session, turn: Turn, plan: RoutePlan, providers: ProviderMap | null) {
+        const failed: RoutePlan["skipped"] = [];
         for (const candidate of plan.candidates) {
           if (turn.canceled) return null;
-          const entry = providers?.get(candidate.provider);
-          if (providers && !entry) {
-            skipped.push({ target: candidate.target, reason: "provider not found" });
-            continue;
-          }
-          if (entry?.enabled === false) {
-            skipped.push({ target: candidate.target, reason: "provider disabled" });
-            continue;
-          }
-          if (entry?.status === "unavailable" || entry?.status === "error") {
-            skipped.push({ target: candidate.target, reason: entry.error ? `unavailable: ${entry.error}` : "unavailable" });
-            continue;
-          }
           try {
-            const config = await resolveModel(api, candidate.target, entry?.models);
+            const provider = await resolveModel(api, candidate.target, providers?.get(candidate.provider)?.models);
             // No prompt goes with creation, so a failure here cannot have delivered the message.
             const handle = await api.agents.create({
               parent: agentIdOf(session),
               cwd: session.cwd,
               title: `Auto · ${candidate.target}`,
-              idempotencyKey: `${session.state.key}:${turn.id}:${candidate.target}`,
-              config: { provider: config },
+              idempotencyKey: `${session.state.key}:${turn.id}:${candidate.target}:${candidate.thinking}`,
+              config: { provider, ...(candidate.thinking ? { thinkingOptionId: candidate.thinking } : {}) },
             });
-            return { handle, candidate, skipped };
+            return { handle, candidate, failed };
           } catch (error) {
-            skipped.push({ target: candidate.target, reason: `failed to start: ${describeError(error)}` });
+            failed.push({ label: candidate.label, reason: `failed to start: ${describeError(error)}` });
           }
         }
         if (turn.canceled) return null;
-        if (plan.candidates.length === 0 && skipped.length === 0) {
-          throw new Error("Auto has no route. Set a default target in Settings → Plugins → Auto router.");
+        const skipped = [...plan.skipped, ...failed];
+        if (skipped.length === 0) {
+          throw new Error("Auto has no models to route to. Add one in Settings → Plugins → Auto router.");
         }
-        throw new Error(`No route could start. ${skipped.map((item) => `${item.target}: ${item.reason}`).join("; ")}`);
+        throw new Error(`No route could start. ${skipped.map((item) => `${item.label}: ${item.reason}`).join("; ")}`);
       }
 
       async function handoffFor(
@@ -304,13 +343,57 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return { type: "text", mimeType: "text/plain", title: "Auto handoff", text: handoff.text } as SendAttachment;
       }
 
+      /** The settings entry a chat is bound to, by ID, or by target for chats routed by v0.1 rules. */
+      function boundEntry(values: RoutingValues, binding: Binding): Entry | undefined {
+        const entries = values.tiers.flatMap((tier) => tier.entries);
+        if (binding.entryId) return entries.find((entry) => entry.id === binding.entryId);
+        // A target chosen by name with /reroute belongs to no entry.
+        if (binding.tierId || binding.reason === "chosen with /reroute") return undefined;
+        return entries.find((entry) => (entry.model ? `${entry.provider}/${entry.model}` : entry.provider) === binding.target);
+      }
+
+      /** A chat stays on its model when that model's usage passes the limit; it says so once per window. */
+      function warnAboutQuota(session: Session, turn: Turn, values: RoutingValues, binding: Binding, usageNow: UsageMap | null) {
+        const entry = boundEntry(values, binding);
+        const provider = binding.target.split("/")[0]!;
+        const state = quotaState(usageNow, provider, entry ? thresholdOf(entry, values.quotaThreshold) : values.quotaThreshold);
+        if (state.level !== "over" || !state.peak) return;
+        const key = `${provider}:${state.peak.id}:${state.peak.resetsAt ?? ""}`;
+        if (session.state.quotaWarned?.includes(key)) return;
+        session.state = { ...session.state, quotaWarned: [...(session.state.quotaWarned ?? []), key].slice(-20) };
+        persist(session);
+        note(
+          session,
+          turn,
+          "quota",
+          "warning",
+          `${binding.target} is at ${Math.round(state.peak.usedPct)}% of its ${state.peak.label} limit. This chat stays on it; use /reroute to move to the next model.`,
+        );
+      }
+
+      function planFor(values: RoutingValues, work: Work, previous: Binding | undefined, options: PlanOptions, providers: ProviderMap | null): RoutePlan {
+        if (work.reroute) {
+          const request = parseReroute(work.reroute.args, values, new Set(providers?.keys() ?? []));
+          work.reroute.instructions = request.instructions;
+          if (request.target) return planExplicit(request.target, options);
+          if (request.tier) return planReroute(values, request.tier, previous, options);
+          if (previous) return planNext(values, previous, options);
+          return planRoute(values, request.instructions, options);
+        }
+        // A replacement for a lost delegate stays in the chat's tier.
+        const tier = previous && findTier(values, previous.tierId);
+        if (tier) return planTier(values, tier, "this chat's tier", options);
+        return planRoute(values, work.text, options);
+      }
+
       async function resolveDelegate(api: PaseoApi, session: Session, turn: Turn, work: Work) {
         const values = await deps.readSettings();
+        const [providers, usageNow] = await Promise.all([knownProviders(api), currentUsage(api)]);
         const previous = session.state.binding;
         if (previous && !work.reroute) {
-          if (work.images.length > 0 && values.textOnlyTargets.includes(previous.target)) {
+          if (work.images.length > 0 && boundEntry(values, previous)?.readsImages === false) {
             throw new Error(
-              `This chat runs on ${previous.target}, which is set as text-only. Remove the image, or use /reroute to move the chat to a provider that reads images.`,
+              `This chat runs on ${previous.target}, which is set not to read images. Remove the image, or use /reroute to move the chat to a model that reads images.`,
             );
           }
           const handle = api.agents.ref(previous.delegateId);
@@ -319,7 +402,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (/not found|unknown agent/i.test(describeError(error))) return null;
             throw error;
           });
-          if (refreshed && !refreshed.agent.archivedAt) return { handle, binding: previous, handoff: null };
+          if (refreshed && !refreshed.agent.archivedAt) {
+            warnAboutQuota(session, turn, values, previous, usageNow);
+            return { handle, binding: previous, handoff: null };
+          }
           note(
             session,
             turn,
@@ -329,35 +415,35 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           );
         }
 
-        const routingText = work.reroute ? work.reroute.instructions : work.text;
-        const plan = planRoutes(values, routingText, {
-          hasImages: work.images.length > 0,
-          exclude: work.reroute ? previous?.target : undefined,
-          explicit: work.reroute?.target,
-        });
+        const options: PlanOptions = { hasImages: work.images.length > 0, providers, usage: usageNow };
+        const plan = planFor(values, work, previous, options, providers);
+        if (plan.error) throw new Error(plan.error);
         const firstRun = isUnconfigured(values) && plan.candidates.length === 0;
         if (firstRun) {
-          const providers = await knownProviders(api);
           plan.candidates.push(...firstRunCandidates([...(providers?.values() ?? [])]));
+          plan.tier = undefined;
+          plan.reason = FIRST_RUN_REASON;
+          plan.notes = [];
           if (plan.candidates.length === 0) {
             throw new Error(
-              "Auto has no routes and no provider is available. Enable a provider in Settings → Providers, then set a default target in Settings → Plugins → Auto router.",
+              "Auto has no models and no provider is available. Enable a provider in Settings → Providers, then add a model in Settings → Plugins → Auto router.",
             );
           }
         }
-        const started = await startDelegate(api, session, turn, plan);
+        const started = await startDelegate(api, session, turn, plan, providers);
         if (!started) return null;
+        const candidate: Candidate = started.candidate;
         const binding: Binding = {
-          target: started.candidate.target,
-          reason: started.candidate.reason,
+          target: candidate.target,
+          reason: plan.reason,
           delegateId: started.handle.id,
+          ...(candidate.tierId ? { tierId: candidate.tierId } : {}),
+          ...(candidate.entryId ? { entryId: candidate.entryId } : {}),
+          ...(candidate.thinking ? { thinking: candidate.thinking } : {}),
         };
         session.state = { ...session.state, binding };
         persist(session);
-        const skippedText = started.skipped.length
-          ? ` Skipped ${started.skipped.map((item) => `${item.target} (${item.reason})`).join(", ")}.`
-          : "";
-        note(session, turn, "route", "info", `Auto → ${binding.target} · ${binding.reason}.${skippedText}`);
+        note(session, turn, "route", "info", routeNote(plan, candidate, started.failed));
         if (firstRun) {
           note(session, turn, "setup", "warning", "Choose where Auto sends chats in Settings → Plugins → Auto router.");
         }
@@ -374,10 +460,6 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       async function runTurn(session: Session, turn: Turn, work: Work) {
         try {
           const api = deps.host();
-          if (work.reroute) {
-            const providers = await knownProviders(api);
-            work = { ...work, reroute: { args: work.reroute.args, ...parseReroute(work.reroute.args, new Set(providers?.keys() ?? [])) } };
-          }
           const resolved = await resolveDelegate(api, session, turn, work);
           if (!resolved || session.active !== turn) return;
           const delegate = resolved.handle;
@@ -502,7 +584,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               type: "catalog",
               requestId: input.requestId,
               catalog: {
-                models: [{ id: MODEL_ID, label: MODEL_LABEL, description: "Routes each chat with your Auto rules", isDefault: true }],
+                models: [{ id: MODEL_ID, label: MODEL_LABEL, description: "Routes each chat with your Auto tiers", isDefault: true }],
                 modes: [],
                 defaultModel: MODEL_ID,
               },
