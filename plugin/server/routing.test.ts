@@ -91,17 +91,17 @@ describe("first run", () => {
     expect(isUnconfigured(settings)).toBe(false);
   });
 
-  it("offers enabled, ready providers in host order, never Auto itself", () => {
+  it("offers enabled providers that may work, in host order, never Auto itself", () => {
     const candidates = firstRunCandidates([
       { provider: "auto-router", status: "ready" },
       { provider: "claude", status: "ready" },
       { provider: "pi", status: "ready", enabled: false },
       { provider: "opencode", status: "unavailable" },
-      { provider: "codex", status: "ready" },
+      { provider: "copilot", status: "error" },
+      // A fresh daemon reports this until the provider's catalogue is probed.
+      { provider: "codex", status: "loading" },
     ]);
-    expect(candidates).toEqual([
-      { target: "claude", provider: "claude", reason: FIRST_RUN_REASON },
-      { target: "codex", provider: "codex", reason: FIRST_RUN_REASON },
-    ]);
+    expect(candidates.map((candidate) => candidate.target)).toEqual(["claude", "codex"]);
+    expect(candidates.every((candidate) => candidate.reason === FIRST_RUN_REASON)).toBe(true);
   });
 });

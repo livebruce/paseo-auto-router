@@ -77,13 +77,15 @@ export function isUnconfigured(settings: RoutingValues): boolean {
 }
 
 /**
- * Candidates for a host where Auto has no routes: every enabled, ready provider in the order the
- * host lists them, so a fresh install answers instead of failing on its first message.
+ * Candidates for a host where Auto has no routes: every enabled provider that is not known to be
+ * unavailable, in the order the host lists them, so a fresh install answers its first message.
+ * A fresh daemon reports providers as `loading` until their catalogue is probed; one that cannot
+ * start fails at creation and Auto moves on.
  */
 export function firstRunCandidates(
   entries: ReadonlyArray<{ provider: string; enabled?: boolean; status?: string }>,
 ): Candidate[] {
   return entries
-    .filter((entry) => entry.provider !== AUTO_PROVIDER_ID && entry.enabled !== false && entry.status === "ready")
+    .filter((entry) => entry.provider !== AUTO_PROVIDER_ID && entry.enabled !== false && entry.status !== "unavailable" && entry.status !== "error")
     .map((entry) => ({ target: entry.provider, provider: entry.provider, reason: FIRST_RUN_REASON }));
 }

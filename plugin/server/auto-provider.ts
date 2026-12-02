@@ -341,7 +341,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           plan.candidates.push(...firstRunCandidates([...(providers?.values() ?? [])]));
           if (plan.candidates.length === 0) {
             throw new Error(
-              "Auto has no routes and no provider is ready. Enable a provider in Settings → Providers, then set a default target in Settings → Plugins → Auto router.",
+              "Auto has no routes and no provider is available. Enable a provider in Settings → Providers, then set a default target in Settings → Plugins → Auto router.",
             );
           }
         }
