@@ -1,7 +1,8 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
-import { createScratch } from "./harness.mjs";
+import { writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { createScratch, ROUTING } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -127,6 +128,24 @@ async function scenarios() {
   assert.equal(replacement.attachments, "handoff-summary");
   assert.notEqual(replacement.key, planner.key);
   console.log("PASS: an archived delegate was replaced with a handoff summary");
+
+  // The settings store reads its file on every read, so a test can change routes while the daemon runs.
+  const setRouting = (values) =>
+    writeFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), JSON.stringify({ version: 1, values }));
+  setRouting({ defaultTarget: "fixture-broken/fixture" });
+  const unstartable = run("Write a summary", ["--no-wait"]);
+  await eventually(() => inspect(unstartable.agentId).Status.toLowerCase().includes("error"), "the start failure");
+  assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture: failed to start: fixture-broken cannot start/);
+  console.log("PASS: when no route can start, the chat shows why");
+
+  setRouting({});
+  const fresh = run("Write a summary");
+  assert.equal(fresh.status, "completed");
+  assert.match(await notes(fresh.agentId), /Auto has no routes yet, so it used the first available provider/);
+  assert.match(await notes(fresh.agentId), /Choose where Auto sends chats in Settings → Plugins → Auto router/);
+  assert.match(logs(fresh.agentId), /fixture-(planner|builder) [0-9a-f-]+ received/);
+  console.log("PASS: with no routes, Auto used an available provider and pointed to its settings");
+  setRouting(ROUTING);
 
   command(["agent", "archive", autoId]);
   await eventually(

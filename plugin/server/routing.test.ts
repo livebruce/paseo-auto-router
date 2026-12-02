@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RoutingValuesSchema } from "../shared/settings";
-import { parseReroute, planRoutes } from "./routing";
+import { FIRST_RUN_REASON, firstRunCandidates, isUnconfigured, parseReroute, planRoutes } from "./routing";
 
 const settings = RoutingValuesSchema.parse({
   rules: [
@@ -81,5 +81,27 @@ describe("parseReroute", () => {
   });
   it("accepts an empty argument", () => {
     expect(parseReroute("  ", known)).toEqual({ instructions: "" });
+  });
+});
+
+describe("first run", () => {
+  it("treats empty settings as unconfigured, and any route as configured", () => {
+    expect(isUnconfigured(RoutingValuesSchema.parse({}))).toBe(true);
+    expect(isUnconfigured(RoutingValuesSchema.parse({ defaultTarget: "codex" }))).toBe(false);
+    expect(isUnconfigured(settings)).toBe(false);
+  });
+
+  it("offers enabled, ready providers in host order, never Auto itself", () => {
+    const candidates = firstRunCandidates([
+      { provider: "auto-router", status: "ready" },
+      { provider: "claude", status: "ready" },
+      { provider: "pi", status: "ready", enabled: false },
+      { provider: "opencode", status: "unavailable" },
+      { provider: "codex", status: "ready" },
+    ]);
+    expect(candidates).toEqual([
+      { target: "claude", provider: "claude", reason: FIRST_RUN_REASON },
+      { target: "codex", provider: "codex", reason: FIRST_RUN_REASON },
+    ]);
   });
 });

@@ -13,7 +13,7 @@ import { z } from "zod";
 import { AUTO_PROVIDER_ID, type RoutingValues } from "../shared/settings";
 import { buildHandoff, type HandoffEntry } from "./handoff";
 import { TimelineRelay } from "./relay";
-import { parseReroute, planRoutes, type RoutePlan } from "./routing";
+import { firstRunCandidates, isUnconfigured, parseReroute, planRoutes, type RoutePlan } from "./routing";
 import type { AgentHandle, DelegatePermission, PaseoApi, SendAttachment } from "./types";
 
 /** Set by the plugin's `agent.open.before` hook so the provider knows which Paseo agent it serves. */
@@ -273,7 +273,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         if (turn.canceled) return null;
         if (plan.candidates.length === 0 && skipped.length === 0) {
-          throw new Error("Auto has no route. Open Settings → Plugins → auto-router and choose a default target.");
+          throw new Error("Auto has no route. Set a default target in Settings → Plugins → Auto router.");
         }
         throw new Error(`No route could start. ${skipped.map((item) => `${item.target}: ${item.reason}`).join("; ")}`);
       }
@@ -335,6 +335,16 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           exclude: work.reroute ? previous?.target : undefined,
           explicit: work.reroute?.target,
         });
+        const firstRun = isUnconfigured(values) && plan.candidates.length === 0;
+        if (firstRun) {
+          const providers = await knownProviders(api);
+          plan.candidates.push(...firstRunCandidates([...(providers?.values() ?? [])]));
+          if (plan.candidates.length === 0) {
+            throw new Error(
+              "Auto has no routes and no provider is ready. Enable a provider in Settings → Providers, then set a default target in Settings → Plugins → Auto router.",
+            );
+          }
+        }
         const started = await startDelegate(api, session, turn, plan);
         if (!started) return null;
         const binding: Binding = {
@@ -348,6 +358,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ? ` Skipped ${started.skipped.map((item) => `${item.target} (${item.reason})`).join(", ")}.`
           : "";
         note(session, turn, "route", "info", `Auto → ${binding.target} · ${binding.reason}.${skippedText}`);
+        if (firstRun) {
+          note(session, turn, "setup", "warning", "Choose where Auto sends chats in Settings → Plugins → Auto router.");
+        }
 
         const handoff = previous
           ? await handoffFor(api, session, values, previous.target, binding.target, work.reroute ? `/reroute ${work.reroute.args}` : work.text).catch((error: unknown) => {

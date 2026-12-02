@@ -2,6 +2,11 @@
   "id": "auto-router",
   "name": "Auto router",
   "description": "An Auto provider that picks a provider for each chat from your routing rules and keeps the chat there.",
+  "icon": "icon.png",
+  "media": [
+    "media/auto-chat.png",
+    "media/settings.png"
+  ],
   "requirements": {
     "paseo": ">=0.19.0-beta.1"
   }

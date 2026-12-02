@@ -21,7 +21,7 @@ export default function contribute(server: PluginServerContext) {
       async readSettings() {
         const state = await settings.read();
         if (state.status === "invalid") {
-          throw new Error(`Auto settings are invalid: ${state.error}. Open Settings → Plugins → auto-router to fix them.`);
+          throw new Error(`Auto settings are invalid: ${state.error}. Open Settings → Plugins → Auto router to fix them.`);
         }
         return state.values;
       },

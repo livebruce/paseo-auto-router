@@ -1,5 +1,7 @@
 # Paseo Auto router
 
+[![CI](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml/badge.svg)](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml)
+
 A Paseo plugin that adds an **Auto** provider. Auto picks a provider for each new chat from your routing rules, then keeps the chat on that delegate. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
 
 Requires Paseo `0.19.0-beta.1` or later.
@@ -28,13 +30,13 @@ paseo plugin install /absolute/path/to/paseo-auto-router/plugin
 paseo plugin install git:livebruce/paseo-auto-router:plugin
 ```
 
-Then open **Settings → Plugins → Auto router** and set at least a default target, such as `codex` or `claude/sonnet`. A target without a model uses that provider's default model.
+Auto works right away: until you set any route, it sends each new chat to the first ready provider on the host and says so in the chat. To choose routes, open **Settings → Plugins → Auto router** and set a default target, such as `codex` or `claude/sonnet`. A target without a model uses that provider's default model.
 
 ## Configure
 
 | Setting | Meaning |
 | --- | --- |
-| Default target | Used when no rule matches. Auto refuses to route until this or a rule is set. |
+| Default target | Used when no rule matches. With no rules, default or fallbacks, Auto uses the first ready provider. |
 | Rules | Name, case-insensitive regular expression, target. Every matching rule is tried in order before the default. |
 | Fallbacks | Tried in order when earlier targets cannot start. |
 | Text-only targets | Skipped for a first message with images. A chat already on one of them refuses images and suggests `/reroute`. |
@@ -64,13 +66,15 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
-node test/e2e/cli.test.mjs "$prefix"     # 13 scenarios, fixture providers, no credentials
+node test/e2e/cli.test.mjs "$prefix"     # 15 scenarios, fixture providers, no credentials
 node test/e2e/ui.test.mjs "$prefix"      # 6 scenarios in the bundled web UI, needs Google Chrome
-node test/e2e/live.mjs "$prefix"         # Claude Code and Codex; uses your logins and real usage
+node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/cli.test.mjs "$prefix" --serve-ui   # starts the scratch daemon for manual testing
 ```
 
 Each run uses a new scratch directory and stops its own daemon. The UI test saves screenshots there.
+
+CI runs the typecheck, unit tests, and the CLI and UI suites on every push and pull request. The live test stays manual because it needs logins.
 
 ## License
 

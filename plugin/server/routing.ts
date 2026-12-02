@@ -1,4 +1,4 @@
-import { TARGET_PATTERN, type RoutingValues } from "../shared/settings";
+import { AUTO_PROVIDER_ID, TARGET_PATTERN, type RoutingValues } from "../shared/settings";
 
 export interface Candidate {
   target: string;
@@ -68,4 +68,22 @@ export function parseReroute(
     return { target: first, instructions: trimmed.slice(first.length).trim() };
   }
   return { instructions: trimmed };
+}
+
+export const FIRST_RUN_REASON = "Auto has no routes yet, so it used the first available provider";
+
+export function isUnconfigured(settings: RoutingValues): boolean {
+  return settings.rules.length === 0 && settings.defaultTarget === "" && settings.fallbacks.length === 0;
+}
+
+/**
+ * Candidates for a host where Auto has no routes: every enabled, ready provider in the order the
+ * host lists them, so a fresh install answers instead of failing on its first message.
+ */
+export function firstRunCandidates(
+  entries: ReadonlyArray<{ provider: string; enabled?: boolean; status?: string }>,
+): Candidate[] {
+  return entries
+    .filter((entry) => entry.provider !== AUTO_PROVIDER_ID && entry.enabled !== false && entry.status === "ready")
+    .map((entry) => ({ target: entry.provider, provider: entry.provider, reason: FIRST_RUN_REASON }));
 }
