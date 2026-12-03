@@ -4,7 +4,7 @@
 
 A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
 
-Requires Paseo `0.19.0-beta.1` or a later 0.19 release (`>=0.19.0-beta.1 <0.20.0`). A weekly CI job runs the end-to-end suite on the newest Paseo beta, so the range is widened once a new Paseo is checked.
+Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the end-to-end suite on the newest Paseo beta, so a Paseo change that breaks Auto shows up there first.
 
 | Overview and Try it | A tier tab | Adding models | Auto chat after `/reroute` |
 | --- | --- | --- | --- |

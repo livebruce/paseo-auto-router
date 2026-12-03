@@ -17,7 +17,7 @@ Adds an **Auto** model to the model picker. Auto reads the first message of a ch
 
 Auto router runs on both the daemon and the app. It routes only to providers you have already set up and enabled in Settings → Providers, such as Claude Code, Codex or OpenCode, and uses their existing logins. It adds no accounts or tokens of its own.
 
-Auto router needs Paseo 0.19 (0.19.0-beta.1 or later); a later Paseo needs a matching plugin update.
+Auto router needs Paseo 0.19 or later, including 0.19.0-beta.1.
 
 Configure it in **Settings → Plugins → Auto router**, or run **Configure Auto routing** from the Command Center. Until you add a model, Auto uses the first available provider and points you to the settings. Opening the settings changes nothing until you choose.
 

@@ -69,8 +69,8 @@ jobs:
             /tmp/paseo-auto-router-e2e-*/*.png
           if-no-files-found: ignore
 
-  # Paseo's newest beta, which Auto does not pin. A failure here means the next Paseo release will
-  # need a plugin update before the `requirements.paseo` range is widened. It never blocks a merge.
+  # Paseo's newest beta, which Auto does not pin. `requirements.paseo` has no upper bound, so a failure
+  # here means the next Paseo release will break Auto until the plugin is fixed. It never blocks a merge.
   canary:
     name: End-to-end on the newest Paseo beta
     runs-on: ubuntu-latest
