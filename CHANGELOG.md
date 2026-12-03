@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2
+
+Listing refresh; no code changes.
+
+- **New media in the dark theme:** a hero image, an 82-second captioned demo video and five screenshots, all from real Claude Code and Codex chats on a sample project.
+- **Shorter description:** "Routes each chat to a fast or strong model by its first message, and keeps the chat there."
+- **Rewritten overview:** a concrete example and three steps on how routing works come first; setup, data and limits are unchanged.
+
 ## 1.0.1
 
 - **No upper bound on Paseo.** `requirements.paseo` is now `>=0.19.0`, so a new Paseo release no longer needs a plugin update before it can load Auto. 0.19.0-beta.1 still matches. Tests on older Paseo found 0.19 is the lowest that works: on 0.18 a chat loses its history across a daemon restart and switching a chat to Auto fails.

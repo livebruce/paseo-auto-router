@@ -1,13 +1,16 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "An Auto provider that sorts each chat into a tier by its first message, starts that tier's model, and keeps the chat there.",
+  "description": "Routes each chat to a fast or strong model by its first message, and keeps the chat there.",
   "icon": "icon.png",
   "media": [
-    "media/auto-chat.png",
-    "media/settings-preview.png",
-    "media/settings.png",
-    "media/settings-picker.png"
+    "media/01-hero.png",
+    "media/demo.mp4",
+    "media/02-classifier.png",
+    "media/03-approvals.png",
+    "media/04-reroute.png",
+    "media/05-tiers.png",
+    "media/06-try-it.png"
   ],
   "requirements": {
     "paseo": ">=0.19.0"

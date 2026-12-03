@@ -6,9 +6,16 @@ A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a t
 
 Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the end-to-end suite on the newest Paseo beta, so a Paseo change that breaks Auto shows up there first.
 
-| Overview and Try it | A tier tab | Adding models | Auto chat after `/reroute` |
-| --- | --- | --- | --- |
-| ![Overview tab with tier summaries and the Try it preview](docs/screenshots/settings-preview.png) | ![A tier tab with two models, one expanded](docs/screenshots/settings.png) | ![The model picker](docs/screenshots/settings-picker.png) | ![Auto chat](docs/screenshots/auto-chat.png) |
+![Auto router: every chat on the right model](plugin/media/01-hero.png)
+
+[Watch the 80-second demo](plugin/media/demo.mp4): a typo goes to Haiku, a review to Opus, `/reroute` moves a chat to Codex, and the classifier sorts a message with no keywords.
+
+| | |
+| --- | --- |
+| ![The classifier picks a tier](plugin/media/02-classifier.png) | ![An approval in the Auto chat](plugin/media/03-approvals.png) |
+| ![/reroute moves a chat to Codex](plugin/media/04-reroute.png) | ![The tiers in settings](plugin/media/05-tiers.png) |
+
+The media come from a scratch daemon with real Claude Code and Codex logins and a small sample project, in the dark theme.
 
 ## Layout
 
