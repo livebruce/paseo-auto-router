@@ -46,6 +46,7 @@ import {
   firstRunCandidates,
   isUnconfigured,
   matchTier,
+  NO_MATCH_REASON,
   parseReroute,
   planExplicit,
   planNext,
@@ -59,12 +60,29 @@ import {
   type RoutePlan,
 } from "../shared/routing";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues } from "../shared/settings";
+import { classify } from "./classifier";
 import { buildHandoff, type HandoffEntry } from "./handoff";
 import { TimelineRelay } from "./relay";
 import type { AgentHandle, DelegateEvent, DelegatePermission, PaseoApi, SendAttachment } from "./types";
 
 /** Set by the plugin's `agent.open.before` hook so the provider knows which Paseo agent it serves. */
 export const AGENT_ID_ENV = "AUTO_ROUTER_AGENT_ID";
+/** Delegate metadata naming where Auto routed it, read when the delegate opens. */
+export const DELEGATE_METADATA_KEY = "auto-router.delegate";
+const DELEGATE_TITLE = /^Auto · (\S+)$/;
+
+/**
+ * The route of an Auto delegate from its metadata, or from its `Auto · provider/model` title for
+ * delegates made before v0.6. Null for any other agent.
+ */
+export function delegateRoute(metadata: unknown, title: string | null): { target: string; tierId?: string } | null {
+  if (metadata && typeof metadata === "object") {
+    const { target, tierId } = metadata as Record<string, unknown>;
+    if (typeof target === "string" && target) return { target, ...(typeof tierId === "string" && tierId ? { tierId } : {}) };
+  }
+  const match = title ? DELEGATE_TITLE.exec(title) : null;
+  return match ? { target: match[1]! } : null;
+}
 const MODEL_ID = "auto";
 const MODEL_LABEL = "Auto";
 const HANDOFF_TAIL = 80;
@@ -603,6 +621,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               title: `Auto · ${candidate.target}`,
               idempotencyKey: `${session.state.key}:${turn.id}:${candidate.target}:${candidate.thinking}:${session.controls.mode}:${session.controls.speed}`,
               config: start.config,
+              metadata: { [DELEGATE_METADATA_KEY]: { target: provider, ...(candidate.tierId ? { tierId: candidate.tierId } : {}) } },
             });
             return { handle, candidate, failed, notes: start.notes };
           } catch (error) {
@@ -816,7 +835,21 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
 
         const options: PlanOptions = { hasImages: work.images.length > 0, providers, usage: usageNow };
-        const plan = restart && previous ? planRestart(values, previous, options) : planFor(values, work, previous, options, providers, notes);
+        let plan = restart && previous ? planRestart(values, previous, options) : planFor(values, work, previous, options, providers, notes);
+        // The classifier judges only a new chat's first message that matched no keywords.
+        if (
+          !previous &&
+          !work.reroute &&
+          !work.command &&
+          values.classifier.mode === "model" &&
+          !isUnconfigured(values) &&
+          work.text &&
+          matchTier(values, work.text).reason === NO_MATCH_REASON
+        ) {
+          const verdict = await classify({ api, values, providers, text: work.text });
+          if (!current(session, turn)) return null;
+          plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, options) : { ...plan, reason: verdict.reason };
+        }
         if (plan.error) throw new Error(plan.error);
         const firstRun = isUnconfigured(values) && plan.candidates.length === 0;
         if (firstRun) {

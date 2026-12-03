@@ -202,6 +202,23 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         const attachments = summary.test(raw) ? ["handoff-summary"] : [];
         const text = raw.replace(summary, "").trim();
         const images = blocks.filter((block) => block.type === "image").length;
+        // Auto's classifier: `[classify:Name]` in the request answers that tier, `[classify-slow]` never answers.
+        if (raw.includes("You are the classifier for Auto router")) {
+          const request = raw.match(/<request>\n([\s\S]*?)\n<\/request>/)?.[1] ?? "";
+          const active: Active = { id: message.clientMessageId, timers: [] };
+          session.active = active;
+          emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
+          emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
+          if (request.includes("[classify-slow]")) return;
+          const tier = request.match(/\[classify:([^\]]+)\]/)?.[1] ?? "Nope";
+          active.timers.push(
+            setTimeout(() => {
+              item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: `{"tier": "${tier}"}` });
+              finish(sessionId, active, "completed");
+            }, 60),
+          );
+          return;
+        }
         const active: Active = { id: message.clientMessageId, timers: [] };
         session.active = active;
         item(sessionId, { id: `user:${active.id}`, type: "user_message", text, clientMessageId: active.id });

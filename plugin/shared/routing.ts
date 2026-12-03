@@ -89,6 +89,9 @@ function tierMatch(values: RoutingValues, tier: Tier, text: string): string | nu
   return null;
 }
 
+/** The reason a message that matched no tier's keywords or pattern goes to the default tier. */
+export const NO_MATCH_REASON = "no keywords matched";
+
 /**
  * The first tier in display order whose keywords or pattern match; otherwise the default tier.
  * `alsoMatched` names later tiers that matched too, so the user can see a close call.
@@ -100,7 +103,7 @@ export function matchTier(values: RoutingValues, text: string): { tier: Tier; re
   });
   const [first, ...rest] = matched;
   if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier) };
-  return { tier: defaultTier(values), reason: "no keywords matched", alsoMatched: [] };
+  return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [] };
 }
 
 /** True when a tier's keywords or pattern match `text`. */

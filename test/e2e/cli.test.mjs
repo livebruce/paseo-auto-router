@@ -278,6 +278,38 @@ async function scenarios() {
   assert.match(await notes(fromV2.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · matched “plan”\./);
   console.log("PASS: v2 settings were migrated to v3 and route in order as before");
 
+  // The classifier, on fixture-planner: keywords still win, a named tier routes, and a slow answer falls back.
+  setRouting({ ...ROUTING, classifier: { mode: "model", provider: "fixture-planner", model: "fixture" } });
+  const classified = run("Write the docs [classify:Planning]");
+  assert.equal(classified.status, "completed");
+  assert.match(await notes(classified.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · classified by fixture-planner\/fixture in \d+\.\d s/);
+  answeredBy(logs(classified.agentId), "fixture-planner", "Write the docs [classify:Planning]");
+  const keyworded = run("Plan the docs [classify:Default]");
+  assert.match(await notes(keyworded.agentId), /Auto → Planning · .* · matched “plan”/);
+  const slow = run("Write the notes [classify-slow]");
+  assert.equal(slow.status, "completed");
+  assert.match(await notes(slow.agentId), /Auto → Default · fixture-builder\/fixture .*· classifier fixture-planner\/fixture took longer than 8\.0 s, so it used the default tier/);
+  answeredBy(logs(slow.agentId), "fixture-builder", "Write the notes [classify-slow]");
+  console.log("PASS: the classifier routed an unmatched message, keywords still won, and a slow classifier fell back to the default tier with a note");
+
+  // A helper left by a daemon that died without cleanup is archived once the plugin starts again.
+  const helpers = () => json("agent", "ls", "-a", "-g", "--label", "auto-router.classifier=1");
+  const running = (list) => list.filter((agent) => !agent.archivedAt && agent.status !== "archived");
+  // The slow answer retired its helper; this one starts the helper that the crash leaves behind.
+  assert.match(await notes(run("Write the readme [classify:Planning]").agentId), /classified by fixture-planner\/fixture/);
+  const before = running(helpers());
+  assert.equal(before.length, 1, `one warm helper should be running: ${JSON.stringify(helpers())}`);
+  await scratch.crash();
+  const after = run("Write the changelog [classify:Planning]");
+  assert.match(await notes(after.agentId), /classified by fixture-planner\/fixture/);
+  await eventually(() => {
+    const now = running(helpers());
+    return now.length === 1 && now[0].id !== before[0].id;
+  }, "the leftover classifier helper to be archived").catch((error) => {
+    throw new Error(`${error.message}: ${JSON.stringify(helpers().map(({ id, status, archivedAt, createdAt }) => ({ id, status, archivedAt, createdAt })))} (before: ${before[0].id})`);
+  });
+  console.log("PASS: after a crash, the leftover classifier helper was archived and a new one answered");
+
   setRouting(ROUTING_V1, 1);
   const migrated = run("Review the migration");
   assert.equal(migrated.status, "completed");

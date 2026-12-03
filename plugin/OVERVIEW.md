@@ -9,7 +9,9 @@ Adds an **Auto** model to the model picker. Auto reads the first message of a ch
 - **Thinking, Permissions and Speed** in the composer, as on any other model. Auto translates them for the provider the chat runs on, such as Plan becoming Claude's Plan Mode or Codex's Plan toggle, and keeps them across `/reroute`. Thinking defaults to the tier's setting or Medium, permissions to Ask.
 - **`/reroute [tier | provider/model] [instructions]`** moves the chat to the next model, another tier, or a specific provider. The new model gets a bounded summary of the conversation, in the same format as Paseo's own provider switch.
 - **The model's own commands and steering:** once a chat has a model, its slash commands appear beside `/reroute`, and a message sent mid-turn joins the running turn.
-- **Try it:** type a message in the settings to see where Auto would send it.
+- **Optional classifier:** keywords decide by default. You can choose a fast model, such as Claude Haiku, to sort first messages that match no keywords, using a short description of each tier. It answers in about a second, and if it takes over 8 seconds or gives no tier, the chat goes to the default tier. The route note always says who decided.
+- **Subagents by task:** Claude Code, Codex and Muse chats are told which cheaper models from your tiers to give their subagents, never above the chat's own model.
+- **Try it:** type a message in the settings to see where Auto would send it, and ask the classifier when no keywords match.
 
 ## Setup
 
@@ -21,13 +23,16 @@ Configure it in **Settings → Plugins → Auto router**, or run **Configure Aut
 
 - Your messages, images and attachments go to the provider model the chat is routed to, the same as if you had picked that model yourself. When a chat moves to another model, through `/reroute`, a thinking change or a replaced delegate, a summary of the recent conversation goes to the new model as well. Chats switched to Auto from another provider pass on the history Paseo includes.
 - Routing runs on the daemon. Auto matches keywords locally and makes no network requests of its own. It reads your providers' model lists and the usage reported by Paseo's usage sources.
+- If you turn on the classifier, the first 2,000 characters of a first message that matches no keywords go to the classifier model you chose, through that provider's existing login and usage. It runs as a hidden background agent in Plan mode, which stays running between chats so it can answer quickly. Images and attachments are not sent to it. With keywords only, which is the default, nothing extra is sent.
+- With subagent routing on, Auto adds a short list of your tier models to the system prompt of Claude Code, Codex and Muse chats.
 - Routing settings are stored in Paseo's plugin settings on the daemon. Each chat's choice of model is stored with the chat.
 - When a chat moves to another model, Auto archives the previous delegate. Its chat stays readable under archived agents.
 - Auto starts delegate agents in the chat's workspace. They run with the permission mode you pick on the Auto chat, and their permission requests appear on the Auto chat for you to answer.
 
 ## Limits
 
-- Routing is keyword-based. Auto does not classify prompts with a model or move a chat between tiers on its own.
+- Keywords decide unless you turn on the classifier, which only sorts the first message of a chat. Auto does not move a chat between tiers on its own.
+- Subagent routing is an instruction the model may not follow, and it covers only Claude Code, Codex and Muse. Copilot, Cursor and Kimi could follow it, but Paseo does not yet pass a plugin's system prompt to them.
 - Paseo cannot change thinking or the permission mode of a running model. A thinking change restarts the same model with your next message and a conversation summary. A permission change applies from your next message.
 - Speed affects only Codex models. A mode a provider lacks falls back to the next safer one, and the chat says so.
 - Stop closes and reopens the delegate's session, because plugins have no direct interrupt.

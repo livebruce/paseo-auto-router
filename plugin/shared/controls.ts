@@ -198,3 +198,9 @@ export function nativeModeLabel(translation: ModeTranslation, modes: ReadonlyArr
 
 /** True when Auto's Speed control changes anything on this provider. */
 export const speedApplies = (provider: ProviderModes) => familyOf(provider.modes) === "codex";
+
+/** The lowest thinking level a model offers, for quick helper calls. Undefined when it has none. */
+export function lowestThinking(offered: readonly string[]): string | undefined {
+  const ranked = offered.filter((id) => LADDER.includes(id)).sort((a, b) => LADDER.indexOf(a) - LADDER.indexOf(b));
+  return ranked[0] ?? offered[0];
+}

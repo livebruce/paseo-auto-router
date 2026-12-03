@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml/badge.svg)](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml)
 
-A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, starts that tier's model, and keeps the chat on that delegate. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
+A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
 
 Requires Paseo `0.19.0-beta.1` or later.
 
@@ -16,6 +16,9 @@ Requires Paseo `0.19.0-beta.1` or later.
 | --- | --- |
 | `plugin/` | The installable plugin. `index.server.ts` registers the provider, settings and the open hook; `index.client.tsx` registers the settings screen. |
 | `plugin/server/auto-provider.ts` | The Auto provider: sessions, routing, delegate lifecycle, Stop, permissions. |
+| `plugin/server/classifier.ts` | The optional classifier: its prompt, answer parsing, and the warm helper it reuses. |
+| `plugin/shared/subagents.ts` | The subagent instruction for Claude Code, Codex and Muse delegates. |
+| `plugin/shared/rpc.ts` | The **Ask** RPC that the settings screen uses to try the classifier. |
 | `plugin/server/relay.ts` | Turns the delegate's stream (text deltas, tool states) into complete timeline snapshots. |
 | `plugin/server/handoff.ts` | Builds the handoff summary for a replacement delegate. |
 | `plugin/shared/settings.ts` | The settings schema (v2, tiers) and the migration from v0.1 rules. |
@@ -49,7 +52,10 @@ Settings save as you change them. Dropdowns, switches, ticks and reordering save
 | Can read images | When off, the model is skipped for messages with images. If no model in the tier can read images, the message fails before anything is sent, with guidance. |
 | Use this model | Turn a model off without removing it. A tier with no model turned on sends its chats to the default tier. |
 | Skip a model when its usage is above | The usage limit, 90% by default, with an optional per-model override. Auto reads the usage windows Paseo shows in Settings → Usage and skips a model whose provider is over the limit while another model in the tier has room. When every model is over, Auto uses the one with the most headroom and says so. Unknown usage never blocks a model. Balances are not counted. |
-| Try it | On Overview. Type a message to see which tier, model and fallbacks Auto would use, and why, with current provider status and usage. |
+| Classifier | **Keywords only** (the default) or **A model**. With a model, a first message that matches no keywords is sorted into a tier by the provider and model you pick, which starts out as your first fast model (Haiku, a mini, Flash or Fast). Keywords still win when they match. See [Classifier](#classifier). |
+| Description | Shown on a tier's tab when the classifier is a model. One or two lines, up to 300 characters, telling the classifier what belongs in the tier. Simple, Medium and Complex have defaults. |
+| Route subagents by task | On by default. Tells a chat's model which cheaper models to give its subagents. See [Subagents](#subagents). |
+| Try it | On Overview. Type a message to see which tier, model and fallbacks Auto would use, and why, with current provider status and usage. When no keywords match and the classifier is a model, **Ask** sends the message to the classifier and shows its answer and time. |
 | Advanced | Handoff size (characters of history a replacement delegate receives) and **Reset to defaults**, which asks for confirmation. |
 
 Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they route exactly as before. From v0.1, each rule becomes a tier with the rule's regular expression, trying the rule's target, then the old default, then the old fallbacks. The old default and fallbacks become the default tier, and text-only targets have **Can read images** turned off.
@@ -84,7 +90,38 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 - **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. Routing and control changes in one chat run one at a time.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
-Auto does not classify prompts with a model, weigh providers against each other, escalate a chat between tiers, or retry a sent message. Routing is keyword-based and predictable.
+Auto does not weigh providers against each other, escalate a chat between tiers, or retry a sent message. Keywords decide unless you turn on the classifier, and only the first message is classified.
+
+## Classifier
+
+With **Classifier: A model**, the first message of a chat that matches no keywords goes to the model you chose, which answers with one tier name. Keywords are checked first and win, and nothing is classified for `/reroute`, a chat that already has a model, or a subagent.
+
+- **What it sees:** the first 2,000 characters of the typed text, fenced as data, with each tier's name, description and keywords. Images and attachments are not sent. The prompt tells the model to treat the request as data, and any answer other than a tier name is ignored.
+- **How it runs:** as a hidden background agent on the daemon, in the provider's Plan mode at its lowest thinking level, so it cannot edit files. One helper per model is kept running and reused, one question at a time, because starting a provider session takes about 6.5 s while a question to a running one takes about 1 s. It starts when you turn the classifier on and when the daemon reopens its agents, and is replaced after 20 questions, after 30 minutes, after a failure, and when you change the classifier.
+- **Fallback:** if it has no answer in 8 s, fails, or names no tier, the chat goes to the default tier. The route note always says who decided: `classified by claude/claude-haiku-5-5 in 0.8 s`, `matched “review”`, or `classifier … took longer than 8.0 s, so it used the default tier`.
+- **Cost:** each classified chat is one short request on the classifier's provider, which counts against that provider's usage.
+
+Measured on Paseo 0.19.0-beta.1 with Claude Haiku 5.5 (`test/e2e/classifier-live.mjs`): 0.7 to 0.8 s per message on a running helper, and 7.5 s for the first message on a freshly started daemon with no earlier chats, while the helper started.
+
+## Subagents
+
+With **Route subagents by task** on, Auto adds a short instruction to a delegate's system prompt. It lists the models the delegate may give its subagents, one per level of work (finding and reading, ordinary edits, design and hard debugging), and never a model stronger than the chat's own. A model named by you or by a subagent's own definition still wins. Each instruction ends: "If a model is not available, use your own model and say so."
+
+Which providers get it depends on whether their subagents can take a model per call and whether Paseo passes a plugin's system prompt to them (checked 2026-12-02):
+
+| Provider | Subagent routing | Why |
+| --- | --- | --- |
+| Claude Code | Yes, with `haiku`, `sonnet` and `opus` | The Agent tool's `model` parameter takes these aliases only, so they resolve to the versions your Claude Code install maps them to. |
+| Codex | Yes, with exact model IDs from your tiers | Codex starts a subagent on a model named in the spawn request. |
+| Muse | Yes, with exact model IDs from your tiers | Muse routes a subagent to a named model that is in its `/models` list, and Paseo sends it the plugin prompt with the first message. |
+| Copilot, Cursor, Kimi | No | Their subagents can take a model, but Paseo starts ACP sessions without a plugin's appended system prompt. |
+| OMP | No | A per-call model fails unless you turn on its `task.perCallModel` setting, which is off by default and which Auto cannot see. |
+| OpenCode, Antigravity, Kiro | No | The subagent model is set only in agent definition files. |
+| Pi, Trae | No | Pi has no built-in subagents; Trae's subagent model choice is not documented. |
+
+Providers without routing keep their default: subagents use the chat's model or their definition's.
+
+For Codex and Muse, each level uses the first switched-on model of that provider in a tier whose name or ID reads as that level (Simple, Quick or Light; Medium, Default or Normal; Complex, Hard or Planning), and the chat's own model fills its own level. A chat with no cheaper model to offer gets no instruction.
 
 ## Limits
 
@@ -92,6 +129,8 @@ Auto does not classify prompts with a model, weigh providers against each other,
 - **Reload agent** on the Auto chat logs a "diverged" provider-history warning. Paseo owns Auto's history, so Auto replays nothing. The chat is unchanged.
 - Auto learns its own agent ID from an `agent.open.before` hook, because provider connections receive neither the Paseo API nor the agent ID.
 - Route notes and reasoning appear inside the timeline's collapsed tool group.
+- The classifier's helper is a background agent in your home directory, so it can appear in agent lists that show background agents.
+- Subagent routing is an instruction to the model, so the model may not follow it. Auto cannot see or change the model a subagent actually starts on.
 - A control change the provider refuses, such as during a turn, keeps the old value, and the chat says why.
 - Provider-only extras such as Claude's Ultracode or OpenCode's Auto-accept on its own are not shown on Auto.
 - Usage comes from Paseo's usage sources, which are keyed by source ID. Auto matches a source to the provider with the same ID (for example the `codex` source to the `codex` provider). A provider with no matching source shows "usage unknown".
@@ -104,9 +143,10 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
-node test/e2e/cli.test.mjs "$prefix"     # 29 scenarios, fixture providers, no credentials
-node test/e2e/ui.test.mjs "$prefix"      # 9 scenarios in the bundled web UI, needs Google Chrome
+node test/e2e/cli.test.mjs "$prefix"     # 31 scenarios, fixture providers, no credentials
+node test/e2e/ui.test.mjs "$prefix"      # 10 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
+node test/e2e/classifier-live.mjs "$prefix"  # the classifier on Claude Haiku and a subagent instruction, on a scratch daemon; real usage
 node test/e2e/installed.mjs "$prefix"    # 8 scenarios on your running daemon with the plugin installed; real usage
 node test/e2e/settings-check.mjs "$prefix"            # your saved tiers on your daemon, incl. Plan/High/Fast on every model; real usage
 node test/e2e/settings-check.mjs "$prefix" --scratch  # the same on a scratch daemon with this checkout's plugin

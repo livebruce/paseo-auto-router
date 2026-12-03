@@ -95,9 +95,9 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   const endpoint = web ? await loopbackAddress() : join(home, "paseo.sock");
   let daemon;
 
-  const command = (args) => {
+  const command = (args, timeout = 20_000) => {
     try {
-      return execFileSync(cli, [...args, "--host", endpoint], { env, cwd, encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+      return execFileSync(cli, [...args, "--host", endpoint], { env, cwd, encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] }).trim();
     } catch (error) {
       throw new Error(`paseo ${args.join(" ")} failed: ${error.stdout || ""}\n${error.stderr || error.message}`, { cause: error });
     }
@@ -125,6 +125,8 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
       cwd,
       env: { ...env, PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false" },
       stdio: ["ignore", log, log],
+      // Its own process group, so crash() can kill the daemon and its plugin processes together.
+      detached: true,
     });
     closeSync(log);
     await eventually(() => {
@@ -147,6 +149,24 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
       daemon.kill("SIGTERM");
       await exited;
     }
+  }
+
+  /** Kills the daemon without letting plugins clean up, as a crash would, then starts it again. */
+  async function crash() {
+    // `paseo daemon run` supervises the daemon process, so kill its whole process group.
+    await closeClient();
+    const exited = once(daemon, "exit");
+    process.kill(-daemon.pid, "SIGKILL");
+    await exited;
+    await eventually(() => {
+      try {
+        command(["daemon", "status"]);
+        return false;
+      } catch {
+        return true;
+      }
+    }, "the daemon to stop answering");
+    await start();
   }
 
   async function restart() {
@@ -204,5 +224,5 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     await stop();
     throw error;
   }
-  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, stop, failureContext, timeline, notes, switchProvider, hostClient };
+  return { cli, root, home, cwd, image, endpoint, version, workspace, command, json, eventually, restart, crash, stop, failureContext, timeline, notes, switchProvider, hostClient };
 }

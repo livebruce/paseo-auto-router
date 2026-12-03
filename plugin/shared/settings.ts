@@ -73,7 +73,25 @@ export const TierSchema = z.object({
    * provider has the most usage headroom. Either way the rest are fallbacks.
    */
   pick: z.enum(["order", "headroom"]).default("order"),
+  /** What the tier is for, in plain words. Only the classifier model reads it. Empty uses the built-in text for Simple, Medium and Complex. */
+  description: z.string().trim().max(300, "Use 300 characters or fewer").default(""),
 });
+
+/** Used when a Simple, Medium or Complex tier has no description of its own. */
+export const DEFAULT_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  simple: "Small, well-defined changes: typos, renames, formatting, one-line fixes, quick questions.",
+  medium: "Ordinary coding work: a feature or fix in a few files, writing tests, explaining code.",
+  complex: "Design, architecture, multi-file refactors, hard debugging, reviews and planning.",
+};
+
+export const ClassifierSchema = z.object({
+  /** Keywords: tiers' keywords and patterns only. Model: a model you choose judges first messages that match no keywords. */
+  mode: z.enum(["keywords", "model"]).default("keywords"),
+  provider: z.string().default(""),
+  /** Empty means the provider's default model. */
+  model: z.string().default(""),
+});
+export type Classifier = z.infer<typeof ClassifierSchema>;
 
 export type TierPick = Tier["pick"];
 
@@ -89,9 +107,10 @@ export const DEFAULT_TIERS: Tier[] = [
     pattern: "",
     entries: [],
     pick: "order",
+    description: "",
   },
-  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order" },
-  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order" },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order", description: "" },
+  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order", description: "" },
 ];
 
 export const RoutingValuesSchema = z
@@ -104,6 +123,9 @@ export const RoutingValuesSchema = z
     /** Largest handoff summary sent to a replacement delegate. */
     handoffBudgetChars: z.number().int().min(2_000).max(100_000).default(24_000),
     setupBannerDismissed: z.boolean().default(false),
+    classifier: ClassifierSchema.default({ mode: "keywords", provider: "", model: "" }),
+    /** Tell Claude, Codex and Muse delegates to pick a subagent model by subtask, capped at the chat's model. */
+    routeSubagents: z.boolean().default(true),
   })
   .superRefine((values, context) => {
     if (!values.tiers.some((tier) => tier.id === values.defaultTierId)) {
@@ -117,6 +139,9 @@ export const RoutingValuesSchema = z
     });
     const ids = values.tiers.flatMap((tier) => [tier.id, ...tier.entries.map((entry) => entry.id)]);
     if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", path: ["tiers"], message: "Duplicate IDs" });
+    if (values.classifier.mode === "model" && !PROVIDER_ID.test(values.classifier.provider)) {
+      context.addIssue({ code: "custom", path: ["classifier", "provider"], message: "Choose the classifier's provider" });
+    }
   });
 
 export type Entry = z.infer<typeof EntrySchema>;
@@ -196,11 +221,12 @@ export function migrateV1(input: unknown): RoutingValues {
     pattern: group.patterns.length === 1 ? group.patterns[0]! : group.patterns.map((pattern) => `(?:${pattern})`).join("|"),
     entries: chain(target),
     pick: "order",
+    description: "",
   }));
   const defaultId = slug("Default", taken);
   const defaultEntries = usable(old.defaultTarget) ? chain(old.defaultTarget) : [...new Set(old.fallbacks.filter(usable))].slice(0, MAX_ENTRIES).map(entry);
   return RoutingValuesSchema.parse({
-    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order" }],
+    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order", description: "" }],
     defaultTierId: defaultId,
     handoffBudgetChars: Math.min(100_000, Math.max(2_000, old.handoffBudgetChars)),
   });

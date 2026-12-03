@@ -143,6 +143,26 @@ try {
   await page.screenshot({ path: join(scratch.root, "settings.png") });
   console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the headroom pick; it all saved itself");
 
+  // The classifier: off by default; with a model chosen, tiers get a Description and Try it can ask it.
+  await page.getByTestId("auto-router-tab-overview").click();
+  assert.equal(await page.getByTestId("auto-router-classifier-ask").count(), 0, "no Ask button with keywords only");
+  await choose("auto-router-classifier-mode", "A model");
+  await choose("auto-router-classifier-provider", "fixture-planner (test)");
+  await (await field("auto-router-preview-input")).fill("Write the docs [classify:Planning]");
+  await (await field("auto-router-preview-input")).fill("Tidy the notes [classify:Planning]");
+  await page.getByText("No keywords matched, so the classifier model decides this one. Press Ask to try it.").waitFor();
+  await page.getByTestId("auto-router-classifier-ask").getByRole("button").first().click();
+  await page.getByTestId("auto-router-classifier-ask").getByText(/^Planning · classified by fixture-planner\/fixture in \d+\.\d s$/).waitFor({ timeout: 20_000 });
+  await page.getByTestId("auto-router-tab-tier-2").click();
+  await page.getByTestId("auto-router-tier-2-description").waitFor();
+  await page.getByTestId("auto-router-tab-overview").click();
+  await choose("auto-router-classifier-mode", "Keywords only");
+  await scratch.eventually(() => {
+    const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
+    return values.classifier?.mode === "keywords" && values.classifier.provider === "fixture-planner";
+  }, "the classifier setting to be saved");
+  console.log("PASS UI: choosing a classifier model showed tier descriptions and an Ask button that ran the model and named its tier");
+
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
   await openDraft();

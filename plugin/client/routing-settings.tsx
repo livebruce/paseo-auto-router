@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Switch, Text, TextInput, View } from "react-native";
-import { usePaseo, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
   Modal,
   ScrollView,
@@ -29,9 +29,11 @@ import {
   type UsageInfo,
   type UsageMap,
 } from "../shared/catalog";
-import { defaultTier, isUnconfigured, parseKeywords, planRoute, type RoutePlan } from "../shared/routing";
+import { defaultTier, isUnconfigured, matchTier, NO_MATCH_REASON, parseKeywords, planRoute, type RoutePlan } from "../shared/routing";
+import { tryClassifier } from "../shared/rpc";
 import { AUTO_THINKING_FALLBACK } from "../shared/controls";
 import {
+  DEFAULT_DESCRIPTIONS,
   isRiskyPattern,
   MAX_ENTRIES,
   MAX_TIERS,
@@ -290,7 +292,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
       const taken = new Set(current.tiers.map((tier) => tier.name.toLowerCase()));
       let number = current.tiers.length + 1;
       while (taken.has(`tier ${number}`)) number += 1;
-      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "order" }] };
+      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "order", description: "" }] };
     });
     setTab(id);
   };
@@ -396,6 +398,23 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 testID="auto-router-quota"
               />
               {catalogError ? <SettingsRow label="Providers" error={`Could not load providers: ${catalogError}`} /> : null}
+            </SettingsCard>
+          </SettingsSection>
+
+          <ClassifierSection values={values} providers={providers} errors={errors} change={change} />
+
+          <SettingsSection
+            title="Subagents"
+            info="Claude, Codex and Muse chats pick a model for each subagent by its subtask, never stronger than the chat's own model. Other providers' subagents use the chat's model."
+          >
+            <SettingsCard>
+              <SettingsSwitch
+                label="Route subagents by task"
+                hint="Applies when a chat's model starts, so a running chat picks it up after a restart or /reroute."
+                value={values.routeSubagents}
+                onValueChange={(routeSubagents) => change((current) => ({ ...current, routeSubagents }))}
+                testID="auto-router-subagents"
+              />
             </SettingsCard>
           </SettingsSection>
 
@@ -577,6 +596,17 @@ function TierTab(props: TierTabProps) {
               testID={`${id}-keywords`}
             />
           )}
+          {values.classifier.mode === "model" ? (
+            <SettingsInput
+              label="Description"
+              hint="What this tier is for. Only the classifier model reads it."
+              placeholder={DEFAULT_DESCRIPTIONS[tier.id] ?? "Bug fixes in the payment service"}
+              initialValue={tier.description}
+              onChangeText={(description) => changeTier(tier.id, () => ({ description }), true)}
+              error={errors.get(`${path}.description`)}
+              testID={`${id}-description`}
+            />
+          ) : null}
           {!isDefault ? (
             <SettingsAction
               label="Pattern"
@@ -887,14 +917,108 @@ function describePlan(plan: RoutePlan): string[] {
   return lines;
 }
 
+/** The first model that looks fast, in the order Paseo picks its own helper model. */
+function fastModel(providers: ProviderMap | null): { provider: string; model: string } | null {
+  const choices = providers ? providerChoices(providers) : [];
+  for (const hint of ["haiku", "mini", "flash", "fast"]) {
+    for (const provider of choices) {
+      const model = modelChoices(provider).models.find((candidate) => candidate.id.toLowerCase().includes(hint));
+      if (model) return { provider: provider.provider, model: model.id };
+    }
+  }
+  const first = choices.find((choice) => choice.status === "ready") ?? choices[0];
+  return first ? { provider: first.provider, model: "" } : null;
+}
+
+function ClassifierSection({ values, providers, errors, change }: Pick<SharedProps, "values" | "providers" | "errors" | "change">) {
+  const { classifier } = values;
+  const provider = providers?.get(classifier.provider);
+  const { models } = modelChoices(provider);
+  const modelOptions = [{ label: "Provider default", value: "" }, ...models.map((model) => ({ label: model.label ?? model.id, value: model.id }))];
+  if (classifier.model && !models.some((model) => model.id === classifier.model)) modelOptions.push({ label: `${classifier.model} (not in your list)`, value: classifier.model });
+  const providerOptions = (providers ? providerChoices(providers) : []).map((choice) => ({ label: choice.label ?? choice.provider, value: choice.provider }));
+  if (classifier.provider && !providerOptions.some((option) => option.value === classifier.provider)) {
+    providerOptions.push({ label: `${classifier.provider} (${providerProblem(providers, classifier.provider) ?? "unavailable"})`, value: classifier.provider });
+  }
+  const set = (patch: Partial<RoutingValues["classifier"]>) => change((current) => ({ ...current, classifier: { ...current.classifier, ...patch } }));
+  return (
+    <SettingsSection
+      title="Classifier"
+      info="Keywords decide first. With a model chosen, a new chat's first message that matches no keywords is sorted by that model instead of going straight to the default tier."
+    >
+      <SettingsCard>
+        <SettingsSelect
+          label="Sort unmatched messages with"
+          hint={
+            classifier.mode === "model"
+              ? "The first message's text (up to 2,000 characters, no images or attachments) goes to this model through your login. It adds a few seconds to that message; after 8 s the chat uses the default tier."
+              : "Messages that match no keywords go to the default tier."
+          }
+          value={classifier.mode}
+          options={[
+            { label: "Keywords only", value: "keywords" },
+            { label: "A model", value: "model" },
+          ]}
+          onValueChange={(mode) => {
+            if (mode === "model" && !classifier.provider) {
+              const pick = fastModel(providers);
+              set({ mode, ...(pick ?? {}) });
+            } else set({ mode });
+          }}
+          testID="auto-router-classifier-mode"
+        />
+        {classifier.mode === "model" ? (
+          <>
+            <SettingsSelect
+              label="Provider"
+              value={classifier.provider}
+              options={providerOptions}
+              onValueChange={(value) => set({ provider: value, model: "" })}
+              error={errors.get("classifier.provider")}
+              testID="auto-router-classifier-provider"
+            />
+            <SettingsSelect
+              label="Model"
+              hint="A small, fast model works best. It runs in Plan mode at its lowest thinking level."
+              value={classifier.model}
+              options={modelOptions}
+              onValueChange={(model) => set({ model })}
+              testID="auto-router-classifier-model"
+            />
+          </>
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 function Preview({ values, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
   const [message, setMessage] = useState("");
   const [hasImages, setHasImages] = useState(false);
+  const ask = useRpc(tryClassifier);
+  const [asked, setAsked] = useState<{ text: string; line: string } | null>(null);
+  const [asking, setAsking] = useState(false);
+  const classifierOn = values.classifier.mode === "model";
+  const unmatched = message.trim() !== "" && matchTier(values, message).reason === NO_MATCH_REASON;
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
-    return describePlan(planRoute(values, message, { hasImages, providers, usage }));
-  }, [message, hasImages, values, providers, usage]);
+    const plan = describePlan(planRoute(values, message, { hasImages, providers, usage }));
+    if (classifierOn && unmatched) plan.push("No keywords matched, so the classifier model decides this one. Press Ask to try it.");
+    return plan;
+  }, [message, hasImages, values, providers, usage, classifierOn, unmatched]);
+  const runAsk = async () => {
+    setAsking(true);
+    const text = message.trim();
+    try {
+      const verdict = await ask({ text, values });
+      setAsked({ text, line: verdict.tier ? `${verdict.tier} · ${verdict.reason}` : verdict.reason.replace(/^classifier /, "The classifier ") });
+    } catch (error) {
+      setAsked({ text, line: `Could not ask the classifier: ${error instanceof Error ? error.message : String(error)}` });
+    } finally {
+      setAsking(false);
+    }
+  };
   return (
     <SettingsSection title="Try it" info="Uses the same rules as new chats, with current provider status and usage.">
       <SettingsCard>
@@ -929,6 +1053,20 @@ function Preview({ values, providers, usage, theme }: { values: RoutingValues; p
             ))}
           </View>
         </SettingsRow>
+        {classifierOn ? (
+          <SettingsAction
+            label="Ask the classifier"
+            hint={
+              asked && asked.text === message.trim()
+                ? asked.line
+                : "Runs one real call with your chosen model, using a little of its quota, and shows how long it took."
+            }
+            actionLabel={asking ? "Asking…" : "Ask"}
+            disabled={asking || !message.trim()}
+            onPress={() => void runAsk()}
+            testID="auto-router-classifier-ask"
+          />
+        ) : null}
       </SettingsCard>
     </SettingsSection>
   );

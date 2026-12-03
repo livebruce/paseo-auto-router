@@ -1,8 +1,12 @@
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { closeClassifiers } from "./classifier";
 import { RoutingValuesSchema, type RoutingValues } from "../shared/settings";
-import { AGENT_ID_ENV, createAutoProvider } from "./auto-provider";
+import { AGENT_ID_ENV, createAutoProvider, DELEGATE_METADATA_KEY, delegateRoute } from "./auto-provider";
 import type { PaseoApi } from "./types";
+
+// The classifier keeps a warm helper between calls; each test starts without one.
+beforeEach(() => closeClassifiers());
 
 type Listener = (payload: { event: Record<string, unknown> }) => void;
 
@@ -19,6 +23,9 @@ class FakeAgent {
   /** Holds `send` until released, to test what happens meanwhile. */
   sendGate?: Promise<void>;
   sendError?: Error;
+  /** What `run` answers, for the classifier helper. */
+  reply: string | null = null;
+  metadata: Record<string, unknown> = {};
   constructor(
     readonly id: string,
     readonly config: Record<string, unknown> = {},
@@ -60,6 +67,9 @@ class FakeAgent {
       },
       async commands() {
         return { agentId: agent.id, commands: [{ name: "compact", description: "Compact the chat", argumentHint: "" }], error: null, requestId: "r" };
+      },
+      async run() {
+        return { status: "idle", final: null, error: null, lastMessage: agent.reply };
       },
       async archive() {
         agent.archived = true;
@@ -108,8 +118,13 @@ const VALUES = RoutingValuesSchema.parse({
   defaultTierId: "medium",
 });
 
-async function setup({ values = VALUES, create }: { values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void> } = {}) {
+async function setup({
+  values = VALUES,
+  create,
+  classifierReply = null,
+}: { values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null } = {}) {
   const agents = new Map<string, FakeAgent>();
+  const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
   agents.set("auto-1", new FakeAgent("auto-1"));
   let count = 0;
@@ -120,8 +135,15 @@ async function setup({ values = VALUES, create }: { values?: RoutingValues; crea
         if (!agent) throw new Error(`unknown agent ${id}`);
         return agent.handle();
       },
-      async create(input: { config: Record<string, unknown> }) {
+      async create(input: { config: Record<string, unknown>; background?: boolean; metadata?: Record<string, unknown> }) {
+        if (input.background) {
+          const helper = new FakeAgent(`helper${++count}`, input.config);
+          helper.reply = classifierReply;
+          helpers.push(helper);
+          return helper.handle();
+        }
         const agent = new FakeAgent(`d${++count}`, input.config);
+        agent.metadata = input.metadata ?? {};
         agents.set(agent.id, agent);
         created.push(agent);
         await create?.(agent);
@@ -157,7 +179,7 @@ async function setup({ values = VALUES, create }: { values?: RoutingValues; crea
   const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
   const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
   const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
-  return { agents, created, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+  return { agents, created, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
 }
 
 async function until(check: () => boolean, label = "condition") {
@@ -396,5 +418,43 @@ describe("Auto provider", () => {
     await t.prompt("m1", "Hello again");
     await until(() => t.created[0]?.sent.length === 1);
     expect(t.notes().some((message) => /this chat's tier was removed/.test(message))).toBe(true);
+  });
+
+  it("tags each delegate with its route for the subagent instruction", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.metadata[DELEGATE_METADATA_KEY]).toEqual({ target: "claude/opus", tierId: "complex" });
+    expect(delegateRoute(t.created[0]!.metadata[DELEGATE_METADATA_KEY], "Auto · claude/opus")).toEqual({ target: "claude/opus", tierId: "complex" });
+    expect(delegateRoute({}, "Auto · codex/gpt")).toEqual({ target: "codex/gpt" });
+    expect(delegateRoute({}, "My chat")).toBeNull();
+  });
+
+  it("asks the classifier about a first message no keyword matched, and keeps keywords first", async () => {
+    const values = RoutingValuesSchema.parse({ ...VALUES, classifier: { mode: "model", provider: "claude", model: "opus" } });
+    const t = await setup({ values, classifierReply: '{"tier": "Complex"}' });
+    await t.open();
+    await t.prompt("m1", "Rework how sessions sync");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.helpers).toHaveLength(1);
+    expect(t.created[0]!.config).toMatchObject({ provider: "claude/opus" });
+    expect(t.notes()[0]).toMatch(/^Auto → Complex · claude\/opus .*· classified by claude\/opus in \d+\.\d s/);
+
+    const keyword = await setup({ values, classifierReply: '{"tier": "Medium"}' });
+    await keyword.open();
+    await keyword.prompt("m1", "Plan the release");
+    await until(() => keyword.created[0]?.sent.length === 1);
+    expect(keyword.helpers).toHaveLength(0);
+    expect(keyword.notes()[0]).toMatch(/matched “plan”/);
+  });
+
+  it("uses the default tier and says why when the classifier answers badly", async () => {
+    const values = RoutingValuesSchema.parse({ ...VALUES, classifier: { mode: "model", provider: "claude", model: "opus" } });
+    const t = await setup({ values, classifierReply: "no idea" });
+    await t.open();
+    await t.prompt("m1", "Hello there");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.notes()[0]).toMatch(/^Auto → Medium · codex\/gpt .*classifier claude\/opus gave no tier name, so it used the default tier/);
   });
 });

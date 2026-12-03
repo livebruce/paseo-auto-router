@@ -1,16 +1,61 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
-import { AGENT_ID_ENV, createAutoProvider } from "./server/auto-provider";
+import { AGENT_ID_ENV, createAutoProvider, DELEGATE_METADATA_KEY, delegateRoute } from "./server/auto-provider";
+import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
+import { tryClassifier } from "./shared/rpc";
+import { providerMap, type ProviderInfo } from "./shared/catalog";
+import { subagentInstruction } from "./shared/subagents";
 import type { PaseoApi } from "./server/types";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(routingSettings);
   // Provider connections receive no Paseo API or agent ID, so the open hook supplies both.
   let api: PaseoApi | undefined;
+  const providersOf = async (paseo: PaseoApi) => {
+    const snapshot = await paseo.providers.snapshot().catch(() => null);
+    return snapshot ? providerMap(snapshot.entries as ProviderInfo[]) : null;
+  };
+  // A classifier helper takes several seconds to start, so it starts before the first chat needs it:
+  // when the daemon reopens its agents, and whenever the settings change.
+  let stopped = false;
+  const warm = async (state: Awaited<ReturnType<typeof settings.read>> | null) => {
+    if (!api || !state || state.status === "invalid" || state.values.classifier.mode !== "model") return;
+    // At daemon start the providers are still loading; try for up to a minute.
+    for (let attempt = 0; attempt < 30 && !stopped; attempt += 1) {
+      if (warmClassifier(api, state.values, await providersOf(api))) return;
+      await new Promise((done) => setTimeout(done, 2_000));
+    }
+  };
+  const removeSubscription = settings.subscribe((state) => warm(state).catch(() => undefined));
   const removeHook = server.addHook("agent.open.before", async ({ request }, context) => {
-    if (request.provider !== AUTO_PROVIDER_ID) return;
-    api = context.paseo;
-    return { ...request, env: { ...request.env, [AGENT_ID_ENV]: request.agentId } };
+    if (!api) {
+      api = context.paseo;
+      const paseo = api;
+      void sweepClassifiers(paseo)
+        .catch(() => undefined)
+        .then(() => settings.read())
+        .then(warm)
+        .catch(() => undefined);
+    }
+    if (request.provider === AUTO_PROVIDER_ID) {
+      api = context.paseo;
+      return { ...request, env: { ...request.env, [AGENT_ID_ENV]: request.agentId } };
+    }
+    // An Auto delegate learns how to pick its subagents' models.
+    if (request.purpose !== "interactive") return;
+    const route = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], request.title);
+    if (!route) return;
+    const state = await settings.read().catch(() => null);
+    if (!state || state.status === "invalid") return;
+    const instruction = subagentInstruction({ values: state.values, ...route });
+    if (!instruction) return;
+    return { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), instruction] };
+  });
+  // The screen sends its current values, so a model chosen but not yet saved can be tried.
+  server.handle(tryClassifier, async ({ text, values }, { paseo }) => {
+    const providers = await providersOf(paseo);
+    const verdict = await classify({ api: paseo, values: { ...values, classifier: { ...values.classifier, mode: "model" } }, providers, text });
+    return { tier: verdict.tier?.name ?? null, reason: verdict.reason, ms: verdict.ms };
   });
   server.registerProvider(
     createAutoProvider({
@@ -27,5 +72,10 @@ export default function contribute(server: PluginServerContext) {
       },
     }),
   );
-  return removeHook;
+  return () => {
+    stopped = true;
+    removeHook();
+    removeSubscription();
+    closeClassifiers();
+  };
 }
