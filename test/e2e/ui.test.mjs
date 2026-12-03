@@ -34,6 +34,13 @@ async function choose(testId, option) {
   await page.getByRole("menuitem", { name: option, exact: true }).click();
 }
 
+// Paseo 0.19.0 asks once per app before it loads a plugin's client code. Allow it as a user would.
+const allowPrompt = page.getByRole("button", { name: "Allow", exact: true });
+await page.addLocatorHandler(page.getByText("Allow plugin in this app?"), () => allowPrompt.click());
+async function allowPlugins() {
+  for (let i = 0; i < 5 && (await allowPrompt.isVisible()); i += 1) await allowPrompt.click();
+}
+
 async function openWorkspace() {
   await page.getByRole("button", { name: /^Routing playground(?:,|$)/ }).click();
   const tip = page.getByRole("alert").filter({ hasText: "Set up worktree scripts" }).getByRole("button", { name: "Dismiss" });
@@ -82,6 +89,7 @@ try {
   const openSettings = () =>
     scratch.eventually(async () => {
       await page.goto(`${url}settings/hosts/${serverId}/plugins/auto-router/routing`);
+      await allowPlugins();
       return page.getByTestId("auto-router-settings").waitFor({ timeout: 10_000 }).then(() => true, () => false);
     }, "the Auto router settings screen", 6);
   await openSettings();

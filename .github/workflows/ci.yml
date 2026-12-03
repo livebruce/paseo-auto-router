@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  PASEO_CLI_VERSION: 0.19.0-beta.1
+  PASEO_CLI_VERSION: 0.19.0
   PLAYWRIGHT_CORE_VERSION: 1.56.1
 
 jobs:

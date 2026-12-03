@@ -138,6 +138,9 @@ function redPng() {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
 }
 
+// With no level of its own, an entry runs at Auto's thinking, Medium, wherever the model offers levels.
+const THINKING = String.raw`(?: \(thinking: [^)]+\))?`;
+
 async function scenarios() {
   const plugin = json("plugin", "ls").find((item) => (item.id ?? item.Id ?? item.PLUGIN) === "auto-router" || JSON.stringify(item).includes('"auto-router"'));
   assert(plugin && JSON.stringify(plugin).includes("running"), `auto-router is not running: ${JSON.stringify(plugin)}`);
@@ -164,7 +167,7 @@ async function scenarios() {
   const reviewText = "Please review this and reply with exactly the word: OK";
   const reviewer = run(reviewText);
   assert.match(await turn(reviewer, reviewText, { fresh: true }), /OK/);
-  assert.match(await notes(reviewer), new RegExp(`Auto → Review · ${CLAUDE} · matched “review”`));
+  assert.match(await notes(reviewer), new RegExp(`Auto → Review · ${CLAUDE}${THINKING} · matched “review”`));
   assert.match(await turn(reviewer, "Reply with exactly the word: AGAIN"), /AGAIN/);
   const reviewerDelegates = delegatesOf(reviewer);
   assert.equal(reviewerDelegates.length, 1, "the follow-up must reuse the delegate");
@@ -174,7 +177,7 @@ async function scenarios() {
   const builderText = "Use your shell tool to run `ls -a` in the current directory, then reply in one short sentence with how many entries it printed.";
   const builder = run(builderText);
   const answer = (await turn(builder, builderText, { fresh: true, allow: true })).trim();
-  assert.match(await notes(builder), new RegExp(`Auto → Default · ${CODEX} · no keywords matched`));
+  assert.match(await notes(builder), new RegExp(`Auto → Default · ${CODEX}${THINKING} · no keywords matched`));
   assert((await timeline(builder)).some((item) => item.type === "tool_call"), "Codex's tool call should reach the Auto chat");
   assert.match(answer, /\d|three|four|two/i);
   console.log(`PASS: the default tier used Codex; its tool call and streamed answer arrived: "${answer.slice(0, 80)}"`);
@@ -208,11 +211,14 @@ async function scenarios() {
   console.log("PASS: Stop ended the delegate's turn, and the next message reused the same delegate");
 
   const rerouted = await turn(reviewer, `/reroute ${CODEX} Which exact word did the assistant reply with first in this chat? Answer with that word only.`, { allow: true });
-  assert.match(await notes(reviewer), new RegExp(`Auto → ${CODEX} · chosen with /reroute`));
+  assert.match(await notes(reviewer), new RegExp(`Auto → ${CODEX}${THINKING} · chosen with /reroute`));
   assert.match(rerouted, /\bOK\b/i, `Codex should answer from the handoff: ${rerouted}`);
   assert.match(await turn(reviewer, "Reply with exactly the word: STILL"), /STILL/);
-  assert.equal(delegatesOf(reviewer).length, 2);
-  console.log("PASS: /reroute moved the chat to Codex, which answered from the handoff summary, and later messages stayed there");
+  // The old delegate is archived once the new one has the message, so only the Codex one is listed.
+  const afterReroute = delegatesOf(reviewer);
+  assert.equal(afterReroute.length, 1);
+  assert.notEqual(idOf(afterReroute[0]), claudeDelegate);
+  console.log("PASS: /reroute moved the chat to Codex, which answered from the handoff summary, archived the Claude delegate, and later messages stayed there");
 
   for (const id of [...created]) command(["agent", "archive", id]);
   await eventually(() => created.every((id) => delegatesOf(id).length === 0), "delegates to be archived with their Auto chats", 60);

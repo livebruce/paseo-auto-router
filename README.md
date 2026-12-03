@@ -156,7 +156,7 @@ cd plugin && npm install && npm run typecheck && npm test
 
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
-npm install --prefix "$prefix" @getpaseo/cli@0.19.0-beta.1 playwright-core@1.56.1
+npm install --prefix "$prefix" @getpaseo/cli@0.19.0 playwright-core@1.56.1
 node test/e2e/cli.test.mjs "$prefix"     # 35 scenarios, fixture providers, no credentials
 node test/e2e/ui.test.mjs "$prefix"      # 10 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
