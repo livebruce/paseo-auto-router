@@ -28,6 +28,7 @@ const LOADING_POLL_MS = 500;
 /** The warm-up a waiting helper answers before its real question. It contains nothing from any chat. */
 export const WARM_PROMPT = "Reply with only the word ready.";
 const WARM_TIMEOUT_MS = 30_000;
+const RUN_SLACK_MS = 1_000;
 
 /** Tiers the classifier may answer with: those with a model that is switched on. */
 export function classifierTiers(values: RoutingValues): Tier[] {
@@ -197,7 +198,8 @@ async function ask(helper: Helper, prompt: string, timeoutMs: number): Promise<R
     timer = setTimeout(() => done("timeout"), timeoutMs);
   });
   try {
-    return await Promise.race([helper.ready.then((handle) => handle.run(prompt, { timeoutMs })), deadline]);
+    // The run gets a little longer than the deadline, so Auto's own timeout always decides first.
+    return await Promise.race([helper.ready.then((handle) => handle.run(prompt, { timeoutMs: timeoutMs + RUN_SLACK_MS })), deadline]);
   } finally {
     clearTimeout(timer);
     retire(helper);
@@ -279,7 +281,7 @@ export async function classify(input: {
   const starting = cold ? " while it started" : "";
   try {
     const result = await ask(helper, classifierPrompt(values, text), Math.max(1, timeoutMs - (Date.now() - started)));
-    if (result === "timeout") return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`);
+    if (result === "timeout" || result.status === "timeout") return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`);
     if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`);
     const tier = parseVerdict(result.lastMessage ?? "", tiers);
     if (!tier) return fail(`${target.target} gave no tier name`);

@@ -161,6 +161,13 @@ describe("classify", () => {
     expect(created[0]!.archived).toBe(true);
   });
 
+  it("reports the host's own run timeout as the deadline, so the note is the same either way", async () => {
+    const { api } = fakeApi(async (prompt) => (prompt === WARM_PROMPT ? { status: "idle", lastMessage: "ready" } : { status: "timeout", lastMessage: null }));
+    warmClassifier(api, values, providers);
+    await settle();
+    expect((await classify({ api, values, providers, text: "Hello" })).reason).toBe("classifier claude/claude-haiku-5-5 took longer than 8.0 s, so it used the default tier");
+  });
+
   it("gives a helper that is still starting the longer deadline, and says so", async () => {
     const { api } = fakeApi(() => new Promise(() => undefined), [], 30);
     const verdict = await classify({ api, values, providers, text: "Hello", timeoutMs: 1, coldTimeoutMs: 60 });
