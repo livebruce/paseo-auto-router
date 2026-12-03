@@ -124,6 +124,9 @@ try {
   await page.getByTestId("auto-router-tab-overview").click();
   await (await field("auto-router-preview-input")).fill("Update the docs");
   await page.getByTestId("auto-router-preview-result").getByText("Docs · fixture-builder/fixture · matched “docs” · most usage headroom (5-hour 60%)").waitFor();
+  // Patterns run only on the daemon; Try it asks it and shows the answer.
+  await (await field("auto-router-preview-input")).fill("Write the changelog");
+  await page.getByTestId("auto-router-preview-result").getByText(/^Docs · fixture-builder\/fixture · matched its pattern/).waitFor();
   await page.getByTestId("auto-router-overview-tier-3-open").click();
   await choose("auto-router-tier-3-pick", "In order");
   await page.getByText("Saved. Changes apply to new chats.").waitFor();
@@ -141,7 +144,7 @@ try {
     ],
   );
   await page.screenshot({ path: join(scratch.root, "settings.png") });
-  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the headroom pick; it all saved itself");
+  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the headroom pick and the daemon's pattern match; it all saved itself");
 
   // The classifier: off by default; with a model chosen, tiers get a Description and Try it can ask it.
   await page.getByTestId("auto-router-tab-overview").click();
@@ -152,7 +155,7 @@ try {
   await (await field("auto-router-preview-input")).fill("Tidy the notes [classify:Planning]");
   await page.getByText("No keywords matched, so the classifier model decides this one. Press Ask to try it.").waitFor();
   await page.getByTestId("auto-router-classifier-ask").getByRole("button").first().click();
-  await page.getByTestId("auto-router-classifier-ask").getByText(/^Planning · classified by fixture-planner\/fixture in \d+\.\d s$/).waitFor({ timeout: 20_000 });
+  await page.getByTestId("auto-router-classifier-ask").getByText(/^Planning · classified by fixture-planner\/fixture in \d+\.\d s while it started$/).waitFor({ timeout: 20_000 });
   await page.getByTestId("auto-router-tab-tier-2").click();
   await page.getByTestId("auto-router-tier-2-description").waitFor();
   await page.getByTestId("auto-router-tab-overview").click();
@@ -235,16 +238,23 @@ try {
   await page.getByTestId("auto-router-reset").getByRole("button", { name: "Confirm reset" }).click();
   await scratch.eventually(() => !readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8").includes("Docs"), "the reset");
   await page.reload();
-  await page.getByTestId("auto-router-banner").getByText("Auto put every chat on Medium.").waitFor();
-  const prefilled = await scratch.eventually(() => {
-    const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
+  // Opening the screen saves nothing; it offers a ready provider for the default tier.
+  const settingsPath = join(scratch.home, "plugin-settings/auto-router/routing.json");
+  await page.getByTestId("auto-router-starter").getByText(/^Auto sends every chat to fixture-\w+ \(test\) until you add models\.$/).waitFor();
+  await new Promise((done) => setTimeout(done, 1_500));
+  assert(JSON.parse(readFileSync(settingsPath, "utf8")).values.tiers.every((tier) => tier.entries.length === 0), "opening the screen should not change the settings");
+  await page.getByTestId("auto-router-starter-use").getByRole("button").first().click();
+  const started = await scratch.eventually(() => {
+    const values = JSON.parse(readFileSync(settingsPath, "utf8")).values;
     return values.tiers?.find((tier) => tier.id === "medium")?.entries.length === 1 ? values : false;
-  }, "the prefilled Medium tier");
-  assert.match(prefilled.tiers.find((tier) => tier.id === "medium").entries[0].provider, /^fixture-/, "a ready provider, never one that is still loading or unavailable");
+  }, "the chosen provider on Medium");
+  assert.match(started.tiers.find((tier) => tier.id === "medium").entries[0].provider, /^fixture-/, "a ready provider, never one that is still loading or unavailable");
+  await page.getByTestId("auto-router-starter").waitFor({ state: "detached" });
+  await page.getByTestId("auto-router-banner").getByText("Auto put every chat on Medium.").waitFor();
   await page.getByTestId("auto-router-banner-dismiss").getByRole("button").first().click();
   await page.getByTestId("auto-router-banner").waitFor({ state: "detached" });
   await page.screenshot({ path: join(scratch.root, "settings-fresh.png"), fullPage: true });
-  console.log("PASS UI: Reset asked for confirmation; a fresh screen put Medium on a ready provider and showed a dismissible banner");
+  console.log("PASS UI: Reset asked for confirmation; a fresh screen saved nothing until its provider was chosen, then showed a dismissible banner");
 } catch (error) {
   await page.screenshot({ path: join(scratch.root, "ui-failure.png") }).catch(() => undefined);
   console.error(error);

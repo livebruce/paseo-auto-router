@@ -79,7 +79,7 @@ try {
   items = await timeline(autoId);
   const after = items.slice(items.findIndex((item) => item.type === "user_message" && item.text.startsWith("/reroute")));
   console.log(summary(after).join("\n"));
-  assert(after.some((item) => item.type === "notification" && /Auto → codex · chosen with \/reroute/.test(item.message)));
+  assert(after.some((item) => item.type === "notification" && /Auto → codex( \(thinking: [^)]+\))? · chosen with \/reroute/.test(item.message)));
   const codexAnswer = after.filter((item) => item.type === "assistant_message").at(-1);
   assert(codexAnswer && /\d/.test(codexAnswer.text), "Codex should answer from the handoff with the count");
   console.log("PASS LIVE: /reroute moved the chat to Codex, which answered from the handoff summary");

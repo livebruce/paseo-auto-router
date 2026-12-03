@@ -8,3 +8,13 @@ export const tryClassifier = defineRpc({
   input: z.object({ text: z.string().min(1).max(4_000), values: RoutingValuesSchema }),
   output: z.object({ tier: z.string().nullable(), reason: z.string(), ms: z.number() }),
 });
+
+/**
+ * Matches a message against the tiers on the daemon, for the settings screen's Try it box. Only the
+ * daemon runs tier patterns, because only it can stop one that runs too long.
+ */
+export const matchRoute = defineRpc({
+  name: "routing.match",
+  input: z.object({ text: z.string().min(1).max(20_000), values: RoutingValuesSchema }),
+  output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()) }),
+});

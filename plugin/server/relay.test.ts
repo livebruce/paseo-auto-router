@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { TimelineRelay } from "./relay";
 import { buildHandoff } from "./handoff";
-import { mapPermission, splitContent } from "./auto-provider";
+import { mapPermission, splitContent } from "./convert";
 import type { DelegateItem, DelegatePermission } from "./types";
 
 const valid = (item: unknown) =>

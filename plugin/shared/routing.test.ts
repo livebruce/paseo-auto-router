@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createPatternTester } from "../server/pattern";
 import { modelChoices, providerMap, quotaState, usageMap, type ProviderInfo } from "./catalog";
 import {
   FIRST_RUN_REASON,
@@ -11,10 +12,17 @@ import {
   planExplicit,
   planNext,
   planReroute,
+  planMatched,
   planRoute,
   routeNote,
+  routingText,
+  setPatternTester,
 } from "./routing";
 import { DEFAULT_TIERS, isRiskyPattern, migrate, migrateV1, RoutingValuesSchema, type Entry } from "./settings";
+
+// Patterns run only through a tester with a time limit; the daemon sets this one.
+beforeAll(() => setPatternTester(createPatternTester()));
+afterAll(() => setPatternTester(null));
 
 let next = 0;
 const entry = (provider: string, model = "", extra: Partial<Entry> = {}): Entry => ({
@@ -241,6 +249,41 @@ describe("close calls and reroute mistakes", () => {
     expect(Date.now() - started).toBeLessThan(1_000);
     const late = RoutingValuesSchema.parse({ tiers: [{ id: "a", name: "A", pattern: "deploy", entries: [entry("codex")] }, { id: "b", name: "B", entries: [entry("claude")] }], defaultTierId: "b" });
     expect(matchTier(late, `${"x ".repeat(3_000)}deploy`).tier.name).toBe("B");
+  });
+
+  it("stops a pattern that runs too long and says so, instead of stalling the daemon", () => {
+    // Both pass the static check and take seconds to minutes without a limit.
+    for (const pattern of ["(a|a)*$", "\\w*\\w*#"]) {
+      const slow = RoutingValuesSchema.parse({ tiers: [{ id: "a", name: "A", pattern, entries: [entry("codex")] }, { id: "b", name: "B", entries: [entry("claude")] }], defaultTierId: "b" });
+      const started = Date.now();
+      const matched = matchTier(slow, `${"a".repeat(3_000)}!x`);
+      expect(Date.now() - started, pattern).toBeLessThan(1_000);
+      expect(matched.tier.name).toBe("B");
+      expect(matched.slow.map((tier) => tier.name)).toEqual(["A"]);
+      expect(planRoute(slow, `${"a".repeat(3_000)}!x`, none).notes.at(-1)).toBe("The pattern for A took too long on this message, so it did not count. Simplify it in Settings → Plugins → Auto router.");
+    }
+  });
+
+  it("leaves patterns unchecked without a tester, as in the app, and plans a match made elsewhere", () => {
+    setPatternTester(null);
+    try {
+      const matched = matchTier(values, "Architecture notes");
+      expect(matched.tier.id).toBe("medium");
+      expect(matched.unchecked.map((tier) => tier.id)).toEqual(["complex"]);
+      const complex = values.tiers.find((tier) => tier.id === "complex")!;
+      expect(planMatched(values, { tier: complex, reason: "matched its pattern", alsoMatched: [], slow: [] }, none).tier?.id).toBe("complex");
+    } finally {
+      setPatternTester(createPatternTester());
+    }
+  });
+
+  it("ignores code blocks and inline code when matching keywords and patterns", () => {
+    expect(routingText("Why does this fail?\n```\nERROR: format invalid, debug=1\n```\nthanks")).not.toMatch(/format|debug/);
+    expect(routingText("Rename `planView` please")).toBe("Rename   please");
+    expect(matchTier(values, "Why is this slow?\n```js\nplan(review)\n```").reason).toBe("no keywords matched");
+    expect(matchTier(values, "Plan this. Log:\n```\nok\n```").reason).toBe("matched “plan”");
+    // An unclosed fence hides the rest of the message, as Markdown would.
+    expect(routingText("Look:\n```\nplan")).not.toMatch(/plan/);
   });
 
   it("spots repeats inside repeated groups", () => {

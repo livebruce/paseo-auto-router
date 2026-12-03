@@ -3,18 +3,15 @@ import {
   negotiateProviderCapabilities,
   ProviderEventSchema,
   type ProviderCommand,
-  type ProviderContent,
   type ProviderEvent,
   type ProviderInput,
   type ProviderMetric,
-  type ProviderPermissionRequest,
   type ProviderPrompt,
   type ProviderRegistration,
   type ProviderTimelineItem,
-  type ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { modelOf, providerProblem, quotaState, thresholdOf, usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -37,7 +34,6 @@ import {
   thinkingFromNative,
   translateMode,
   type Controls,
-  type ProviderModes,
 } from "../shared/controls";
 import {
   defaultTier,
@@ -61,28 +57,26 @@ import {
 } from "../shared/routing";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues } from "../shared/settings";
 import { classify } from "./classifier";
+import {
+  AGENT_ID_ENV,
+  controlsFrom,
+  DELEGATE_METADATA_KEY,
+  describeError,
+  mapPermission,
+  metricsOf,
+  modelIdOf,
+  providerModesOf,
+  splitContent,
+  usageOf,
+  type Work,
+} from "./convert";
 import { buildHandoff, type HandoffEntry } from "./handoff";
+import { HostReadings } from "./readings";
 import { TimelineRelay } from "./relay";
-import type { AgentHandle, DelegateEvent, DelegatePermission, PaseoApi, SendAttachment } from "./types";
+import type { AgentHandle, DelegateEvent, PaseoApi, SendAttachment } from "./types";
 
-/** Set by the plugin's `agent.open.before` hook so the provider knows which Paseo agent it serves. */
-export const AGENT_ID_ENV = "AUTO_ROUTER_AGENT_ID";
-/** Delegate metadata naming where Auto routed it, read when the delegate opens. */
-export const DELEGATE_METADATA_KEY = "auto-router.delegate";
-const DELEGATE_TITLE = /^Auto · (\S+)$/;
+export { AGENT_ID_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./convert";
 
-/**
- * The route of an Auto delegate from its metadata, or from its `Auto · provider/model` title for
- * delegates made before v0.6. Null for any other agent.
- */
-export function delegateRoute(metadata: unknown, title: string | null): { target: string; tierId?: string } | null {
-  if (metadata && typeof metadata === "object") {
-    const { target, tierId } = metadata as Record<string, unknown>;
-    if (typeof target === "string" && target) return { target, ...(typeof tierId === "string" && tierId ? { tierId } : {}) };
-  }
-  const match = title ? DELEGATE_TITLE.exec(title) : null;
-  return match ? { target: match[1]! } : null;
-}
 const MODEL_ID = "auto";
 const MODEL_LABEL = "Auto";
 const HANDOFF_TAIL = 80;
@@ -94,13 +88,6 @@ const REROUTE_COMMAND: ProviderCommand = {
   description: "Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary",
   argumentHint: "[tier | provider/model] [instructions]",
 };
-
-const USAGE_TTL_MS = 60_000;
-const USAGE_WAIT_MS = 3_000;
-/** A usage lookup that has not answered by then counts as failed, so a later one can try again. */
-const USAGE_GIVE_UP_MS = 20_000;
-/** The provider list changes rarely; a chat's turns reuse one reading for this long. */
-const PROVIDERS_TTL_MS = 10_000;
 
 const BindingSchema = z.object({
   target: z.string(),
@@ -147,6 +134,11 @@ interface Turn {
   permissions: Set<string>;
   unsubscribe?: () => void;
   unshownKinds: Set<string>;
+  /** When the delegate last sent this turn an event; the watchdog looks only after a quiet spell. */
+  lastEventAt: number;
+  /** Checks in a row that found the delegate idle while this turn waited for its end. */
+  idleChecks: number;
+  watchdog?: ReturnType<typeof setInterval>;
 }
 
 interface Session {
@@ -179,110 +171,21 @@ interface Note {
   message: string;
 }
 
-/** Valid controls from Paseo's stored config or Auto's own state; undefined when there are none. */
-function controlsFrom(source: { mode?: unknown; thinking?: unknown; speed?: unknown } | undefined): Controls | undefined {
-  if (!source || (source.mode === undefined && source.thinking === undefined && source.speed === undefined)) return undefined;
-  return {
-    mode: isMode(source.mode) ? source.mode : DEFAULT_MODE,
-    thinking: isThinking(source.thinking) ? source.thinking : DEFAULT_THINKING,
-    speed: isSpeed(source.speed) ? source.speed : DEFAULT_SPEED,
-  };
-}
-
-export function providerModesOf(info: Pick<ProviderInfo, "modes" | "defaultModeId"> | undefined): ProviderModes {
-  return { modes: info?.modes?.map((mode) => mode.id) ?? [], defaultModeId: info?.defaultModeId ?? null };
-}
-
-/** The model part of `provider/model`; empty for a bare provider. */
-const modelIdOf = (target: string) => (target.includes("/") ? target.slice(target.indexOf("/") + 1) : "");
-
-interface Work {
-  text: string;
-  images: Array<{ data: string; mimeType: string }>;
-  attachments: SendAttachment[];
-  /** Present for `/reroute`; `instructions` is filled in once the arguments are parsed. */
-  reroute?: { args: string; instructions: string };
-  /** Present for one of the delegate's own slash commands, which `text` carries as `/name args`. */
-  command?: string;
-}
-
 export interface AutoProviderDependencies {
   host(): PaseoApi;
   readSettings(): Promise<RoutingValues>;
+  /** How often a running turn with no delegate events checks on its delegate. */
+  watchIntervalMs?: number;
 }
+
+/** Long enough that a busy delegate is never checked, short enough that a stuck chat is noticed. */
+export const WATCH_INTERVAL_MS = 20_000;
+/** Idle readings in a row before Auto decides it missed the end of a turn. */
+const IDLE_CHECKS = 2;
 
 function agentIdOf(session: Session): string {
   if (!session.agentId) throw new Error("Auto could not identify its Paseo agent");
   return session.agentId;
-}
-
-export function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * Maps a delegate permission onto the Auto chat. A request the provider schema rejects still
- * reaches the user in a reduced form, so the delegate never waits on a card nobody can see.
- */
-export function mapPermission(request: DelegatePermission): ProviderPermissionRequest {
-  const { provider: _provider, ...rest } = request as DelegatePermission & { provider?: unknown };
-  const full = ProviderEventSchema.safeParse({
-    type: "session.permission",
-    sessionId: "mapping",
-    request: JSON.parse(JSON.stringify(rest)),
-  });
-  if (full.success && full.data.type === "session.permission") return full.data.request;
-  return {
-    id: request.id,
-    name: request.name,
-    kind: request.kind,
-    title: request.title ?? `Allow ${request.name}?`,
-    description: [request.description, "Auto could not show every detail. Open the delegate chat for the full request."]
-      .filter(Boolean)
-      .join("\n\n"),
-  };
-}
-
-/** Paseo's chat history from switching an existing chat to Auto. It arrives inlined in the prompt text. */
-const SWITCH_HISTORY = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
-
-export function splitContent(content: readonly ProviderContent[]): Omit<Work, "reroute" | "command"> {
-  const text: string[] = [];
-  const images: Work["images"] = [];
-  const attachments: SendAttachment[] = [];
-  for (const block of content) {
-    // A text attachment shares `type: "text"` with plain text; only the attachment has a MIME type.
-    if (block.type === "text" && !("mimeType" in block)) {
-      // The history is context for the delegate. Routing and the shown message use only what the user typed.
-      for (const history of block.text.match(SWITCH_HISTORY) ?? []) {
-        attachments.push({ type: "text", mimeType: "text/plain", title: "Chat history", text: history.trim() } as SendAttachment);
-      }
-      const typed = block.text.replace(SWITCH_HISTORY, "").trim();
-      if (typed) text.push(typed);
-    } else if (block.type === "image") images.push({ data: block.data, mimeType: block.mimeType });
-    else attachments.push(block as SendAttachment);
-  }
-  return { text: text.join("\n"), images, attachments };
-}
-
-/** The usage fields Paseo knows, from a delegate's turn. Undefined when there are none. */
-function usageOf(usage: unknown): ProviderUsage | undefined {
-  if (!usage || typeof usage !== "object") return undefined;
-  const source = usage as Record<string, unknown>;
-  const keys = ["inputTokens", "cachedInputTokens", "outputTokens", "totalCostUsd", "contextWindowMaxTokens", "contextWindowUsedTokens"] as const;
-  const picked = Object.fromEntries(keys.filter((key) => typeof source[key] === "number" && Number.isFinite(source[key])).map((key) => [key, source[key]]));
-  return Object.keys(picked).length ? (picked as ProviderUsage) : undefined;
-}
-
-function metricsOf(metrics: unknown): ProviderMetric[] {
-  if (!Array.isArray(metrics)) return [];
-  return metrics.flatMap((metric) => {
-    if (!metric || typeof metric !== "object") return [];
-    const { label, value, tone } = metric as Record<string, unknown>;
-    if (typeof label !== "string" || (typeof value !== "string" && typeof value !== "number")) return [];
-    const tones = ["default", "ok", "warning", "danger"];
-    return [{ label, value: String(value), ...(typeof tone === "string" && tones.includes(tone) ? { tone: tone as ProviderMetric["tone"] } : {}) }];
-  });
 }
 
 export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegistration {
@@ -428,6 +331,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       function finish(session: Session, turn: Turn, state: "completed" | "canceled" | "failed", message?: string, metrics: ProviderMetric[] = []) {
         if (session.active !== turn) return;
         session.active = undefined;
+        clearInterval(turn.watchdog);
         turn.unsubscribe?.();
         for (const permissionId of turn.permissions) {
           session.permissionOwners.delete(permissionId);
@@ -524,40 +428,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
-      let providersCache: { at: number; value: ProviderMap } | undefined;
-      async function knownProviders(api: PaseoApi): Promise<ProviderMap | null> {
-        if (providersCache && Date.now() - providersCache.at < PROVIDERS_TTL_MS) return providersCache.value;
-        try {
-          const snapshot = await api.providers.snapshot();
-          const value: ProviderMap = new Map(snapshot.entries.map((entry) => [entry.provider, entry as ProviderInfo]));
-          // A provider still probing its models reports none yet, so that reading is not reused.
-          if (!snapshot.entries.some((entry) => entry.status === "loading")) providersCache = { at: Date.now(), value };
-          return value;
-        } catch {
-          return providersCache?.value ?? null;
-        }
-      }
-
-      // Usage changes slowly and fetching it can be slow. A reading is reused for a minute, and an
-      // older one is used while a new one loads, so only the first lookup waits, for at most a few
-      // seconds. No reading means usage is unknown, which never blocks a route.
-      let usage: { at: number; value: UsageMap | null } | undefined;
-      let usageLoad: Promise<UsageMap | null> | undefined;
-      function currentUsage(api: PaseoApi): Promise<UsageMap | null> {
-        if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
-        usageLoad ??= Promise.race([
-          api.providers.listUsage().then((result) => usageMap(result.providers)),
-          new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
-        ])
-          .catch(() => usage?.value ?? null)
-          .then((value) => {
-            usage = { at: Date.now(), value };
-            usageLoad = undefined;
-            return value;
-          });
-        if (usage) return Promise.resolve(usage.value);
-        return Promise.race([usageLoad, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
-      }
+      const readings = new HostReadings();
+      const knownProviders = (api: PaseoApi) => readings.providers(api);
+      const currentUsage = (api: PaseoApi) => readings.usageNow(api);
 
       /** Paseo creates agents from `provider/model`; a bare provider target uses its default model. */
       async function resolveModel(
@@ -779,19 +652,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           );
         }
         if (previous && !work.reroute && !restart) {
-          // Only a missing or archived delegate is replaced; any other failure is shown to the user.
-          const gone = (error: unknown) => {
-            if (/not found|unknown agent/i.test(describeError(error))) return null;
-            throw error;
-          };
-          let handle: AgentHandle | null = null;
-          try {
-            handle = api.agents.ref(previous.delegateId);
-          } catch (error) {
-            gone(error);
-          }
-          const refreshed = handle ? await handle.refresh().catch(gone) : null;
-          if (handle && refreshed && !refreshed.agent.archivedAt) {
+          // Only a deleted or archived delegate is replaced: the host reads null for an agent it no
+          // longer has. Any other failure is shown to the user rather than starting a new delegate.
+          const handle = api.agents.ref(previous.delegateId);
+          const refreshed = await handle.refresh();
+          if (refreshed && !refreshed.agent.archivedAt) {
             const quota = quotaNote(session, values, previous, usageNow);
             if (quota) {
               notes.push(quota.note);
@@ -901,6 +766,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       function onDelegateEvent(session: Session, turn: Turn, delegate: AgentHandle, relay: TimelineRelay, event: DelegateEvent) {
         if (!current(session, turn) || !turn.dispatched) return;
+        turn.lastEventAt = Date.now();
         // Terminal events name their turn. One from a turn the delegate ran before this one is not this turn's.
         const ours = (turnId: string | undefined) => {
           if (!turnId) return true;
@@ -967,6 +833,48 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         note(session, turn, `restored:${randomUUID()}`, "warning", "Auto reconnected to the delegate. Some output may be missing here; the delegate chat has all of it.");
       }
 
+      /**
+       * Notices a turn whose end Auto will never hear about: the delegate was deleted or archived
+       * while it worked, or its stream went quiet after the delegate stopped. Without this, the chat
+       * would show it is working until the user pressed Stop, and refuse every new message.
+       */
+      function watch(session: Session, turn: Turn, delegate: AgentHandle) {
+        const interval = deps.watchIntervalMs ?? WATCH_INTERVAL_MS;
+        turn.lastEventAt = Date.now();
+        turn.watchdog = setInterval(() => void checkDelegate(session, turn, delegate, interval), interval);
+        turn.watchdog.unref?.();
+      }
+
+      async function checkDelegate(session: Session, turn: Turn, delegate: AgentHandle, interval: number) {
+        if (!current(session, turn)) {
+          clearInterval(turn.watchdog);
+          return;
+        }
+        if (Date.now() - turn.lastEventAt < interval) {
+          turn.idleChecks = 0;
+          return;
+        }
+        // A host that does not answer is tried again at the next check.
+        const refreshed = await delegate.refresh().catch(() => undefined);
+        if (refreshed === undefined || !current(session, turn)) return;
+        const target = turn.binding?.target ?? "the";
+        if (refreshed === null || refreshed.agent.archivedAt) {
+          const what = refreshed === null ? "deleted" : "archived";
+          finish(session, turn, "failed", `The ${target} delegate was ${what} while it worked. Send your message again and Auto starts a new one with a summary of this chat.`);
+          return;
+        }
+        const agent = refreshed.agent as { activeTurn?: unknown; pendingPermissions?: unknown[] | null; lastError?: string | null };
+        // A long tool call or a question waiting for an answer is quiet but still working.
+        if (agent.activeTurn || (agent.pendingPermissions?.length ?? 0) > 0) {
+          turn.idleChecks = 0;
+          return;
+        }
+        turn.idleChecks += 1;
+        if (turn.idleChecks < IDLE_CHECKS) return;
+        note(session, turn, "missed-end", "warning", "Auto missed the end of this turn from the delegate, so some output may be missing here. The delegate chat has all of it.");
+        finish(session, turn, agent.lastError ? "failed" : "completed", agent.lastError ?? undefined);
+      }
+
       async function runTurn(session: Session, turn: Turn, work: Work) {
         let resolved: Resolved | null = null;
         try {
@@ -995,6 +903,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             ...(attachments.length ? { attachments } : {}),
           });
           turn.sent = true;
+          if (current(session, turn)) watch(session, turn, delegate);
           // The delegate has the message, so the chat now runs there, even if the turn was stopped meanwhile.
           session.state = { ...session.state, ...resolved.patch };
           persist(session);
@@ -1059,6 +968,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           canceled: false,
           permissions: new Set(),
           unshownKinds: new Set(),
+          lastEventAt: Date.now(),
+          idleChecks: 0,
         };
         session.active = turn;
         row(session, { id: `user:${turn.id}`, type: "user_message", text: shownText, clientMessageId: turn.id });
@@ -1309,7 +1220,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           };
         },
         async close() {
-          for (const session of sessions.values()) session.active?.unsubscribe?.();
+          for (const session of sessions.values()) {
+            clearInterval(session.active?.watchdog);
+            session.active?.unsubscribe?.();
+          }
           sessions.clear();
           listeners.clear();
         },

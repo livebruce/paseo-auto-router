@@ -15,6 +15,8 @@ class FakeAgent {
   listeners = new Set<Listener>();
   sent: Array<{ text: string; options: Record<string, unknown> }> = [];
   archived = false;
+  /** The host no longer has the agent: refresh reads null. */
+  deleted = false;
   reloads = 0;
   answers: unknown[] = [];
   options: Record<string, unknown> = {};
@@ -39,6 +41,7 @@ class FakeAgent {
     return {
       id: agent.id,
       async refresh() {
+        if (agent.deleted) return null;
         return {
           agent: {
             id: agent.id,
@@ -122,7 +125,9 @@ async function setup({
   values = VALUES,
   create,
   classifierReply = null,
-}: { values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null } = {}) {
+  watchIntervalMs,
+  refreshError,
+}: { values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -130,11 +135,8 @@ async function setup({
   let count = 0;
   const api = {
     agents: {
-      ref: (id: string) => {
-        const agent = agents.get(id);
-        if (!agent) throw new Error(`unknown agent ${id}`);
-        return agent.handle();
-      },
+      // Like the host, `ref` is lazy and an unknown agent reads null on refresh.
+      ref: (id: string) => agents.get(id)?.handle() ?? { id, refresh: async () => (refreshError ? Promise.reject(refreshError) : null), archive: async () => ({ archivedAt: "now" }) },
       async create(input: { config: Record<string, unknown>; background?: boolean; metadata?: Record<string, unknown> }) {
         if (input.background) {
           const helper = new FakeAgent(`helper${++count}`, input.config);
@@ -156,7 +158,7 @@ async function setup({
       listModels: async () => ({ models: [] }),
     },
   } as unknown as PaseoApi;
-  const provider = createAutoProvider({ host: () => api, readSettings: async () => values });
+  const provider = createAutoProvider({ host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}) });
   const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
@@ -420,6 +422,47 @@ describe("Auto provider", () => {
     expect(t.notes().some((message) => /this chat's tier was removed/.test(message))).toBe(true);
   });
 
+  it("shows a failure to read the delegate instead of replacing it", async () => {
+    const t = await setup({ refreshError: new Error("host busy") });
+    await t.open({ key: "k", binding: { target: "claude/opus", reason: "matched", delegateId: "missing", tierId: "medium", entryId: "m2" } });
+    await t.prompt("m1", "Hello again");
+    await until(() => t.turnState("m1").includes("failed"));
+    expect(t.created).toHaveLength(0);
+    expect(t.events.some((event) => event.type === "session.turn" && (event as { error?: { message: string } }).error?.message === "host busy")).toBe(true);
+  });
+
+  it("ends a turn whose delegate was deleted while it worked, so the next message starts a new one", async () => {
+    const t = await setup({ watchIntervalMs: 15 });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.activeTurn = { turnId: "t1" };
+    t.created[0]!.deleted = true;
+    await until(() => t.turnState("m1").includes("failed"), "the failed turn");
+    const failed = t.events.find((event) => event.type === "session.turn" && event.turnId === "m1" && (event as { state: string }).state === "failed") as { error: { message: string } };
+    expect(failed.error.message).toMatch(/^The codex\/gpt delegate was deleted while it worked\. Send your message again/);
+    await t.prompt("m2", "Again");
+    await until(() => t.created[1]?.sent.length === 1, "a new delegate");
+    expect(t.notes().some((message) => /no longer available\. Auto is starting a new one/.test(message))).toBe(true);
+  });
+
+  it("ends a turn whose end it missed once the delegate is idle twice in a row, and leaves a busy one alone", async () => {
+    const t = await setup({ watchIntervalMs: 15 });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.activeTurn = { turnId: "t1" };
+    await new Promise((done) => setTimeout(done, 80));
+    expect(t.turnState("m1")).toEqual(["started"]);
+    // The delegate finished, but its turn_completed never reached Auto.
+    delegate.activeTurn = null;
+    await until(() => t.turnState("m1").includes("completed"), "the recovered turn");
+    expect(t.notes().at(-1)).toMatch(/^Auto missed the end of this turn from the delegate/);
+  });
+
   it("tags each delegate with its route for the subagent instruction", async () => {
     const t = await setup();
     await t.open();
@@ -437,7 +480,8 @@ describe("Auto provider", () => {
     await t.open();
     await t.prompt("m1", "Rework how sessions sync");
     await until(() => t.created[0]?.sent.length === 1);
-    expect(t.helpers).toHaveLength(1);
+    // The helper that answered is archived; the second waits, unasked, for the next chat.
+    expect(t.helpers.map((helper) => helper.archived)).toEqual([true, false]);
     expect(t.created[0]!.config).toMatchObject({ provider: "claude/opus" });
     expect(t.notes()[0]).toMatch(/^Auto → Complex · claude\/opus .*· classified by claude\/opus in \d+\.\d s/);
 

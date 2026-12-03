@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { RoutingValuesSchema } from "../shared/settings";
-import { classifierPrompt, classify, closeClassifiers, HELPER_USES, parseVerdict, sweepClassifiers, warmClassifier } from "./classifier";
+import { classifierPrompt, classify, closeClassifiers, parseVerdict, sweepClassifiers, WARM_PROMPT, warmClassifier } from "./classifier";
 import type { PaseoApi } from "./types";
 
 const values = RoutingValuesSchema.parse({
@@ -27,17 +27,22 @@ const providers = new Map([
   ],
 ]);
 
-function fakeApi(reply: (prompt: string) => Promise<{ status: string; lastMessage: string | null; error?: string | null }>, snapshot: unknown[] = []) {
-  const created: Array<{ config: Record<string, unknown>; background?: boolean; archived: boolean; prompt?: string; runs: number }> = [];
+function fakeApi(
+  reply: (prompt: string) => Promise<{ status: string; lastMessage: string | null; error?: string | null }>,
+  snapshot: unknown[] = [],
+  startMs = 0,
+) {
+  const created: Array<{ config: Record<string, unknown>; background?: boolean; archived: boolean; prompts: string[]; runs: number }> = [];
   const api = {
     providers: { snapshot: async () => ({ entries: snapshot }) },
     agents: {
       async create(input: { config: Record<string, unknown>; background?: boolean }) {
-        const record: (typeof created)[number] = { config: input.config, background: input.background, archived: false, runs: 0 };
+        const record: (typeof created)[number] = { config: input.config, background: input.background, archived: false, prompts: [], runs: 0 };
         created.push(record);
+        if (startMs) await new Promise((done) => setTimeout(done, startMs));
         return {
           async run(prompt: string) {
-            record.prompt = prompt;
+            record.prompts.push(prompt);
             record.runs += 1;
             return { final: null, error: null, ...(await reply(prompt)) };
           },
@@ -57,58 +62,110 @@ const settle = () => new Promise((done) => setTimeout(done, 5));
 beforeEach(() => closeClassifiers());
 
 describe("classify", () => {
-  it("routes to the tier the model names, in Plan mode at its lowest thinking, and keeps the helper", async () => {
+  it("routes to the tier the model names, in Plan mode at its lowest thinking, then archives that helper", async () => {
     const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: 'Sure: {"tier": "Complex"}' }));
     const verdict = await classify({ api, values, providers, text: "Redesign the sync engine" });
     expect(verdict.tier?.id).toBe("complex");
-    expect(verdict.reason).toMatch(/^classified by claude\/claude-haiku-5-5 in \d+\.\d s$/);
+    expect(verdict.reason).toMatch(/^classified by claude\/claude-haiku-5-5 in \d+\.\d s while it started$/);
     expect(created[0]).toMatchObject({ background: true, config: { provider: "claude/claude-haiku-5-5", modeId: "plan", thinkingOptionId: "low" } });
     await settle();
-    expect(created[0]!.archived).toBe(false);
+    // The helper that answered is gone; a fresh one waits for the next chat, warmed with a fixed prompt.
+    expect(created.map((helper) => [helper.archived, helper.prompts.map((prompt) => (prompt === WARM_PROMPT ? "warm-up" : "question"))])).toEqual([
+      [true, ["question"]],
+      [false, ["warm-up"]],
+    ]);
   });
 
-  it("reuses one warm helper, one question at a time, and replaces it after its last use", async () => {
-    let active = 0;
-    let most = 0;
+  it("gives every question a helper of its own, so no chat sees another chat's message", async () => {
     const { api, created } = fakeApi(async () => {
-      active += 1;
-      most = Math.max(most, active);
       await settle();
-      active -= 1;
       return { status: "idle", lastMessage: '{"tier": "Simple"}' };
     });
     warmClassifier(api, values, providers);
-    const verdicts = await Promise.all([classify({ api, values, providers, text: "a" }), classify({ api, values, providers, text: "b" })]);
-    expect(verdicts.map((verdict) => verdict.tier?.id)).toEqual(["simple", "simple"]);
-    expect(created).toHaveLength(1);
-    expect(created[0]!.runs).toBe(3);
-    expect(most).toBe(1);
-    for (let use = 3; use < HELPER_USES; use += 1) await classify({ api, values, providers, text: "c" });
     await settle();
-    expect(created[0]!.archived).toBe(true);
-    await classify({ api, values, providers, text: "d" });
-    expect(created).toHaveLength(2);
+    const verdicts = await Promise.all(["first secret", "second secret", "third"].map((text) => classify({ api, values, providers, text })));
+    expect(verdicts.map((verdict) => verdict.tier?.id)).toEqual(["simple", "simple", "simple"]);
+    await settle();
+    const questions = (helper: (typeof created)[number]) => helper.prompts.filter((prompt) => prompt !== WARM_PROMPT);
+    const asked = created.filter((helper) => questions(helper).length > 0);
+    expect(asked).toHaveLength(3);
+    for (const helper of asked) {
+      expect(questions(helper)).toHaveLength(1);
+      expect(helper.archived).toBe(true);
+    }
+    expect(asked.filter((helper) => questions(helper)[0]!.includes("first secret"))).toHaveLength(1);
+    expect(created.filter((helper) => !helper.archived)).toHaveLength(1);
   });
 
-  it("starts a new helper when the classifier settings change", async () => {
+  it("warms the next helper ahead of time with a prompt that holds no chat text, and uses the short deadline then", async () => {
     const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Simple" }));
-    await classify({ api, values, providers, text: "a" });
+    expect(warmClassifier(api, values, providers)).toBe(true);
+    expect(warmClassifier(api, values, providers)).toBe(true);
+    await settle();
+    expect(created).toHaveLength(1);
+    expect(created[0]!.prompts).toEqual([WARM_PROMPT]);
+    const verdict = await classify({ api, values, providers, text: "a" });
+    expect(verdict.reason).toMatch(/^classified by claude\/claude-haiku-5-5 in \d+\.\d s$/);
+    expect(created[0]!.runs).toBe(2);
+  });
+
+  it("treats a helper whose warm-up has not finished as starting", async () => {
+    const { api } = fakeApi(async (prompt) => {
+      if (prompt === WARM_PROMPT) await new Promise((done) => setTimeout(done, 30));
+      return { status: "idle", lastMessage: "Simple" };
+    });
+    warmClassifier(api, values, providers);
+    const verdict = await classify({ api, values, providers, text: "a", timeoutMs: 1 });
+    expect(verdict.tier?.id).toBe("simple");
+    expect(verdict.reason).toMatch(/ while it started$/);
+  });
+
+  it("replaces the waiting helper when the classifier settings change or the classifier is turned off", async () => {
+    const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Simple" }));
+    warmClassifier(api, values, providers);
     const other = { ...values, classifier: { ...values.classifier, model: "claude-sonnet-5-5" } };
-    await classify({ api, values: other, providers, text: "a" });
+    warmClassifier(api, other, providers);
     await settle();
     expect(created.map((helper) => [helper.config.provider, helper.archived])).toEqual([
       ["claude/claude-haiku-5-5", true],
       ["claude/claude-sonnet-5-5", false],
     ]);
+    warmClassifier(api, { ...other, classifier: { ...other.classifier, mode: "keywords" } }, providers);
+    await settle();
+    expect(created[1]!.archived).toBe(true);
   });
 
-  it("falls back to the default tier on a timeout, and replaces the helper", async () => {
-    const { api, created } = fakeApi(() => new Promise(() => undefined));
+  it("keeps Try it apart from routing: it neither takes nor replaces routing's waiting helper", async () => {
+    const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Complex" }));
+    warmClassifier(api, values, providers);
+    await settle();
+    const other = { ...values, classifier: { ...values.classifier, model: "claude-sonnet-5-5" } };
+    const tried = await classify({ api, values: other, providers, text: "Try this", purpose: "try" });
+    expect(tried.tier?.id).toBe("complex");
+    await settle();
+    // Routing's helper had only its warm-up; Try it's own helper got the question and no warm-up.
+    expect(created.map((helper) => [helper.config.provider, helper.archived, helper.prompts.length, helper.prompts[0] === WARM_PROMPT])).toEqual([
+      ["claude/claude-haiku-5-5", false, 1, true],
+      ["claude/claude-sonnet-5-5", true, 1, false],
+    ]);
+  });
+
+  it("falls back to the default tier on a timeout, and archives the helper", async () => {
+    const { api, created } = fakeApi((prompt) => (prompt === WARM_PROMPT ? Promise.resolve({ status: "idle", lastMessage: "ready" }) : new Promise(() => undefined)));
+    warmClassifier(api, values, providers);
+    await settle();
     const verdict = await classify({ api, values, providers, text: "Hello", timeoutMs: 20 });
     expect(verdict.tier).toBeNull();
     expect(verdict.reason).toBe("classifier claude/claude-haiku-5-5 took longer than 0.0 s, so it used the default tier");
     await settle();
     expect(created[0]!.archived).toBe(true);
+  });
+
+  it("gives a helper that is still starting the longer deadline, and says so", async () => {
+    const { api } = fakeApi(() => new Promise(() => undefined), [], 30);
+    const verdict = await classify({ api, values, providers, text: "Hello", timeoutMs: 1, coldTimeoutMs: 60 });
+    expect(verdict.ms).toBeGreaterThanOrEqual(50);
+    expect(verdict.reason).toBe("classifier claude/claude-haiku-5-5 took longer than 0.1 s while it started, so it used the default tier");
   });
 
   it("falls back on an answer that is not one of the tiers", async () => {
@@ -121,7 +178,7 @@ describe("classify", () => {
     expect((await classify({ api, values, providers, text: "Hello" })).reason).toMatch(/failed: rate limited/);
     const off = new Map([["claude", { ...providers.get("claude")!, enabled: false }]]);
     const { api: unused, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Simple" }));
-    expect((await classify({ api: unused, values, providers: off, text: "Hello" })).reason).toMatch(/claude is provider disabled/);
+    expect((await classify({ api: unused, values, providers: off, text: "Hello" })).reason).toBe("classifier claude: provider disabled, so it used the default tier");
     expect(created).toHaveLength(0);
   });
 
@@ -129,7 +186,7 @@ describe("classify", () => {
     const loading = new Map([["claude", { provider: "claude", status: "loading", enabled: true }]]);
     const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Simple" }), [...loading.values()]);
     expect(warmClassifier(api, values, loading)).toBe(false);
-    expect((await classify({ api, values, providers: loading, text: "Hello", timeoutMs: 1_200 })).reason).toMatch(/claude is still loading/);
+    expect((await classify({ api, values, providers: loading, text: "Hello", coldTimeoutMs: 1_200 })).reason).toMatch(/claude is still loading/);
     expect(warmClassifier(api, values, null)).toBe(false);
     expect(created).toHaveLength(0);
   });
@@ -160,6 +217,7 @@ describe("sweepClassifiers", () => {
       },
     } as unknown as PaseoApi;
     warmClassifier(api, values, providers);
+    await new Promise((done) => setTimeout(done, 5));
     await sweepClassifiers(api);
     expect(archived).toEqual(["old"]);
     expect(filter).toMatchObject({ labels: { "auto-router.classifier": "1" }, includeBackground: true });

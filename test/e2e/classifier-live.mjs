@@ -45,7 +45,9 @@ try {
       assert(timed, `the classifier should decide: ${note}`);
       const tier = note.match(/^Auto → ([^·]+) ·/)?.[1]?.trim();
       console.log(`${tier === expected ? "PASS" : "NOTE"}: "${text.split(".")[0]}" → ${tier} in ${timed[2]} s (expected ${expected}) · ${note}`);
-      if (Number(timed[2]) > 8) failures.push(`classifier took ${timed[2]} s`);
+      // A question with no warmed-up helper waiting, such as the first on a fresh daemon, may take up to 15 s.
+      const limit = note.includes("while it started") ? 15 : 8;
+      if (Number(timed[2]) > limit) failures.push(`classifier took ${timed[2]} s (limit ${limit} s)`);
     } catch (error) {
       failures.push(`${expected}: ${error.message.split("\n")[0]}`);
       console.log(`FAIL: ${expected}: ${error.message.slice(0, 1500)}`);

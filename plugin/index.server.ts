@@ -1,13 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
-import { AGENT_ID_ENV, createAutoProvider, DELEGATE_METADATA_KEY, delegateRoute } from "./server/auto-provider";
+import { createAutoProvider } from "./server/auto-provider";
+import { AGENT_ID_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
-import { tryClassifier } from "./shared/rpc";
+import { matchRoute, tryClassifier } from "./shared/rpc";
+import { matchTier, setPatternTester } from "./shared/routing";
+import { createPatternTester } from "./server/pattern";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
 import { subagentInstruction } from "./shared/subagents";
 import type { PaseoApi } from "./server/types";
 
 export default function contribute(server: PluginServerContext) {
+  // Tier patterns run only with a time limit, so a slow one cannot stall the daemon.
+  setPatternTester(createPatternTester());
   const settings = server.registerSettings(routingSettings);
   // Provider connections receive no Paseo API or agent ID, so the open hook supplies both.
   let api: PaseoApi | undefined;
@@ -54,8 +59,12 @@ export default function contribute(server: PluginServerContext) {
   // The screen sends its current values, so a model chosen but not yet saved can be tried.
   server.handle(tryClassifier, async ({ text, values }, { paseo }) => {
     const providers = await providersOf(paseo);
-    const verdict = await classify({ api: paseo, values: { ...values, classifier: { ...values.classifier, mode: "model" } }, providers, text });
+    const verdict = await classify({ api: paseo, values: { ...values, classifier: { ...values.classifier, mode: "model" } }, providers, text, purpose: "try" });
     return { tier: verdict.tier?.name ?? null, reason: verdict.reason, ms: verdict.ms };
+  });
+  server.handle(matchRoute, async ({ text, values }) => {
+    const matched = matchTier(values, text);
+    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id) };
   });
   server.registerProvider(
     createAutoProvider({
@@ -77,5 +86,6 @@ export default function contribute(server: PluginServerContext) {
     removeHook();
     removeSubscription();
     closeClassifiers();
+    setPatternTester(null);
   };
 }

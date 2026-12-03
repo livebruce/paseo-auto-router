@@ -98,6 +98,16 @@ async function turn(id, text, { fresh = false } = {}) {
 
 const targetOf = (entry) => (entry.model ? `${entry.provider}/${entry.model}` : entry.provider);
 
+/**
+ * The first message for a tier: its first keyword, or for the default tier plain text. With the
+ * classifier on, plain text goes to the classifier, so the default tier is chosen by name instead.
+ */
+function opening(values, tier, body) {
+  const keyword = tier.keywords[0];
+  if (keyword) return `${keyword}: ${body.charAt(0).toLowerCase()}${body.slice(1)}`;
+  return values.classifier?.mode === "model" ? `/reroute ${tier.name} ${body}` : body;
+}
+
 async function checkTier(values, tier) {
   const entries = tier.entries.filter((entry) => entry.enabled !== false);
   // The first tier in order whose keyword matches wins, so pick this tier's first keyword. The default tier needs none.
@@ -108,7 +118,7 @@ async function checkTier(values, tier) {
     return;
   }
   const word = `${tier.name.toUpperCase().replace(/[^A-Z]/g, "")}ONE`;
-  const text = keyword ? `${keyword}: reply with exactly the word ${word}` : `Reply with exactly the word ${word}`;
+  const text = opening(values, tier, `Reply with exactly the word ${word}`);
   const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--no-wait", text).agentId;
   created.push(id);
   const reply = await turn(id, text, { fresh: true });
@@ -151,7 +161,7 @@ async function checkControls(values, tier) {
   const entries = tier.entries.filter((entry) => entry.enabled !== false);
   const keyword = tier.keywords[0];
   if (!keyword && tier.id !== values.defaultTierId) return;
-  const text = keyword ? `${keyword}: reply with exactly the word READY` : "Reply with exactly the word READY";
+  const text = opening(values, tier, "Reply with exactly the word READY");
   const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--mode", "plan", "--thinking", "high", "--no-wait", text).agentId;
   created.push(id);
   await turn(id, text, { fresh: true });
@@ -172,7 +182,12 @@ async function checkControls(values, tier) {
     console.log(`PASS: ${tier.name} in Plan/High/Fast → ${target} runs mode ${agent.currentModeId}, thinking ${agent.thinkingOptionId}, options ${JSON.stringify(agent.options ?? {})}`);
   };
   const startNote = (await routeNotes(id))[0];
-  const chosen = entries.find((entry) => startNote.includes(` · ${targetOf(entry)}`));
+  const chosen = entries.find((entry) => startNote?.includes(` · ${targetOf(entry)}`));
+  if (!chosen) {
+    failures.push(`${tier.name} controls: the first message did not route to one of its models: ${startNote}`);
+    console.log(`FAIL: ${tier.name} controls: the first message did not route to one of its models: ${startNote}`);
+    return;
+  }
   try {
     await checkDelegate(targetOf(chosen));
   } catch (error) {

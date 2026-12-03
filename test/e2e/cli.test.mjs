@@ -280,6 +280,9 @@ async function scenarios() {
 
   // The classifier, on fixture-planner: keywords still win, a named tier routes, and a slow answer falls back.
   setRouting({ ...ROUTING, classifier: { mode: "model", provider: "fixture-planner", model: "fixture" } });
+  const helpers = () => json("agent", "ls", "-a", "-g", "--label", "auto-router.classifier=1");
+  const running = (list) => list.filter((agent) => !agent.archivedAt && agent.status !== "archived");
+  const helpersBefore = helpers().length;
   const classified = run("Write the docs [classify:Planning]");
   assert.equal(classified.status, "completed");
   assert.match(await notes(classified.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · classified by fixture-planner\/fixture in \d+\.\d s/);
@@ -292,13 +295,16 @@ async function scenarios() {
   answeredBy(logs(slow.agentId), "fixture-builder", "Write the notes [classify-slow]");
   console.log("PASS: the classifier routed an unmatched message, keywords still won, and a slow classifier fell back to the default tier with a note");
 
-  // A helper left by a daemon that died without cleanup is archived once the plugin starts again.
-  const helpers = () => json("agent", "ls", "-a", "-g", "--label", "auto-router.classifier=1");
-  const running = (list) => list.filter((agent) => !agent.archivedAt && agent.status !== "archived");
-  // The slow answer retired its helper; this one starts the helper that the crash leaves behind.
+  // Each question had a helper of its own, archived after its answer; one started helper waits for the next.
   assert.match(await notes(run("Write the readme [classify:Planning]").agentId), /classified by fixture-planner\/fixture/);
-  const before = running(helpers());
-  assert.equal(before.length, 1, `one warm helper should be running: ${JSON.stringify(helpers())}`);
+  const before = await eventually(() => {
+    const now = running(helpers());
+    return now.length === 1 ? now : false;
+  }, "one waiting classifier helper");
+  assert(helpers().length >= helpersBefore + 4, `three questions should use three helpers, plus the waiting one: ${JSON.stringify(helpers().map(({ id, archivedAt }) => ({ id, archivedAt })))}`);
+  console.log("PASS: every classified chat had a classifier session of its own, and one started helper waits for the next");
+
+  // A helper left by a daemon that died without cleanup is archived once the plugin starts again.
   await scratch.crash();
   const after = run("Write the changelog [classify:Planning]");
   assert.match(await notes(after.agentId), /classified by fixture-planner\/fixture/);
@@ -320,6 +326,35 @@ async function scenarios() {
   answeredBy(logs(unmatched.agentId), "fixture-builder", "Write the changelog");
   assert.match(await notes(unmatched.agentId), /Auto → Default · fixture-builder\/fixture \(thinking: Medium\) · no keywords matched/);
   console.log("PASS: v0.1 settings were migrated to tiers and routed the same way");
+
+  // A pattern that would take minutes on this message is stopped, and the chat says so.
+  setRouting({ ...ROUTING, tiers: ROUTING.tiers.map((tier) => (tier.id === "broken" ? { ...tier, pattern: "(x|x)*$" } : tier)) });
+  const started = Date.now();
+  const slowPattern = run(`Write ${"x".repeat(40)}!`);
+  assert.equal(slowPattern.status, "completed");
+  assert(Date.now() - started < 15_000, "the daemon should not stall on the pattern");
+  assert.match(await notes(slowPattern.agentId), /Auto → Default · .*The pattern for Broken first took too long on this message, so it did not count\./);
+  console.log("PASS: a pattern that runs too long was stopped and counted as no match, with a note");
+
+  // Keywords in a code block or inline code do not pick the tier.
+  setRouting(ROUTING);
+  const pasted = run("Why does this fail?\n```\nERROR: plan review failed\n```\nand what is `review()`?");
+  assert.match(await notes(pasted.agentId), /Auto → Default · fixture-builder\/fixture .*· no keywords matched/);
+  console.log("PASS: keywords inside code blocks and inline code were ignored");
+
+  // A delegate deleted mid-turn ends the turn instead of leaving the chat working forever.
+  const doomed = run("Plan a long job [slow]", ["--no-wait"]);
+  const doomedDelegate = await eventually(() => {
+    const child = delegatesOf(doomed.agentId)[0];
+    return child && inspect(idOf(child)).Status?.toLowerCase().includes("running") ? idOf(child) : false;
+  }, "the slow delegate to start");
+  command(["agent", "delete", doomedDelegate]);
+  await eventually(() => !/running/i.test(inspect(doomed.agentId).Status ?? ""), "the Auto turn to end", 250);
+  const again = send(doomed.agentId, "Plan it again");
+  assert.equal(again.status, "completed");
+  assert.match(await notes(doomed.agentId), /no longer available\. Auto is starting a new one with a handoff summary/);
+  answeredBy(logs(doomed.agentId), "fixture-planner", "Plan it again");
+  console.log("PASS: a delegate deleted mid-turn ended the Auto turn, and the next message started a new delegate");
 
   setRouting({ tiers: [{ id: "only", name: "Only", entries: [{ id: "x", provider: "fixture-broken", model: "fixture" }] }], defaultTierId: "only" });
   const unstartable = run("Write a summary", ["--no-wait"]);

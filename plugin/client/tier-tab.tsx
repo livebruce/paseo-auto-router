@@ -1,0 +1,283 @@
+import { useEffect, useState } from "react";
+import { Switch, Text, View } from "react-native";
+import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { describeEntry, modelChoices, modelOf, providerLabel, providerProblem, quotaState, thinkingChoices, thresholdOf } from "../shared/catalog";
+import { defaultTier, parseKeywords } from "../shared/routing";
+import { AUTO_THINKING_FALLBACK } from "../shared/controls";
+import { DEFAULT_DESCRIPTIONS, isRiskyPattern, MAX_ENTRIES, type Entry, type Tier } from "../shared/settings";
+import { Button, Buttons, move, THRESHOLDS, tierProblem, type SharedProps } from "./parts";
+import { ModelPicker } from "./model-picker";
+
+export interface TierTabProps extends SharedProps {
+  tier: Tier;
+  index: number;
+  patternOpen: boolean;
+  onTogglePattern(): void;
+  onRemoved(): void;
+}
+
+export function TierTab(props: TierTabProps) {
+  const { tier, index, values, errors, theme, providers, patternOpen, onTogglePattern, change, changeTier, moveTier, onRemoved } = props;
+  const [picking, setPicking] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  useEffect(() => {
+    if (!confirmRemove) return;
+    const done = setTimeout(() => setConfirmRemove(false), 6000);
+    return () => clearTimeout(done);
+  }, [confirmRemove]);
+  const isDefault = tier.id === values.defaultTierId;
+  const id = `auto-router-tier-${index}`;
+  const path = `tiers.${index}`;
+  const warning = tierProblem(tier, values, providers, props.usage);
+
+  return (
+    <>
+      <SettingsSection
+        title={isDefault ? `${tier.name} · default` : tier.name}
+        info={isDefault ? "Chats that match no other tier come here." : "Tiers are checked top to bottom (left to right here). The first whose keywords match wins."}
+        testID={id}
+      >
+        <SettingsCard>
+          <SettingsInput
+            label="Name"
+            initialValue={tier.name}
+            onChangeText={(name) => changeTier(tier.id, () => ({ name }), true)}
+            error={errors.get(`${path}.name`)}
+            testID={`${id}-name`}
+          />
+          {isDefault ? (
+            <SettingsRow label="Keywords" hint="Catches everything else." testID={`${id}-keywords`} />
+          ) : (
+            <SettingsInput
+              label="Keywords"
+              hint="Separate with commas. Each matches as a whole word or phrase, in any case. Text in code blocks and `inline code` is ignored."
+              placeholder="plan, review, architecture"
+              initialValue={tier.keywords.join(", ")}
+              onChangeText={(value) => changeTier(tier.id, () => ({ keywords: parseKeywords(value) }), true)}
+              error={errors.get(`${path}.keywords`)}
+              testID={`${id}-keywords`}
+            />
+          )}
+          {values.classifier.mode === "model" ? (
+            <SettingsInput
+              label="Description"
+              hint="What this tier is for. Only the classifier model reads it."
+              placeholder={DEFAULT_DESCRIPTIONS[tier.id] ?? "Bug fixes in the payment service"}
+              initialValue={tier.description}
+              onChangeText={(description) => changeTier(tier.id, () => ({ description }), true)}
+              error={errors.get(`${path}.description`)}
+              testID={`${id}-description`}
+            />
+          ) : null}
+          {!isDefault ? (
+            <SettingsAction
+              label="Pattern"
+              hint="Advanced: a case-insensitive regular expression, checked after the keywords on the typed text."
+              actionLabel={patternOpen ? "Hide" : "Show"}
+              onPress={onTogglePattern}
+              testID={`${id}-pattern-toggle`}
+            />
+          ) : null}
+          {!isDefault && patternOpen ? (
+            <SettingsInput
+              label="Regular expression"
+              placeholder={"\\b(plan|review)\\b"}
+              initialValue={tier.pattern}
+              hint={
+                tier.pattern && isRiskyPattern(tier.pattern)
+                  ? "This pattern repeats a repeated group, which can take very long on some messages, so Auto skips it. Simplify it, for example (ab)+ instead of (a+)+."
+                  : "Runs on the daemon with a 50 ms limit per message. A pattern that takes longer counts as no match, and the chat says so."
+              }
+              onChangeText={(pattern) => changeTier(tier.id, () => ({ pattern }), true)}
+              error={errors.get(`${path}.pattern`)}
+              testID={`${id}-pattern`}
+            />
+          ) : null}
+          <SettingsSelect
+            label="Pick"
+            hint={
+              tier.pick === "headroom"
+                ? "Each new chat goes to the model whose provider has the most usage headroom. Models with unknown usage come after those with known room."
+                : "Each new chat goes to the first model that can start."
+            }
+            value={tier.pick}
+            options={[
+              { label: "In order", value: "order" },
+              { label: "Most usage headroom", value: "headroom" },
+            ]}
+            onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
+            testID={`${id}-pick`}
+          />
+          <SettingsRow label="Tier" hint={warning ? undefined : "Order decides which tier matches first."} error={warning}>
+            <Buttons>
+              <Button label="Move left" theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`${id}-left`} />
+              <Button label="Move right" theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`${id}-right`} />
+              <Button
+                label={confirmRemove ? `Remove ${tier.name} and its ${tier.entries.length} model${tier.entries.length === 1 ? "" : "s"}?` : "Remove tier"}
+                tone="danger"
+                theme={theme}
+                disabled={isDefault || values.tiers.length === 1}
+                onPress={() => {
+                  if (!confirmRemove && tier.entries.length > 0) {
+                    setConfirmRemove(true);
+                    return;
+                  }
+                  onRemoved();
+                  change((current) => ({ ...current, tiers: current.tiers.filter((candidate) => candidate.id !== tier.id) }));
+                }}
+                testID={`${id}-remove`}
+              />
+            </Buttons>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title={`Models · ${tier.entries.length} of ${MAX_ENTRIES}`}
+        info={tier.pick === "headroom" ? "The order is used for ties and for models with unknown usage." : "Tried top to bottom. Later models are fallbacks when earlier ones cannot start, cannot read an image, or are over their usage limit."}
+        testID={`${id}-models`}
+      >
+        <SettingsCard>
+          {tier.entries.length === 0 ? (
+            <SettingsRow label="No models yet" hint={isDefault ? "Add a model so chats have somewhere to go." : `Matching chats go to ${defaultTier(values).name} until you add one.`} />
+          ) : null}
+          {tier.entries.map((entry, entryIndex) => (
+            <ModelRow
+              key={entry.id}
+              {...props}
+              entry={entry}
+              entryIndex={entryIndex}
+              editing={editing === entry.id}
+              onToggleEdit={() => setEditing((current) => (current === entry.id ? null : entry.id))}
+            />
+          ))}
+          <SettingsAction
+            label="Add models"
+            hint={tier.entries.length >= MAX_ENTRIES ? `A tier holds up to ${MAX_ENTRIES} models.` : "Tick several at once from your enabled providers."}
+            actionLabel="Add models"
+            disabled={!providers}
+            onPress={() => setPicking(true)}
+            testID={`${id}-add-models`}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <ModelPicker open={picking} onClose={() => setPicking(false)} tier={tier} theme={theme} providers={providers} changeTier={changeTier} />
+    </>
+  );
+}
+
+function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, usage, changeTier, changeEntry, editing, onToggleEdit, compact }: TierTabProps & {
+  entry: Entry;
+  entryIndex: number;
+  editing: boolean;
+  onToggleEdit(): void;
+}) {
+  const id = `auto-router-tier-${index}-entry-${entryIndex}`;
+  const provider = providers?.get(entry.provider);
+  const problem = providerProblem(providers, entry.provider);
+  const quota = quotaState(usage, entry.provider, thresholdOf(entry, values.quotaThreshold));
+  const { models } = modelChoices(provider);
+  const modelOptions = [{ label: "Provider default", value: "" }, ...models.map((model) => ({ label: model.label ?? model.id, value: model.id }))];
+  if (entry.model && !models.some((model) => model.id === entry.model)) {
+    modelOptions.push({ label: `${modelOf(provider, entry.model)?.label ?? entry.model} (not in your list)`, value: entry.model });
+  }
+  const thinking = thinkingChoices(provider, entry.model);
+  const facts = [
+    [quota.summary, quota.age].filter(Boolean).join(", ") + (quota.level === "over" ? " · over the limit" : ""),
+    entry.readsImages ? null : "no images",
+    entry.enabled ? null : "off",
+  ].filter(Boolean);
+  const last = tier.entries.length - 1;
+  const position = entryIndex === 0 ? "Main" : String(entryIndex + 1);
+  const name = describeEntry(entry, providers);
+  const order = (
+    <>
+      <Button label="↑" a11y={`Move ${name} up`} theme={theme} disabled={entryIndex === 0} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, -1) }))} testID={`${id}-up`} />
+      <Button label="↓" a11y={`Move ${name} down`} theme={theme} disabled={entryIndex === last} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, 1) }))} testID={`${id}-down`} />
+      <Button
+        label="Remove"
+        a11y={`Remove ${name}`}
+        tone="danger"
+        theme={theme}
+        onPress={() => changeTier(tier.id, (current) => ({ entries: current.entries.filter((candidate) => candidate.id !== entry.id) }))}
+        testID={`${id}-remove`}
+      />
+    </>
+  );
+
+  return (
+    <>
+      <SettingsRow
+        label={`${position} · ${describeEntry(entry, providers)}`}
+        hint={problem ? undefined : facts.join(" · ")}
+        error={problem ? `${providerLabel(providers, entry.provider)}: ${problem}. Auto will skip this model.` : null}
+        testID={id}
+      >
+        <Buttons>
+          {quota.level === "over" && !problem ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12, alignSelf: "center" }}>over limit</Text> : null}
+          <Switch
+            value={entry.enabled}
+            onValueChange={(enabled) => changeEntry(tier.id, entry.id, { enabled })}
+            accessibilityLabel={`Use ${describeEntry(entry, providers)}`}
+            testID={`${id}-enabled`}
+            trackColor={{ true: theme.colors.statusSuccess, false: theme.colors.border }}
+            thumbColor="#ffffff"
+            // react-native-web colours the "on" thumb separately.
+            {...({ activeThumbColor: "#ffffff" } as object)}
+          />
+          <Button label={editing ? "Done" : "Edit"} a11y={editing ? `Done editing ${name}` : `Edit ${name}`} theme={theme} onPress={onToggleEdit} testID={`${id}-edit`} />
+          {compact ? null : order}
+        </Buttons>
+      </SettingsRow>
+      {editing ? (
+        <View style={{ paddingLeft: compact ? 0 : 16 }}>
+          {compact ? (
+            <SettingsRow label="Order">
+              <Buttons>{order}</Buttons>
+            </SettingsRow>
+          ) : null}
+          <SettingsSelect
+            label="Model"
+            value={entry.model}
+            options={modelOptions}
+            onValueChange={(value) => changeEntry(tier.id, entry.id, { model: value, thinking: "" })}
+            testID={`${id}-model`}
+          />
+          {thinking.length > 0 ? (
+            <SettingsSelect
+              label="Thinking"
+              hint="Default uses Medium, or the nearest lower level this model has. A chat's own Thinking control overrides it."
+              value={entry.thinking}
+              options={[{ label: `Default (${thinkingLabel(thinking, AUTO_THINKING_FALLBACK)})`, value: "" }, ...thinking.map((option) => ({ label: option.label ?? option.id, value: option.id }))]}
+              onValueChange={(value) => changeEntry(tier.id, entry.id, { thinking: value })}
+              testID={`${id}-thinking`}
+            />
+          ) : null}
+          <SettingsSwitch
+            label="Can read images"
+            hint={entry.readsImages ? undefined : "Skipped for messages with images."}
+            value={entry.readsImages}
+            onValueChange={(readsImages) => changeEntry(tier.id, entry.id, { readsImages })}
+            testID={`${id}-images`}
+          />
+          <SettingsSelect
+            label="Skip when usage is above"
+            value={entry.quotaThreshold === null ? "" : String(entry.quotaThreshold)}
+            options={[
+              { label: `Routing setting (${values.quotaThreshold === 100 ? "never skip" : `${values.quotaThreshold}%`})`, value: "" },
+              ...THRESHOLDS.map((value) => ({ label: value === 100 ? "Never skip" : `${value}%`, value: String(value) })),
+            ]}
+            onValueChange={(value) => changeEntry(tier.id, entry.id, { quotaThreshold: value === "" ? null : Number(value) })}
+            testID={`${id}-quota`}
+          />
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+/** The model's name for a thinking level, e.g. "Medium". */
+function thinkingLabel(options: ReadonlyArray<{ id: string; label?: string }>, id: string): string {
+  return options.find((option) => option.id === id)?.label ?? id.charAt(0).toUpperCase() + id.slice(1);
+}

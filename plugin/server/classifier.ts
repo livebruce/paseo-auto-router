@@ -4,24 +4,30 @@
  * thinking level, sees only the typed text, and has a hard deadline. Any failure leaves the chat
  * on the default tier, and the reason says so.
  *
- * Starting a provider session takes several seconds (about 6.5 s for Claude Code), while a question
- * to a running one takes 1-3 s. So one helper per model is kept warm and reused, one question at a
- * time, and replaced after a number of questions so it never holds a long history of first messages.
+ * Each question gets a helper of its own, which is archived after its one answer, so no chat's
+ * message is ever in the context of another chat's question. A provider session's first answer
+ * takes several seconds (7.5 s measured for Claude Haiku), even when the agent was created earlier,
+ * while a later one takes about a second. So one helper is started ahead of the next question and
+ * answers a fixed warm-up prompt, which carries no user text; the question is then its second turn.
  */
+import { homedir } from "node:os";
 import { modelOf, providerMap, providerProblem, type ProviderInfo, type ProviderMap } from "../shared/catalog";
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
-import { homedir } from "node:os";
 import type { PaseoApi } from "./types";
 
 export const CLASSIFIER_TIMEOUT_MS = 8_000;
 export const CLASSIFIER_TEXT_LIMIT = 2_000;
 export const CLASSIFIER_LABEL = "auto-router.classifier";
-/** A helper answers this many questions, then a fresh one takes over. */
-export const HELPER_USES = 20;
-const HELPER_MAX_AGE_MS = 30 * 60_000;
-const WARM_TIMEOUT_MS = 30_000;
+/**
+ * The deadline when no started helper was waiting, such as for the first chat after the daemon
+ * starts: the helper's start counts against it, so it is longer than an answer needs.
+ */
+export const CLASSIFIER_COLD_TIMEOUT_MS = 15_000;
 const LOADING_POLL_MS = 500;
+/** The warm-up a waiting helper answers before its real question. It contains nothing from any chat. */
+export const WARM_PROMPT = "Reply with only the word ready.";
+const WARM_TIMEOUT_MS = 30_000;
 
 /** Tiers the classifier may answer with: those with a model that is switched on. */
 export function classifierTiers(values: RoutingValues): Tier[] {
@@ -82,16 +88,22 @@ const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 type Handle = Awaited<ReturnType<PaseoApi["agents"]["create"]>>;
 type RunResult = Awaited<ReturnType<Handle["run"]>>;
 
+/** Routing questions and the settings screen's Try it each have their own helpers. */
+export type Purpose = "route" | "try";
+
 interface Helper {
   key: string;
   handle: Promise<Handle>;
-  uses: number;
-  bornAt: number;
-  /** Questions run one at a time; each waits for the one before. */
-  queue: Promise<unknown>;
+  /** Settles once the helper can take its question: created, and warmed up if it waits ahead. */
+  ready: Promise<Handle>;
+  /** Set once `ready` succeeded for a warmed helper, so its question gets the short deadline. */
+  started: boolean;
   retired: boolean;
 }
-const helpers = new Map<string, Helper>();
+/** Started helpers waiting for their one question, at most one per purpose. */
+const spares = new Map<Purpose, Helper>();
+/** Every helper not yet archived, including those answering. */
+const live = new Set<Helper>();
 
 interface Target {
   target: string;
@@ -103,7 +115,7 @@ interface Target {
 function targetOf(values: RoutingValues, providers: ProviderMap | null): Target | string {
   const { provider, model } = values.classifier;
   const problem = providerProblem(providers, provider);
-  if (problem) return `${provider} is ${problem}`;
+  if (problem) return `${provider}: ${problem}`;
   const info = providers?.get(provider);
   // Without the provider's modes the helper could not start in Plan mode, so wait for them.
   if (!info || info.status === "loading") return `${provider} is still loading`;
@@ -126,17 +138,14 @@ function targetOf(values: RoutingValues, providers: ProviderMap | null): Target 
 function retire(helper: Helper) {
   if (helper.retired) return;
   helper.retired = true;
-  if (helpers.get(helper.key) === helper) helpers.delete(helper.key);
+  live.delete(helper);
+  for (const [purpose, spare] of spares) if (spare === helper) spares.delete(purpose);
   // Archiving also stops a helper that is still answering.
   void helper.handle.then((handle) => handle.archive()).catch(() => undefined);
 }
 
-function helperFor(api: PaseoApi, target: Target): Helper {
-  const current = helpers.get(target.key);
-  if (current && !current.retired && current.uses < HELPER_USES && Date.now() - current.bornAt < HELPER_MAX_AGE_MS) return current;
-  if (current) retire(current);
-  // A changed model or setting starts a new helper; the old ones are no longer needed.
-  for (const other of [...helpers.values()]) retire(other);
+/** Starts a helper. A warmed one answers the warm-up first, so its real question is quick. */
+function start(api: PaseoApi, target: Target, warm: boolean): Helper {
   const handle = api.agents.create({
     cwd: homedir(),
     background: true,
@@ -144,45 +153,71 @@ function helperFor(api: PaseoApi, target: Target): Helper {
     labels: { [CLASSIFIER_LABEL]: "1" },
     config: target.config,
   });
-  const helper: Helper = { key: target.key, handle, uses: 0, bornAt: Date.now(), queue: Promise.resolve(), retired: false };
-  handle.catch(() => retire(helper));
-  helpers.set(target.key, helper);
+  const ready = warm
+    ? handle.then(async (created) => {
+        const result = await created.run(WARM_PROMPT, { timeoutMs: WARM_TIMEOUT_MS });
+        if (result.status !== "idle") throw new Error(`warm-up ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`);
+        return created;
+      })
+    : handle;
+  const helper: Helper = { key: target.key, handle, ready, started: false, retired: false };
+  live.add(helper);
+  ready.then(
+    () => {
+      helper.started = warm;
+    },
+    () => retire(helper),
+  );
   return helper;
 }
 
-/** Asks the helper one question after any before it. A question that times out or fails retires it. */
-function ask(helper: Helper, prompt: string, timeoutMs: number): Promise<RunResult | "timeout"> {
-  helper.uses += 1;
+/** Keeps one started helper waiting for this purpose's next question. A changed model replaces it. */
+function replenish(api: PaseoApi, target: Target, purpose: Purpose) {
+  const spare = spares.get(purpose);
+  if (spare && !spare.retired && spare.key === target.key) return;
+  if (spare) retire(spare);
+  spares.set(purpose, start(api, target, true));
+}
+
+/** The waiting helper when it fits, else a new one; either way it answers one question only. */
+function take(api: PaseoApi, target: Target, purpose: Purpose): Helper {
+  const spare = spares.get(purpose);
+  spares.delete(purpose);
+  // A routing helper for another model is no longer needed; Try it never touches routing's.
+  if (spare && (spare.retired || spare.key !== target.key)) retire(spare);
+  const helper = spare && !spare.retired && spare.key === target.key ? spare : start(api, target, false);
+  if (purpose === "route") replenish(api, target, purpose);
+  return helper;
+}
+
+/** Asks one question with a deadline, then archives the helper whatever the outcome. */
+async function ask(helper: Helper, prompt: string, timeoutMs: number): Promise<RunResult | "timeout"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"timeout">((done) => {
     timer = setTimeout(() => done("timeout"), timeoutMs);
   });
-  const turn = helper.queue.then(async () => (await helper.handle).run(prompt, { timeoutMs }));
-  helper.queue = turn.catch(() => undefined);
-  return Promise.race([turn, deadline])
-    .then((result) => {
-      if (result === "timeout" || result.status !== "idle") retire(helper);
-      if (helper.uses >= HELPER_USES) retire(helper);
-      return result;
-    })
-    .catch((error: unknown) => {
-      retire(helper);
-      throw error;
-    })
-    .finally(() => clearTimeout(timer));
+  try {
+    return await Promise.race([helper.ready.then((handle) => handle.run(prompt, { timeoutMs })), deadline]);
+  } finally {
+    clearTimeout(timer);
+    retire(helper);
+  }
 }
 
 /**
- * Starts the helper ahead of the first chat that needs it. Does nothing with keywords only.
- * Returns false while the classifier's provider is still loading, so the caller can try again.
+ * Starts the routing helper ahead of the first chat that needs it, with the warm-up prompt: one
+ * tiny request on the classifier's provider. Returns false while the classifier's provider is still loading, so the
+ * caller can try again.
  */
 export function warmClassifier(api: PaseoApi, values: RoutingValues, providers: ProviderMap | null): boolean {
-  if (values.classifier.mode !== "model") return true;
+  if (values.classifier.mode !== "model") {
+    const spare = spares.get("route");
+    if (spare) retire(spare);
+    return true;
+  }
   const target = targetOf(values, providers);
   if (typeof target === "string") return !target.endsWith("still loading");
-  const helper = helpers.get(target.key);
-  if (helper && !helper.retired) return true;
-  void ask(helperFor(api, target), "Reply with only the word ready.", WARM_TIMEOUT_MS).catch(() => undefined);
+  replenish(api, target, "route");
   return true;
 }
 
@@ -192,7 +227,7 @@ export function warmClassifier(api: PaseoApi, values: RoutingValues, providers: 
  */
 export async function sweepClassifiers(api: PaseoApi): Promise<void> {
   const owned = new Set<string>();
-  for (const helper of helpers.values()) {
+  for (const helper of [...live]) {
     const handle = await helper.handle.catch(() => null);
     const id = handle?.id;
     if (id) owned.add(id);
@@ -211,7 +246,7 @@ export async function sweepClassifiers(api: PaseoApi): Promise<void> {
 
 /** Archives every helper, when the plugin stops. */
 export function closeClassifiers(): void {
-  for (const helper of [...helpers.values()]) retire(helper);
+  for (const helper of [...live]) retire(helper);
 }
 
 export async function classify(input: {
@@ -219,30 +254,37 @@ export async function classify(input: {
   values: RoutingValues;
   providers: ProviderMap | null;
   text: string;
+  purpose?: Purpose;
   timeoutMs?: number;
+  coldTimeoutMs?: number;
 }): Promise<Verdict> {
   const { api, values, providers, text } = input;
   const started = Date.now();
   const fail = (why: string): Verdict => ({ tier: null, reason: `classifier ${why}, so it used the default tier`, ms: Date.now() - started });
   const tiers = classifierTiers(values);
   if (tiers.length < 2) return fail("has only one tier to choose");
-  const timeoutMs = input.timeoutMs ?? CLASSIFIER_TIMEOUT_MS;
   let target = targetOf(values, providers);
   // Right after the daemon starts, the provider may still be loading; wait for it within the deadline.
-  while (typeof target === "string" && target.endsWith("still loading") && Date.now() - started < timeoutMs - LOADING_POLL_MS) {
+  const loadingLimit = input.coldTimeoutMs ?? CLASSIFIER_COLD_TIMEOUT_MS;
+  while (typeof target === "string" && target.endsWith("still loading") && Date.now() - started < loadingLimit - LOADING_POLL_MS) {
     await new Promise((done) => setTimeout(done, LOADING_POLL_MS));
     const snapshot = await api.providers.snapshot().catch(() => null);
     target = targetOf(values, snapshot ? providerMap(snapshot.entries as ProviderInfo[]) : null);
   }
   if (typeof target === "string") return fail(target);
+  const helper = take(api, target, input.purpose ?? "route");
+  // A helper still starting gets the longer deadline, since its start counts against it.
+  const cold = !helper.started;
+  const timeoutMs = cold ? (input.coldTimeoutMs ?? CLASSIFIER_COLD_TIMEOUT_MS) : (input.timeoutMs ?? CLASSIFIER_TIMEOUT_MS);
+  const starting = cold ? " while it started" : "";
   try {
-    const result = await ask(helperFor(api, target), classifierPrompt(values, text), Math.max(1, timeoutMs - (Date.now() - started)));
-    if (result === "timeout") return fail(`${target.target} took longer than ${seconds(timeoutMs)}`);
+    const result = await ask(helper, classifierPrompt(values, text), Math.max(1, timeoutMs - (Date.now() - started)));
+    if (result === "timeout") return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`);
     if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`);
     const tier = parseVerdict(result.lastMessage ?? "", tiers);
     if (!tier) return fail(`${target.target} gave no tier name`);
     const ms = Date.now() - started;
-    return { tier, reason: `classified by ${target.target} in ${seconds(ms)}`, ms };
+    return { tier, reason: `classified by ${target.target} in ${seconds(ms)}${starting}`, ms };
   } catch (error) {
     return fail(`${target.target} failed: ${error instanceof Error ? error.message : String(error)}`);
   }

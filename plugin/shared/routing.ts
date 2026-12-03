@@ -80,35 +80,80 @@ export function parseKeywords(text: string): string[] {
  */
 export const PATTERN_TEXT_LIMIT = 4_000;
 
+/**
+ * Runs a tier's pattern on a message: true or false, or null when it could not tell in time.
+ * Some patterns take minutes on some text (`(a|a)*$`, or even `\w*\w*!` on a long line), and no
+ * check of the pattern can rule that out, so patterns run only through a tester with a time limit.
+ * The daemon sets one (see `server/pattern.ts`). Without one, patterns are not run here and the
+ * match says which tiers were left unchecked, so the settings screen can ask the daemon.
+ */
+export type PatternTester = (pattern: string, text: string) => boolean | null;
+let patternTester: PatternTester | null = null;
+
+export function setPatternTester(tester: PatternTester | null): void {
+  patternTester = tester;
+}
+
+const FENCED_CODE = /(^|\n)[ \t]*(```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
+const INLINE_CODE = /`[^`\n]*`/g;
+
+/**
+ * The part of a message that keywords and patterns read: the typed words, without fenced code
+ * blocks or inline code, so a pasted log that says "format" or "debug" does not pick the tier.
+ */
+export function routingText(text: string): string {
+  return text.replace(FENCED_CODE, "$1").replace(INLINE_CODE, " ");
+}
+
+type TierMatch = { reason: string } | { unchecked: "slow" | "not run" } | null;
+
 /** Why a tier matches `text`, or null when it does not. The default tier matches nothing itself. */
-function tierMatch(values: RoutingValues, tier: Tier, text: string): string | null {
+function tierMatch(values: RoutingValues, tier: Tier, text: string): TierMatch {
   if (tier.id === values.defaultTierId) return null;
   const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
-  if (keyword) return `matched “${keyword}”`;
-  if (tier.pattern && !isRiskyPattern(tier.pattern) && new RegExp(tier.pattern, "i").test(text.slice(0, PATTERN_TEXT_LIMIT))) return "matched its pattern";
-  return null;
+  if (keyword) return { reason: `matched “${keyword}”` };
+  if (!tier.pattern || isRiskyPattern(tier.pattern)) return null;
+  if (!patternTester) return { unchecked: "not run" };
+  const result = patternTester(tier.pattern, text.slice(0, PATTERN_TEXT_LIMIT));
+  if (result === null) return { unchecked: "slow" };
+  return result ? { reason: "matched its pattern" } : null;
 }
 
 /** The reason a message that matched no tier's keywords or pattern goes to the default tier. */
 export const NO_MATCH_REASON = "no keywords matched";
 
-/**
- * The first tier in display order whose keywords or pattern match; otherwise the default tier.
- * `alsoMatched` names later tiers that matched too, so the user can see a close call.
- */
-export function matchTier(values: RoutingValues, text: string): { tier: Tier; reason: string; alsoMatched: Tier[] } {
-  const matched = values.tiers.flatMap((tier) => {
-    const reason = tierMatch(values, tier, text);
-    return reason ? [{ tier, reason }] : [];
-  });
+export interface TierChoice {
+  tier: Tier;
+  reason: string;
+  /** Later tiers that matched too, so the user can see a close call. */
+  alsoMatched: Tier[];
+  /** Tiers whose pattern ran out of time, which count as not matching. */
+  slow: Tier[];
+  /** Tiers whose pattern was not run because no tester is set; only the daemon can say. */
+  unchecked: Tier[];
+}
+
+/** The first tier in display order whose keywords or pattern match; otherwise the default tier. */
+export function matchTier(values: RoutingValues, text: string): TierChoice {
+  const prose = routingText(text);
+  const matched: Array<{ tier: Tier; reason: string }> = [];
+  const slow: Tier[] = [];
+  const unchecked: Tier[] = [];
+  for (const tier of values.tiers) {
+    const result = tierMatch(values, tier, prose);
+    if (!result) continue;
+    if ("reason" in result) matched.push({ tier, reason: result.reason });
+    else (result.unchecked === "slow" ? slow : unchecked).push(tier);
+  }
   const [first, ...rest] = matched;
-  if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier) };
-  return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [] };
+  if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
+  return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [], slow, unchecked };
 }
 
 /** True when a tier's keywords or pattern match `text`. */
 export function tierMatches(values: RoutingValues, tier: Tier, text: string): boolean {
-  return tierMatch(values, tier, text) !== null;
+  const result = tierMatch(values, tier, routingText(text));
+  return result !== null && "reason" in result;
 }
 
 function candidateOf(entry: Entry, tier: Tier, options: PlanOptions): Candidate {
@@ -199,11 +244,19 @@ function byHeadroom(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; ti
 
 /** Routes the first message of a chat: picks a tier, then orders that tier's entries. */
 export function planRoute(values: RoutingValues, text: string, options: PlanOptions): RoutePlan {
-  const matched = matchTier(values, text);
+  return planMatched(values, matchTier(values, text), options);
+}
+
+/** Orders the entries of a tier already chosen by `matchTier`, here or on the daemon. */
+export function planMatched(values: RoutingValues, matched: Omit<TierChoice, "unchecked">, options: PlanOptions): RoutePlan {
   const plan = planTier(values, matched.tier, matched.reason, options);
   if (matched.alsoMatched.length) {
     const names = matched.alsoMatched.map((tier) => tier.name).join(", ");
     plan.notes.unshift(`Also matched ${names}; /reroute ${matched.alsoMatched[0]!.name.toLowerCase()} moves the chat there.`);
+  }
+  if (matched.slow.length) {
+    const names = matched.slow.map((tier) => tier.name).join(", ");
+    plan.notes.push(`The pattern for ${names} took too long on this message, so it did not count. Simplify it in Settings → Plugins → Auto router.`);
   }
   return plan;
 }
