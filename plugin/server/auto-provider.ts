@@ -414,7 +414,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           const [refreshed, providers, values] = await Promise.all([api.agents.ref(binding.delegateId).refresh(), knownProviders(api), deps.readSettings()]);
           const agent = refreshed?.agent;
           if (!agent || session.controlsChosen) return;
-          const modes = providerModesOf(providers?.get(providerOf(binding.target)));
+          const provider = providerOf(binding.target);
+          const modes = providerModesOf(provider, providers?.get(provider));
           const options = (agent.options ?? {}) as Record<string, unknown>;
           const tier = options.service_tier;
           session.controls = {
@@ -449,7 +450,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       /** What a delegate starts with: the chat's controls translated for this provider and model. */
       function delegateConfig(session: Session, candidate: Candidate, provider: string, providers: ProviderMap | null) {
         const info = providers?.get(candidate.provider);
-        const modes = providerModesOf(info);
+        const modes = providerModesOf(candidate.provider, info);
         const mode = translateMode(session.controls.mode, modes);
         const model = info ? modelOf(info, modelIdOf(provider)) : undefined;
         const offered = model ? (model.thinkingOptions ?? []).map((option) => option.id) : null;
@@ -677,7 +678,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               patch.hinted = hint.hinted;
             }
             // A permission change reaches the running model with the next message.
-            const mode = session.controlsChosen ? translateMode(session.controls.mode, providerModesOf(providers?.get(provider))).modeId : undefined;
+            const mode = session.controlsChosen ? translateMode(session.controls.mode, providerModesOf(provider, providers?.get(provider))).modeId : undefined;
             const sessionMode = mode && mode !== refreshed.agent.currentModeId ? mode : undefined;
             const staleTurnId = (refreshed.agent as { activeTurn?: { turnId?: string } | null }).activeTurn?.turnId;
             return {
@@ -1013,7 +1014,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const [providers, values] = await Promise.all([knownProviders(api), deps.readSettings()]);
         const provider = providerOf(binding.target);
         const info = providers?.get(provider);
-        const modes = providerModesOf(info);
+        const modes = providerModesOf(provider, info);
         const optionsOf = (controls: Controls) => ({ ...translateMode(controls.mode, modes).options, ...speedOptions(controls.speed, modes) });
         const was = optionsOf(before) as Record<string, unknown>;
         const patch = Object.fromEntries(Object.entries(optionsOf(next)).filter(([key, value]) => was[key] !== value));
