@@ -45,8 +45,12 @@ export function controlsFrom(source: { mode?: unknown; thinking?: unknown; speed
   };
 }
 
-export function providerModesOf(info: Pick<ProviderInfo, "modes" | "defaultModeId"> | undefined): ProviderModes {
-  return { modes: info?.modes?.map((mode) => mode.id) ?? [], defaultModeId: info?.defaultModeId ?? null };
+export function providerModesOf(providerId: string, info: Pick<ProviderInfo, "modes" | "defaultModeId"> | undefined): ProviderModes {
+  return {
+    providerId,
+    modes: info?.modes?.map((mode) => mode.id) ?? [],
+    defaultModeId: info?.defaultModeId ?? null,
+  };
 }
 
 /** The model part of `provider/model`; empty for a bare provider. */

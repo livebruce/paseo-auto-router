@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { modelOf, providerMap, providerProblem, type ProviderInfo, type ProviderMap } from "../shared/catalog";
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
+import { describeError, providerModesOf } from "./convert";
 import type { PaseoApi } from "./types";
 
 export const CLASSIFIER_TIMEOUT_MS = 8_000;
@@ -126,7 +127,12 @@ function targetOf(values: RoutingValues, providers: ProviderMap | null): Target 
   const target = `${provider}/${modelId}`;
   const thinking = lowestThinking((known?.thinkingOptions ?? []).map((option) => option.id));
   // Plan mode keeps the helper from running tools if it tries.
-  const plan = translateMode("plan", { modes: info?.modes?.map((mode) => mode.id) ?? [], defaultModeId: info?.defaultModeId ?? null });
+  let plan: ReturnType<typeof translateMode>;
+  try {
+    plan = translateMode("plan", providerModesOf(provider, info));
+  } catch (error) {
+    return `${target}: ${describeError(error)}`;
+  }
   const config = {
     provider: target,
     ...(plan.modeId ? { modeId: plan.modeId } : {}),

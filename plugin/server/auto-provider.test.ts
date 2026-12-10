@@ -111,6 +111,15 @@ const PROVIDERS = [
     defaultModeId: "auto",
     models: [{ id: "gpt", isDefault: true, thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }] }],
   },
+  {
+    provider: "antigravity",
+    label: "Antigravity",
+    status: "ready",
+    enabled: true,
+    modes: [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }, { id: "full-access" }],
+    defaultModeId: "full-access",
+    models: [{ id: "gemini-4-neon", isDefault: true, thinkingOptions: [{ id: "medium" }] }],
+  },
 ];
 
 const VALUES = RoutingValuesSchema.parse({
@@ -333,6 +342,40 @@ describe("Auto provider", () => {
     await until(() => t.created[0]!.sent.length === 2);
     expect(t.created[0]!.sent[1]).toMatchObject({ text: "Also this", options: { activeTurnBehavior: "steer", messageId: "m2" } });
     expect(t.events.find((event) => event.type === "session.prompt_result" && event.clientMessageId === "m2")).toMatchObject({ result: { type: "steer", turnId: "m1" } });
+  });
+
+  it("reroutes to Antigravity and applies later permissions without sending Codex options", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.options).toEqual({ plan_mode: false, service_tier: "default" });
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+
+    await t.command("m2", "reroute", "antigravity/gemini-4-neon");
+    await until(() => t.created[1]?.sent.length === 1, "Antigravity reroute");
+    const delegate = t.created[1]!;
+    expect(delegate.config).toEqual({
+      provider: "antigravity/gemini-4-neon",
+      modeId: "default",
+      thinkingOptionId: "medium",
+    });
+    delegate.emit({ type: "turn_started", turnId: "t2" });
+    delegate.emit({ type: "turn_completed", turnId: "t2" });
+
+    await t.send({ type: "session.configure", sessionId: "s1", requestId: "cfg", changes: { mode: "accept-edits", providerOptions: { speed: "fast" } } });
+    await until(() => t.events.some((event) => event.type === "request.completed" && event.requestId === "cfg"));
+    expect(delegate.options).toEqual({});
+    expect(t.persisted()?.persistence.data).toMatchObject({
+      binding: { target: "antigravity/gemini-4-neon", delegateId: delegate.id },
+      controls: { mode: "accept-edits", speed: "fast" },
+    });
+
+    await t.prompt("m3", "Continue");
+    await until(() => delegate.sent.length === 2);
+    expect(delegate.sent[1]!.options).toMatchObject({ sessionMode: "accept-edits" });
+    expect(t.created).toHaveLength(2);
   });
 
   it("reroutes with a handoff, archives the old delegate, and forwards the new model's commands", async () => {

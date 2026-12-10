@@ -1,7 +1,7 @@
 /**
  * Auto's own composer controls (permissions, thinking, speed) and how each one translates onto the
- * provider a chat is routed to. Providers name their modes differently, so the translation is
- * chosen from the mode IDs a provider reports, not from its name.
+ * provider a chat is routed to. Known provider IDs select the translation. Custom providers can expose a
+ * compatible set of modes, and the catalog determines which translations are available.
  */
 
 export const AUTO_MODES = [
@@ -57,26 +57,32 @@ export const isSpeed = (value: unknown): value is Speed => SPEEDS.some((speed) =
 export const modeLabel = (mode: AutoMode) => AUTO_MODES.find((item) => item.id === mode)!.label;
 
 /** How a provider family names Auto's modes. Missing entries have no equivalent. */
-type Family = "claude" | "codex" | "opencode" | "generic";
+type Family = "claude" | "codex" | "opencode" | "antigravity" | "generic";
 const NATIVE: Record<Exclude<Family, "generic">, Partial<Record<AutoMode, string>>> = {
   claude: { ask: "default", "accept-edits": "acceptEdits", "auto-review": "auto", "full-access": "bypassPermissions", plan: "plan" },
   // Codex plans through a toggle on its default mode.
   codex: { ask: "auto", "auto-review": "auto-review", "full-access": "full-access", plan: "auto" },
+  antigravity: { ask: "default", "accept-edits": "accept-edits", "auto-review": "auto-review", "full-access": "full-access", plan: "plan" },
   // OpenCode has full access as an auto-accept toggle on Build.
   opencode: { ask: "build", "full-access": "build", plan: "plan" },
 };
 /** From most to least permissive. A missing mode falls to the next one down; Plan falls to Ask. */
 const SAFER: Record<AutoMode, AutoMode | null> = { "full-access": "auto-review", "auto-review": "accept-edits", "accept-edits": "ask", ask: null, plan: "ask" };
 
-export function familyOf(modeIds: readonly string[]): Family {
-  const has = (id: string) => modeIds.includes(id);
+function familyOf(provider: ProviderModes): Family {
+  const id = provider.providerId;
+  if (id === "claude" || id === "codex" || id === "opencode" || id === "antigravity") return id;
+  // Keep compatibility with custom providers that expose a built-in family's modes.
+  const has = (mode: string) => provider.modes.includes(mode);
   if (has("bypassPermissions") || has("acceptEdits")) return "claude";
-  if (has("full-access") || has("auto-review")) return "codex";
+  if (provider.defaultModeId === "auto" && has("auto-review") && has("full-access")) return "codex";
   if (has("build")) return "opencode";
   return "generic";
 }
 
 export interface ProviderModes {
+  /** The provider ID used in the routing target. */
+  providerId: string;
   /** Mode IDs the provider reports. Empty when unknown. */
   modes: readonly string[];
   defaultModeId?: string | null;
@@ -98,23 +104,32 @@ function nativeOf(family: Family, mode: AutoMode, provider: ProviderModes): stri
     if (mode === "ask") return provider.defaultModeId ?? undefined;
     return provider.modes.includes(mode) ? mode : null;
   }
+  // Paseo can default to unattended Full access on Antigravity. Always select an
+  // explicit approval-gated mode for Ask, even when the catalog is unavailable.
+  if (family === "antigravity" && mode === "ask") {
+    if (!provider.modes.length || provider.modes.includes("default")) return "default";
+    if (provider.modes.includes("plan")) return "plan";
+    throw new Error("Antigravity does not report an approval-gated mode for Ask");
+  }
   const id = NATIVE[family][mode];
   if (!id) return null;
   return provider.modes.includes(id) ? id : null;
 }
 
 export function translateMode(mode: AutoMode, provider: ProviderModes): ModeTranslation {
+  const family = familyOf(provider);
   // Without the provider's modes there is nothing to translate to; it keeps its own default.
-  if (provider.modes.length === 0) {
+  if (provider.modes.length === 0 && family !== "antigravity") {
     return mode === "ask"
       ? { options: {}, effective: "ask" }
       : { options: {}, effective: "ask", fallback: `the provider has not reported its modes yet, so ${modeLabel(mode)} could not be applied and it runs with its default` };
   }
-  const family = familyOf(provider.modes);
   let effective: AutoMode = mode;
   let modeId = nativeOf(family, effective, provider);
   while (modeId === null && SAFER[effective]) {
-    effective = SAFER[effective]!;
+    // Accept edits grants automatic write approval. Use Ask when Antigravity
+    // doesn't offer an equivalent to Auto-review.
+    effective = family === "antigravity" && effective === "auto-review" ? "ask" : SAFER[effective]!;
     modeId = nativeOf(family, effective, provider);
   }
   const options: Record<string, unknown> = {};
@@ -130,7 +145,7 @@ export function translateMode(mode: AutoMode, provider: ProviderModes): ModeTran
 
 /** The Auto mode closest to what a delegate already runs with, for chats routed before Auto had controls. */
 export function modeFromNative(modeId: string | null | undefined, options: Readonly<Record<string, unknown>>, provider: ProviderModes): AutoMode {
-  const family = familyOf(provider.modes);
+  const family = familyOf(provider);
   if (family === "codex" && options.plan_mode === true) return "plan";
   if (family === "opencode" && options.auto_accept === true && modeId === "build") return "full-access";
   if (family === "generic") return modeId && isMode(modeId) ? modeId : DEFAULT_MODE;
@@ -140,11 +155,12 @@ const INVERSE: Record<Exclude<Family, "generic">, Record<string, AutoMode>> = {
   claude: { default: "ask", acceptEdits: "accept-edits", auto: "auto-review", bypassPermissions: "full-access", plan: "plan" },
   codex: { auto: "ask", "auto-review": "auto-review", "full-access": "full-access" },
   opencode: { build: "ask", plan: "plan" },
+  antigravity: { default: "ask", "accept-edits": "accept-edits", "auto-review": "auto-review", "full-access": "full-access", plan: "plan" },
 };
 
 /** Codex calls its speeds service tiers. Other providers have no speed setting. */
 export function speedOptions(speed: Speed, provider: ProviderModes): Record<string, unknown> {
-  if (familyOf(provider.modes) !== "codex") return {};
+  if (!speedApplies(provider)) return {};
   return { service_tier: { normal: "default", flex: "flex", fast: "priority" }[speed] };
 }
 
@@ -197,7 +213,7 @@ export function nativeModeLabel(translation: ModeTranslation, modes: ReadonlyArr
 }
 
 /** True when Auto's Speed control changes anything on this provider. */
-export const speedApplies = (provider: ProviderModes) => familyOf(provider.modes) === "codex";
+export const speedApplies = (provider: ProviderModes) => provider.modes.length > 0 && familyOf(provider) === "codex";
 
 /** The lowest thinking level a model offers, for quick helper calls. Undefined when it has none. */
 export function lowestThinking(offered: readonly string[]): string | undefined {

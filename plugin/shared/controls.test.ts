@@ -1,10 +1,43 @@
 import { describe, expect, it } from "vitest";
 import { modeFromNative, nativeModeLabel, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
 
-const claude = { modes: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"], defaultModeId: "default" };
-const codex = { modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto" };
-const opencode = { modes: ["build", "plan"], defaultModeId: "build" };
-const other = { modes: ["normal", "plan"], defaultModeId: "normal" };
+const claude = { providerId: "claude", modes: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"], defaultModeId: "default" };
+const codex = { providerId: "codex", modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto" };
+const opencode = { providerId: "opencode", modes: ["build", "plan"], defaultModeId: "build" };
+const other = { providerId: "other", modes: ["normal", "plan"], defaultModeId: "normal" };
+
+const antigravity = { providerId: "antigravity", modes: ["default", "accept-edits", "plan", "full-access"], defaultModeId: "full-access" };
+
+describe("Antigravity controls", () => {
+  it.each([
+    ["ask", "default", "ask"],
+    ["accept-edits", "accept-edits", "accept-edits"],
+    ["auto-review", "default", "ask"],
+    ["full-access", "full-access", "full-access"],
+    ["plan", "plan", "plan"],
+  ] as const)("translates %s without Codex options", (requested, modeId, effective) => {
+    const translated = translateMode(requested, antigravity);
+    expect(translated).toMatchObject({ modeId, options: {}, effective });
+    expect(Boolean(translated.fallback)).toBe(requested !== effective);
+    expect(modeFromNative(modeId, { plan_mode: true }, antigravity)).toBe(effective);
+    expect(speedOptions("fast", antigravity)).toEqual({});
+  });
+
+  it("uses an approval-gated mode when a requested mode is missing", () => {
+    const modes = { ...antigravity, modes: ["default", "full-access"] };
+    expect(translateMode("accept-edits", modes)).toMatchObject({ modeId: "default", effective: "ask" });
+    expect(translateMode("plan", modes)).toMatchObject({ modeId: "default", effective: "ask" });
+    expect(translateMode("ask", { ...modes, modes: [] }).modeId).toBe("default");
+    expect(translateMode("ask", { ...modes, modes: ["plan", "full-access"] }).modeId).toBe("plan");
+    expect(() => translateMode("ask", { ...modes, modes: ["full-access"] })).toThrow(/approval-gated mode/);
+  });
+
+  it("does not infer Codex options from another provider's mode IDs", () => {
+    const provider = { providerId: "another-provider", modes: ["default", "auto-review", "full-access"], defaultModeId: "default" };
+    expect(translateMode("auto-review", provider)).toEqual({ modeId: "auto-review", options: {}, effective: "auto-review" });
+    expect(speedOptions("fast", provider)).toEqual({});
+  });
+});
 
 describe("translateMode", () => {
   it("maps every Auto mode onto Claude's own", () => {
@@ -43,8 +76,8 @@ describe("translateMode", () => {
 
 describe("translateMode with unknown modes", () => {
   it("keeps the provider's default and says why", () => {
-    expect(translateMode("ask", { modes: [] })).toEqual({ options: {}, effective: "ask" });
-    expect(translateMode("plan", { modes: [] }).fallback).toMatch(/has not reported its modes yet, so Plan could not be applied/);
+    expect(translateMode("ask", { providerId: "other", modes: [] })).toEqual({ options: {}, effective: "ask" });
+    expect(translateMode("plan", { providerId: "other", modes: [] }).fallback).toMatch(/has not reported its modes yet, so Plan could not be applied/);
   });
 });
 
@@ -106,6 +139,6 @@ describe("nativeModeLabel", () => {
     expect(nativeModeLabel(translateMode("plan", codex), modes)).toBe("“Default” with Plan mode on");
     expect(nativeModeLabel(translateMode("full-access", codex), modes)).toBe("“Full access”");
     expect(nativeModeLabel(translateMode("full-access", opencode), [{ id: "build" }])).toBe("“build” with Auto-accept on");
-    expect(nativeModeLabel(translateMode("ask", { modes: [] }), [])).toBe("");
+    expect(nativeModeLabel(translateMode("ask", { providerId: "other", modes: [] }), [])).toBe("");
   });
 });
