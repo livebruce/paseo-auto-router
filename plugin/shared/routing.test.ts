@@ -126,13 +126,13 @@ describe("quota", () => {
   ]);
 
   it("reports the fullest window and old readings", () => {
-    expect(quotaState(usage, "claude", 90, now)).toMatchObject({ level: "over", peak: { id: "5h" }, summary: "5-hour 95%" });
-    expect(quotaState(usage, "codex", 95, now)).toMatchObject({ level: "ok", summary: "5-hour 40% · weekly 85%", age: "from 3 h ago" });
-    expect(quotaState(usage, "gemini", 90, now)).toEqual({ level: "unknown", summary: "usage unknown" });
+    expect(quotaState(usage, entry("claude", ""), 90, { now })).toMatchObject({ level: "over", peak: { id: "5h" }, summary: "5-hour 95%" });
+    expect(quotaState(usage, entry("codex", ""), 95, { now })).toMatchObject({ level: "ok", summary: "5-hour 40% · weekly 85%", age: "from 3 h ago" });
+    expect(quotaState(usage, entry("gemini", ""), 90, { now })).toEqual({ level: "unknown", summary: "usage unknown" });
   });
 
   it("ignores windows that have already reset", () => {
-    expect(quotaState(usage, "claude", 90, Date.parse("2026-12-02T15:00:00Z")).level).toBe("unknown");
+    expect(quotaState(usage, entry("claude", ""), 90, { now: Date.parse("2026-12-02T15:00:00Z") }).level).toBe("unknown");
   });
 
   it("skips entries over their limit while another has room", () => {
@@ -152,6 +152,54 @@ describe("quota", () => {
     const plan = planRoute(tight, "Plan it", { hasImages: false, usage, now });
     expect(targets(plan)).toEqual(["codex/gpt", "claude/opus"]);
     expect(plan.notes[0]).toMatch(/most headroom/);
+  });
+});
+
+describe("Antigravity quota pools", () => {
+  const neon = entry("antigravity", "gemini-4-neon");
+  const opus = entry("antigravity", "claude-opus-5-5");
+  const tier = RoutingValuesSchema.parse({
+    tiers: [{ id: "split", name: "Split", pick: "headroom", entries: [neon, opus, entry("codex", "gpt")] }],
+    defaultTierId: "split",
+  });
+  const antigravityUsage = (gemini: number, thirdParty: number) => usageMap([
+    { providerId: "antigravity", windows: [
+      { id: "gemini-5h", label: "Gemini 5h", usedPct: gemini },
+      { id: "gemini-weekly", label: "Gemini weekly", usedPct: 2 },
+      { id: "3p-5h", label: "Claude and GPT 5h", usedPct: 0 },
+      { id: "3p-weekly", label: "Claude and GPT weekly", usedPct: thirdParty },
+    ] },
+    { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 30 }] },
+  ]);
+
+  it.each([
+    [95, 10, "claude-opus-5-5", "Gemini 5h usage at 95%"],
+    [10, 95, "gemini-4-neon", "Claude and GPT weekly usage at 95%"],
+  ])("routes around a full pool (%s%% Gemini, %s%% Claude/GPT)", (gemini, thirdParty, winner, reason) => {
+    const plan = planRoute(tier, "hello", { hasImages: false, usage: antigravityUsage(gemini, thirdParty) });
+    expect(targets(plan)).toEqual([`antigravity/${winner}`, "codex/gpt"]);
+    expect(plan.skipped).toEqual([expect.objectContaining({ reason })]);
+  });
+
+  it("ranks the models independently and uses the same quota when rerouted", () => {
+    const options = { hasImages: false, usage: antigravityUsage(40, 10) };
+    expect(targets(planRoute(tier, "hello", options))).toEqual(["antigravity/claude-opus-5-5", "codex/gpt", "antigravity/gemini-4-neon"]);
+    expect(targets(planNext(tier, { target: "antigravity/claude-opus-5-5", tierId: "split", entryId: opus.id }, options))[0]).toBe("codex/gpt");
+    expect(planExplicit("antigravity/claude-opus-5-5", options).candidates[0]?.quota?.peak?.usedPct).toBe(10);
+  });
+
+  it("resolves the catalog default and treats an unmatched model or missing pool as unknown", () => {
+    const providers = providerMap([{ provider: "antigravity", models: [{ id: opus.model, isDefault: true }] }]);
+    expect(quotaState(antigravityUsage(95, 10), { ...opus, model: "" }, 90, { providers }))
+      .toMatchObject({ level: "ok", summary: "Claude and GPT 5h 0% · Claude and GPT weekly 10%" });
+    expect(quotaState(antigravityUsage(95, 10), { ...opus, model: "unclassified" }, 90).level).toBe("unknown");
+    const partial = usageMap([{ providerId: "antigravity", windows: [{ id: "gemini-weekly", label: "Gemini weekly", usedPct: 95 }] }]);
+    expect(quotaState(partial, opus, 90).level).toBe("unknown");
+  });
+
+  it("keeps compatibility with Antigravity reports that only have provider-wide usage", () => {
+    const usage = usageMap([{ providerId: "antigravity", windows: [{ id: "weekly", label: "weekly", usedPct: 95 }] }]);
+    expect(quotaState(usage, opus, 90).level).toBe("over");
   });
 });
 

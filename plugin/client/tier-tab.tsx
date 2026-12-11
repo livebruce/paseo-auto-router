@@ -176,7 +176,7 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
   const id = `auto-router-tier-${index}-entry-${entryIndex}`;
   const provider = providers?.get(entry.provider);
   const problem = providerProblem(providers, entry.provider);
-  const quota = quotaState(usage, entry.provider, thresholdOf(entry, values.quotaThreshold));
+  const quota = quotaState(usage, entry, thresholdOf(entry, values.quotaThreshold), { providers });
   const { models } = modelChoices(provider);
   const modelOptions = [{ label: "Provider default", value: "" }, ...models.map((model) => ({ label: model.label ?? model.id, value: model.id }))];
   if (entry.model && !models.some((model) => model.id === entry.model)) {

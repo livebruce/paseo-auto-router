@@ -49,9 +49,6 @@ export function providerModesOf(info: Pick<ProviderInfo, "modes" | "defaultModeI
   return { modes: info?.modes?.map((mode) => mode.id) ?? [], defaultModeId: info?.defaultModeId ?? null };
 }
 
-/** The model part of `provider/model`; empty for a bare provider. */
-export const modelIdOf = (target: string) => (target.includes("/") ? target.slice(target.indexOf("/") + 1) : "");
-
 export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

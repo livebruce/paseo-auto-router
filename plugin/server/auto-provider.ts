@@ -11,7 +11,7 @@ import {
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { modelIdOf, modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -64,7 +64,6 @@ import {
   describeError,
   mapPermission,
   metricsOf,
-  modelIdOf,
   providerModesOf,
   splitContent,
   usageOf,
@@ -547,10 +546,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /** A chat stays on its model when that model's usage passes the limit; it says so once per window. */
-      function quotaNote(session: Session, values: RoutingValues, binding: Binding, usageNow: UsageMap | null): { note: Note; warned: string[] } | null {
+      function quotaNote(session: Session, values: RoutingValues, binding: Binding, model: string, usageNow: UsageMap | null): { note: Note; warned: string[] } | null {
         const entry = boundEntry(values, binding);
         const provider = providerOf(binding.target);
-        const state = quotaState(usageNow, provider, entry ? thresholdOf(entry, values.quotaThreshold) : values.quotaThreshold);
+        const state = quotaState(usageNow, { provider, model }, entry ? thresholdOf(entry, values.quotaThreshold) : values.quotaThreshold);
         if (state.level !== "over" || !state.peak) return null;
         const key = `${provider}:${state.peak.id}:${state.peak.resetsAt ?? ""}`;
         if (session.state.quotaWarned?.includes(key)) return null;
@@ -657,7 +656,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           const handle = api.agents.ref(previous.delegateId);
           const refreshed = await handle.refresh();
           if (refreshed && !refreshed.agent.archivedAt) {
-            const quota = quotaNote(session, values, previous, usageNow);
+            const quota = quotaNote(session, values, previous, refreshed.agent.model || modelIdOf(previous.target), usageNow);
             if (quota) {
               notes.push(quota.note);
               patch.quotaWarned = quota.warned;

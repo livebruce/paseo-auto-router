@@ -1,5 +1,6 @@
 import {
   describeEntry,
+  modelIdOf,
   providerProblem,
   quotaState,
   targetOf,
@@ -192,7 +193,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
       plan.skipped.push({ label: candidate.label, reason: "cannot read images" });
       continue;
     }
-    candidate.quota = quotaState(options.usage, entry.provider, thresholdOf(entry, values.quotaThreshold), options.now);
+    candidate.quota = quotaState(options.usage, entry, thresholdOf(entry, values.quotaThreshold), options);
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
@@ -325,7 +326,7 @@ export function planExplicit(target: string, options: PlanOptions): RoutePlan {
   const plan: RoutePlan = { reason: "chosen with /reroute", candidates: [], skipped: [], notes: [] };
   const problem = providerProblem(options.providers, provider);
   if (problem) plan.error = `${target} cannot start: ${problem}.`;
-  else plan.candidates.push({ target, provider, thinking: "", label: target, quota: quotaState(options.usage, provider, 100, options.now) });
+  else plan.candidates.push({ target, provider, thinking: "", label: target, quota: quotaState(options.usage, { provider, model: modelIdOf(target) }, 100, options) });
   return plan;
 }
 
