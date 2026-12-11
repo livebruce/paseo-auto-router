@@ -55,8 +55,8 @@ import {
   type PlanOptions,
   type RoutePlan,
 } from "../shared/routing";
-import { AUTO_PROVIDER_ID, type Entry, type RoutingValues } from "../shared/settings";
-import { classify } from "./classifier";
+import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../shared/settings";
+import { classifierTiers, classify } from "./classifier";
 import {
   AGENT_ID_ENV,
   controlsFrom,
@@ -85,6 +85,11 @@ const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its 
 const THINKING_REASON = "thinking changed";
 const FIRST_REQUEST_LIMIT = 4_000;
 const HOUR_MS = 60 * 60 * 1_000;
+/** Messages shorter than this skip the escalation check: "ok", "continue", "run the tests". */
+const ESCALATE_MIN_CHARS = 40;
+const ESCALATE_MIN_WORDS = 6;
+/** The check waits this long at most; past it the chat keeps its model. */
+const ESCALATE_TIMEOUT_MS = 4_000;
 const REROUTE_COMMAND: ProviderCommand = {
   name: "reroute",
   description: "Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary",
@@ -116,6 +121,8 @@ const PersistedSchema = z.object({
   lastActivityAt: z.number().optional(),
   taskRequest: z.string().optional(),
   lastRequest: z.string().optional(),
+  /** Tiers whose escalation the user declined, so Auto does not ask again for them. */
+  escalationDeclined: z.array(z.string()).optional(),
 });
 type Binding = z.infer<typeof BindingSchema>;
 type Persisted = z.infer<typeof PersistedSchema>;
@@ -645,7 +652,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return { ...planExplicit(previous.target, options), reason: THINKING_REASON };
       }
 
-      function askRouteChoice(session: Session, turn: Turn, from: string, to: string, reason: string): Promise<RouteChoice> {
+      function askRouteChoice(
+        session: Session,
+        turn: Turn,
+        from: string,
+        to: string,
+        reason: string,
+        copy?: { title: string; description: string; keep: string; switchLabel: string },
+      ): Promise<RouteChoice> {
         return new Promise((resolve) => {
           const id = `route-${randomUUID()}`;
           turn.routeChoice = { id, resolve };
@@ -657,11 +671,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               id,
               name: "Auto Router",
               kind: "other",
-              title: "Keep the model or switch?",
-              description: `${reason} Keep ${from} or send this message to ${to} with a chat summary.`,
+              title: copy?.title ?? "Keep the model or switch?",
+              description: copy?.description ?? `${reason} Keep ${from} or send this message to ${to} with a chat summary.`,
               actions: [
-                { id: "keep", label: "Keep current model", behavior: "allow", variant: "primary" },
-                { id: "switch", label: "Switch model", behavior: "allow", variant: "secondary" },
+                { id: "keep", label: copy?.keep ?? "Keep current model", behavior: "allow", variant: "primary" },
+                { id: "switch", label: copy?.switchLabel ?? "Switch model", behavior: "allow", variant: "secondary" },
                 { id: "cancel", label: "Cancel message", behavior: "deny", variant: "secondary" },
               ],
             },
@@ -680,15 +694,17 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         currentModel: string,
         quota: ReturnType<typeof quotaNote>,
         patch: Partial<Persisted>,
-      ): Promise<{ plan: RoutePlan; reason: string } | undefined> {
-        if (!has("permission") || work.command || !work.text) return;
+      ): Promise<{ plan: RoutePlan; reason: string; escalation?: { tier: Tier; why: string; automatic: boolean } } | undefined> {
+        if (!work.text || work.command) return;
+        const asks = has("permission");
+        if (!asks && values.escalate !== "auto" ) return;
         const isCurrent = (candidate: Candidate) => candidate.target === binding.target ||
           (candidate.provider === providerOf(binding.target) && (
             modelIdOf(candidate.target) || modelOf(options.providers?.get(candidate.provider), "")?.id
           ) === currentModel);
         const { lastActivityAt, lastRequest, taskRequest, firstRequest } = session.state;
         if (
-          values.idleRouteHours > 0 && values.classifier.mode === "model" && lastRequest &&
+          asks && values.idleRouteHours > 0 && values.classifier.mode === "model" && lastRequest &&
           lastActivityAt !== undefined && Date.now() - lastActivityAt >= values.idleRouteHours * HOUR_MS
         ) {
           const verdict = await classify({
@@ -706,10 +722,57 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           }
         }
         const tier = findTier(values, binding.tierId);
-        if (!values.askOnQuota || !quota || !tier) return;
+        const escalation = await proposeEscalation(api, session, turn, work, values, options, binding, tier, asks);
+        if (escalation) return escalation;
+        if (!current(session, turn)) return;
+        if (!asks || !values.askOnQuota || !quota || !tier) return;
         const plan = planTier(values, tier, "current model is over its usage limit", options);
         const alternative = plan.candidates.find((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "ok" && !isCurrent(candidate));
         if (alternative) return { plan: { ...plan, candidates: [alternative] }, reason: quota.detail };
+      }
+
+      /**
+       * A strict, per-message check: when the classifier is clearly sure the message needs a tier
+       * ranked above the chat's own, propose it. Short messages, chats already on the top tier and
+       * tiers the user declined skip the classifier call.
+       */
+      async function proposeEscalation(
+        api: PaseoApi,
+        session: Session,
+        turn: Turn,
+        work: Work,
+        values: RoutingValues,
+        options: PlanOptions,
+        binding: Binding,
+        tier: Tier | undefined,
+        asks: boolean,
+      ): Promise<{ plan: RoutePlan; reason: string; escalation: { tier: Tier; why: string; automatic: boolean } } | undefined> {
+        if (values.escalate === "off" || values.classifier.mode !== "model" || !tier) return;
+        if (values.escalate === "ask" && !asks) return;
+        const text = work.text.trim();
+        if (text.length < ESCALATE_MIN_CHARS || text.split(/\s+/).length < ESCALATE_MIN_WORDS) return;
+        const rank = values.tiers.findIndex((candidate) => candidate.id === tier.id);
+        const usable = new Set(classifierTiers(values).map((candidate) => candidate.id));
+        const declined = new Set(session.state.escalationDeclined ?? []);
+        // Tiers are listed hardest first, so the ones above this chat's tier are the harder ones.
+        const harder = values.tiers.slice(0, rank).filter((candidate) => usable.has(candidate.id) && !declined.has(candidate.id));
+        if (harder.length === 0) return;
+        const verdict = await classify({
+          api, values, providers: options.providers ?? null, text,
+          escalate: { current: tier, harder },
+          timeoutMs: ESCALATE_TIMEOUT_MS, coldTimeoutMs: ESCALATE_TIMEOUT_MS,
+        });
+        if (!current(session, turn) || !verdict.tier) return;
+        const target = verdict.tier;
+        const plan = planTier(values, target, `harder task · ${verdict.why || verdict.reason}`, options);
+        const best = plan.candidates[0];
+        if (!best || best.quota?.level === "over" || best.target === binding.target) return;
+        const why = verdict.why ? ` (${verdict.why})` : "";
+        return {
+          plan: { ...plan, candidates: [best] },
+          reason: `This message looks like ${target.name} work${why}.`,
+          escalation: { tier: target, why: verdict.why ?? "", automatic: values.escalate === "auto" },
+        };
       }
 
       interface Resolved {
@@ -762,8 +825,20 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (!current(session, turn)) return null;
             if (proposal) {
               const target = proposal.plan.candidates[0]!.target;
-              const choice = await askRouteChoice(session, turn, previous.target, target, proposal.reason);
+              const esc = proposal.escalation;
+              const choice: RouteChoice = esc?.automatic
+                ? "switch"
+                : await askRouteChoice(
+                    session, turn, previous.target, target, proposal.reason,
+                    esc && {
+                      title: `This task looks harder than ${findTier(values, previous.tierId)?.name ?? "this tier"}`,
+                      description: `${proposal.reason} Switch to ${esc.tier.name} (${target}) with a chat summary, or send it to ${previous.target}.`,
+                      keep: `Stay on ${findTier(values, previous.tierId)?.name ?? previous.target}`,
+                      switchLabel: `Switch to ${esc.tier.name}`,
+                    },
+                  );
               if (!current(session, turn)) return null;
+              if (choice === "keep" && esc) patch.escalationDeclined = [...(session.state.escalationDeclined ?? []), esc.tier.id].slice(-10);
               if (choice === "cancel") {
                 finish(session, turn, "canceled");
                 return null;

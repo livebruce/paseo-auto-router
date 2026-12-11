@@ -348,6 +348,88 @@ describe("resume routing", () => {
   });
 });
 
+describe("tier escalation", () => {
+  const LONG = "Design the multi-node storage migration and review every consumer of the old format";
+  const yes = '{"escalate":true,"tier":"Complex","why":"multi-node migration design"}';
+
+  async function chat(escalate: "off" | "ask" | "auto", reply: string) {
+    const values = RoutingValuesSchema.parse({
+      ...VALUES, escalate, classifier: { mode: "model", provider: "claude", model: "opus" },
+    });
+    const t = await setup({ values, classifierReply: reply });
+    const delegate = new FakeAgent("existing", { provider: "codex/gpt", modeId: "auto" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({
+      key: "existing-chat",
+      binding: { target: "codex/gpt", reason: "no keywords matched", delegateId: delegate.id, tierId: "medium", entryId: "m1" },
+      lastActivityAt: Date.now(),
+      firstRequest: "Add a year filter",
+      lastRequest: "Test the year filter",
+    });
+    const choice = () => t.events.find((event) => event.type === "session.permission");
+    const answer = async (id: "keep" | "switch" | "cancel") => {
+      const question = choice();
+      if (question?.type !== "session.permission") throw new Error("Missing routing choice");
+      await t.send({
+        type: "session.permission", sessionId: "s1", permissionId: question.request.id,
+        response: { behavior: id === "cancel" ? "deny" : "allow", selectedActionId: id },
+      });
+    };
+    return { ...t, delegate, choice, answer };
+  }
+
+  it("asks before moving to a harder tier, then sends only to the new model with a summary", async () => {
+    const t = await chat("ask", yes);
+    await t.prompt("next", LONG);
+    await until(() => Boolean(t.choice()));
+    expect(t.choice()).toMatchObject({ request: { description: expect.stringContaining("multi-node migration design") } });
+    expect(t.delegate.sent).toEqual([]);
+    await t.answer("switch");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.created[0]!.sent[0]).toMatchObject({ options: { attachments: [expect.objectContaining({ title: "Auto handoff" })] } });
+    expect(t.delegate.sent).toEqual([]);
+  });
+
+  it("moves up without asking in automatic mode", async () => {
+    const t = await chat("auto", yes);
+    await t.prompt("next", LONG);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.choice()).toBeUndefined();
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.delegate.sent).toEqual([]);
+  });
+
+  it("does not ask again for a tier the user declined", async () => {
+    const t = await chat("ask", yes);
+    await t.prompt("one", LONG);
+    await until(() => Boolean(t.choice()));
+    await t.answer("keep");
+    await until(() => t.delegate.sent.length === 1);
+    t.delegate.emit({ type: "turn_started", turnId: "first" });
+    t.delegate.emit({ type: "turn_completed", turnId: "first" });
+    await until(() => t.turnState("one").includes("completed"));
+    await t.prompt("two", `${LONG} again`);
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.events.filter((event) => event.type === "session.permission")).toHaveLength(1);
+    expect(t.created).toEqual([]);
+  });
+
+  it.each([
+    ["off", yes, LONG],
+    ["ask", yes, "Continue"],
+    ["ask", '{"escalate":false}', LONG],
+    ["ask", '{"escalate":true,"tier":"Simple"}', LONG],
+    ["ask", "complex", LONG],
+  ] as const)("keeps the model (%s, %s)", async (mode, reply, text) => {
+    const t = await chat(mode, reply);
+    await t.prompt("next", text);
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.choice()).toBeUndefined();
+    expect(t.created).toEqual([]);
+  });
+});
+
 describe("automatic quota recovery", () => {
   const values = RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true });
   const healthy: UsageInfo = { providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] };

@@ -292,6 +292,18 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 testID="auto-router-resume-on-quota"
               />
               <SettingsSelect
+                label="Move to a harder tier when a message needs it"
+                hint="The classifier checks longer messages in chats below the top tier and acts only when it is clearly sure. Requires a model classifier."
+                value={values.escalate}
+                options={[
+                  { label: "Off", value: "off" },
+                  { label: "Ask first", value: "ask" },
+                  { label: "Switch automatically", value: "auto" },
+                ]}
+                onValueChange={(escalate) => change((current) => ({ ...current, escalate: escalate as "off" | "ask" | "auto" }))}
+                testID="auto-router-escalate"
+              />
+              <SettingsSelect
                 label="Check for a new task after inactivity"
                 hint={
                   values.classifier.mode === "model"
