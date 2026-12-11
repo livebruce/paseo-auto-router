@@ -76,7 +76,7 @@ export function tierProblem(tier: Tier, values: RoutingValues, providers: Provid
   if (tier.entries.length > 0 && on.every((entry) => providerProblem(providers, entry.provider) !== null)) {
     return "No model in this tier can start.";
   }
-  if (on.length > 0 && on.every((entry) => quotaState(usage, entry.provider, thresholdOf(entry, values.quotaThreshold)).level === "over")) {
+  if (on.length > 0 && on.every((entry) => quotaState(usage, entry, thresholdOf(entry, values.quotaThreshold), { providers }).level === "over")) {
     return "Every model is over its usage limit.";
   }
   return null;

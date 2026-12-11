@@ -10,8 +10,8 @@ Auto router adds **Auto** to Paseo's model picker. Pick Auto, and each new chat 
 
 ## Features
 
-- **Fallbacks before sending.** If a model cannot start, cannot read an attached image, or its provider is over your usage limit, Auto tries the next model in the tier. Once a message has been sent, Auto never sends it again elsewhere.
-- **Usage limits.** Each model shows its provider's usage, and Auto skips a model above your limit (90% by default) while another has room. A tier can also pick the model with the most usage headroom, to spread chats across your quotas.
+- **Fallbacks before sending.** If a model cannot start, cannot read an attached image, or its quota is over your usage limit, Auto tries the next model in the tier. Once a message has been sent, Auto never sends it again elsewhere.
+- **Usage limits.** Each model shows the usage that applies to it, and Auto skips a model above your limit (90% by default) while another has room. A tier can also pick the model with the most usage headroom, to spread chats across your quotas.
 - **The usual composer controls.** Thinking, Permissions and Speed work as on any other model. Auto translates them for the provider the chat runs on, so Plan becomes Claude's Plan Mode or Codex's Plan toggle. Thinking defaults to the tier's setting or Medium, and permissions to Ask.
 - **`/reroute [tier | provider/model] [instructions]`** moves a chat to the next model, another tier, or a specific model. The new model gets a bounded summary of the conversation, in the same format as Paseo's own provider switch.
 - **The model's own commands.** Once a chat has a model, its slash commands appear beside `/reroute`, and a message sent mid-turn joins the running turn.

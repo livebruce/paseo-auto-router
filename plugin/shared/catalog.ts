@@ -98,6 +98,9 @@ export function thinkingChoices(provider: ProviderInfo | undefined, modelId: str
   return modelOf(provider, modelId)?.thinkingOptions ?? [];
 }
 
+/** The model part of `provider/model`, or an empty string for the provider's default. */
+export const modelIdOf = (target: string) => (target.includes("/") ? target.slice(target.indexOf("/") + 1) : "");
+
 /** `provider/model`, or the bare provider when the entry uses the provider's default model. */
 export function targetOf(entry: Pick<Entry, "provider" | "model">): string {
   return entry.model ? `${entry.provider}/${entry.model}` : entry.provider;
@@ -132,13 +135,30 @@ function ago(ms: number): string {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
 }
 
-/**
- * Usage for an entry's provider against its threshold. Only usage windows count; balances do not.
- * A window that has already reset, or a provider with no usage source, counts as fine.
- */
-export function quotaState(usage: UsageMap | null | undefined, provider: string, threshold: number, now = Date.now()): QuotaState {
+const ANTIGRAVITY_GEMINI_WINDOWS = ["gemini-weekly", "gemini-5h"];
+const ANTIGRAVITY_THIRD_PARTY_WINDOWS = ["3p-weekly", "3p-5h"];
+
+function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, model: string) {
+  // Older reports may expose only provider-wide usage.
+  if (provider !== "antigravity" || !windows.some(({ id }) =>
+    ANTIGRAVITY_GEMINI_WINDOWS.includes(id) || ANTIGRAVITY_THIRD_PARTY_WINDOWS.includes(id)
+  )) return windows;
+
+  const ids = model.startsWith("gemini-") ? ANTIGRAVITY_GEMINI_WINDOWS
+    : /^(claude|gpt)-/.test(model) ? ANTIGRAVITY_THIRD_PARTY_WINDOWS : [];
+  return windows.filter(({ id }) => ids.includes(id));
+}
+
+/** The fullest active usage window for the model's quota pool, or its provider's usage. */
+export function quotaState(
+  usage: UsageMap | null | undefined,
+  { provider, model }: Pick<Entry, "provider" | "model">,
+  threshold: number,
+  { providers, now = Date.now() }: { providers?: ProviderMap | null; now?: number } = {},
+): QuotaState {
   const report = usage?.get(provider);
-  const windows = (report?.windows ?? []).filter(
+  const modelId = model || modelOf(providers?.get(provider), "")?.id || "";
+  const windows = quotaWindows(report?.windows ?? [], provider, modelId).filter(
     (window): window is UsageWindowInfo & { usedPct: number } =>
       typeof window.usedPct === "number" && !(window.resetsAt && Date.parse(window.resetsAt) <= now),
   );
