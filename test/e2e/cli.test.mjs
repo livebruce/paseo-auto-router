@@ -179,15 +179,14 @@ async function scenarios() {
   const review = run("Start the approval check");
   assert.equal(review.status, "completed");
   const defaultTier = ROUTING.tiers.find((tier) => tier.id === ROUTING.defaultTierId);
-  setRouting({
+  const withSpare = {
     ...ROUTING,
-    quotaThreshold: 50,
-    askOnQuota: true,
     tiers: ROUTING.tiers.map((tier) => tier === defaultTier ? {
       ...tier,
       entries: [...tier.entries, { ...tier.entries[0], id: "default-spare", provider: "fixture-spare" }],
     } : tier),
-  });
+  };
+  setRouting({ ...withSpare, quotaThreshold: 50, askOnQuota: true });
   const heldText = "Continue with an approved route change";
   send(review.agentId, heldText, ["--no-wait"]);
   const reviewClient = await hostClient();
@@ -200,6 +199,18 @@ async function scenarios() {
   assert.equal(answeredBy(logs(review.agentId), "fixture-spare", heldText).attachments, "handoff-summary");
   setRouting(ROUTING);
   console.log("PASS: the quota choice held the message and switched only after approval");
+
+  setRouting({ ...withSpare, resumeOnQuota: true });
+  const interruptedRequest = "Continue the original work [exhaust-after-send]";
+  const resumed = run(interruptedRequest);
+  assert.equal(resumed.status, "completed");
+  const resumedLog = logs(resumed.agentId);
+  answeredBy(resumedLog, "fixture-builder", interruptedRequest);
+  assert.match(resumedLog, /fixture-spare .*attachments \[[^\]]*handoff-summary[^\]]*\]: The previous delegate stopped after exhausting its quota/);
+  assert.doesNotMatch(resumedLog, /fixture-spare .*\]: Continue the original work/);
+  assert.match(await notes(resumed.agentId), /fixture-builder\/fixture exhausted its quota\. Resuming on fixture-spare\/fixture/);
+  setRouting(ROUTING);
+  console.log("PASS: an explicit quota failure resumed once on a model with headroom without resending the original message");
 
   const spread = run("Spread the load");
   assert.equal(spread.status, "completed");

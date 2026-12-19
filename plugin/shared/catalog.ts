@@ -135,18 +135,24 @@ function ago(ms: number): string {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
 }
 
-const ANTIGRAVITY_GEMINI_WINDOWS = ["gemini-weekly", "gemini-5h"];
-const ANTIGRAVITY_THIRD_PARTY_WINDOWS = ["3p-weekly", "3p-5h"];
+const ANTIGRAVITY_WINDOWS = {
+  gemini: ["gemini-weekly", "gemini-5h"],
+  "3p": ["3p-weekly", "3p-5h"],
+};
+
+export function antigravityQuotaPool(model: string): keyof typeof ANTIGRAVITY_WINDOWS | undefined {
+  if (model.startsWith("gemini-")) return "gemini";
+  if (/^(claude|gpt)-/.test(model)) return "3p";
+}
 
 function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, model: string) {
   // Older reports may expose only provider-wide usage.
   if (provider !== "antigravity" || !windows.some(({ id }) =>
-    ANTIGRAVITY_GEMINI_WINDOWS.includes(id) || ANTIGRAVITY_THIRD_PARTY_WINDOWS.includes(id)
+    Object.values(ANTIGRAVITY_WINDOWS).some((ids) => ids.includes(id))
   )) return windows;
 
-  const ids = model.startsWith("gemini-") ? ANTIGRAVITY_GEMINI_WINDOWS
-    : /^(claude|gpt)-/.test(model) ? ANTIGRAVITY_THIRD_PARTY_WINDOWS : [];
-  return windows.filter(({ id }) => ids.includes(id));
+  const pool = antigravityQuotaPool(model);
+  return pool ? windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id)) : [];
 }
 
 /** The fullest active usage window for the model's quota pool, or its provider's usage. */

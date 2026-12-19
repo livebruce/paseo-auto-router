@@ -284,6 +284,13 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 onValueChange={(askOnQuota) => change((current) => ({ ...current, askOnQuota }))}
                 testID="auto-router-ask-on-quota"
               />
+              <SettingsSwitch
+                label="Resume automatically after quota exhaustion"
+                hint="Try one model in the same tier with known quota. It gets a history summary and checks what work remains."
+                value={values.resumeOnQuota}
+                onValueChange={(resumeOnQuota) => change((current) => ({ ...current, resumeOnQuota }))}
+                testID="auto-router-resume-on-quota"
+              />
               <SettingsSelect
                 label="Check for a new task after inactivity"
                 hint="The classifier compares recent request text and asks before switching models. Requires a model classifier."

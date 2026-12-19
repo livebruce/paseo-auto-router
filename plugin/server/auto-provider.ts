@@ -11,7 +11,7 @@ import {
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { modelIdOf, modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { antigravityQuotaPool, modelIdOf, modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -62,6 +62,7 @@ import {
   controlsFrom,
   DELEGATE_METADATA_KEY,
   describeError,
+  isQuotaExhaustion,
   mapPermission,
   metricsOf,
   providerModesOf,
@@ -80,6 +81,7 @@ const MODEL_ID = "auto";
 const MODEL_LABEL = "Auto";
 const HANDOFF_TAIL = 80;
 const CONTINUE_PROMPT = "Continue the conversation from the handoff summary.";
+const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its quota. Read the chat summary and interrupted request. First inspect the current workspace and existing changes, then continue only the work that remains. Verify what already ran before repeating any action.";
 const THINKING_REASON = "thinking changed";
 const FIRST_REQUEST_LIMIT = 4_000;
 const HOUR_MS = 60 * 60 * 1_000;
@@ -138,6 +140,8 @@ interface Turn {
   staleTurnId?: string;
   permissions: Set<string>;
   routeChoice?: { id: string; resolve(choice: RouteChoice): void };
+  resumeOnQuota?: boolean;
+  recoveryAttempted?: boolean;
   unsubscribe?: () => void;
   unshownKinds: Set<string>;
   /** When the delegate last sent this turn an event; the watchdog looks only after a quiet spell. */
@@ -334,21 +338,28 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         emit({ type: "session.persistence", sessionId: session.id, persistence: { version: 1, data: session.state } });
       }
 
+      function releaseDelegateEvents(session: Session, turn: Turn) {
+        clearInterval(turn.watchdog);
+        turn.watchdog = undefined;
+        turn.unsubscribe?.();
+        turn.unsubscribe = undefined;
+        for (const permissionId of turn.permissions) {
+          session.permissionOwners.delete(permissionId);
+          emit({ type: "session.permission_resolved", sessionId: session.id, permissionId });
+        }
+        turn.permissions.clear();
+      }
+
       function finish(session: Session, turn: Turn, state: "completed" | "canceled" | "failed", message?: string, metrics: ProviderMetric[] = []) {
         if (session.active !== turn) return;
         session.active = undefined;
-        clearInterval(turn.watchdog);
-        turn.unsubscribe?.();
         turn.routeChoice?.resolve("cancel");
         turn.routeChoice = undefined;
         if (turn.sent && session.state.binding?.delegateId === turn.binding?.delegateId) {
           session.state = { ...session.state, lastActivityAt: Date.now() };
           persist(session);
         }
-        for (const permissionId of turn.permissions) {
-          session.permissionOwners.delete(permissionId);
-          emit({ type: "session.permission_resolved", sessionId: session.id, permissionId });
-        }
+        releaseDelegateEvents(session, turn);
         const footer = state === "completed" && has("session.metrics") && turn.binding ? [...routeMetrics(turn.binding, turn.tierName), ...metrics] : [];
         emit({
           type: "session.turn",
@@ -529,6 +540,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         fromTarget: string | null,
         toTarget: string,
         currentText: string,
+        interruptedRequest?: string,
       ): Promise<SendAttachment | null> {
         const page = await api.agents.ref(agentIdOf(session)).timeline.refetch({ direction: "tail", limit: HANDOFF_TAIL });
         // Tool rows keep their `detail`, so the summary can say what each tool acted on.
@@ -545,6 +557,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           title: session.title,
           cwd: session.cwd,
           budgetChars: values.handoffBudgetChars,
+          interruptedRequest,
         });
         if (!handoff) return null;
         return { type: "text", mimeType: "text/plain", title: "Auto handoff", text: handoff.text } as SendAttachment;
@@ -720,6 +733,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        */
       async function resolveDelegate(api: PaseoApi, session: Session, turn: Turn, work: Work): Promise<Resolved | null> {
         const [values, providers, usageNow] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
+        turn.resumeOnQuota = values.resumeOnQuota && !work.command && !work.reroute;
         const previous = session.state.binding;
         const options: PlanOptions = { hasImages: work.images.length > 0, providers, usage: usageNow };
         let approved: { plan: RoutePlan; started: NonNullable<Awaited<ReturnType<typeof startDelegate>>>; handoff: SendAttachment | null } | undefined;
@@ -867,8 +881,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         };
       }
 
-      function onDelegateEvent(session: Session, turn: Turn, delegate: AgentHandle, relay: TimelineRelay, event: DelegateEvent) {
-        if (!current(session, turn) || !turn.dispatched) return;
+      function onDelegateEvent(session: Session, turn: Turn, delegate: AgentHandle, relay: TimelineRelay, work: Work, event: DelegateEvent) {
+        if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         turn.lastEventAt = Date.now();
         // Terminal events name their turn. One from a turn the delegate ran before this one is not this turn's.
         const ours = (turnId: string | undefined) => {
@@ -911,7 +925,17 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (turn.sawStart && ours(event.turnId)) finish(session, turn, "canceled");
             return;
           case "turn_failed":
-            if (ours(event.turnId)) finish(session, turn, "failed", event.error);
+            if (!ours(event.turnId)) return;
+            if (turn.resumeOnQuota && !turn.recoveryAttempted && turn.binding?.tierId &&
+                (turn.sawStart || turn.sent) && isQuotaExhaustion(event.error)) {
+              turn.recoveryAttempted = true;
+              turn.dispatched = false;
+              releaseDelegateEvents(session, turn);
+              // A failure can arrive before send() resolves. Wait for its binding to be persisted.
+              void serial(session, () => resumeAfterQuota(session, turn, work, event.error ?? "Quota exhausted"));
+            } else {
+              finish(session, turn, "failed", event.error);
+            }
             return;
           case "subscription_restored":
             void recover(session, turn, delegate);
@@ -927,7 +951,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
       async function recover(session: Session, turn: Turn, delegate: AgentHandle) {
         const refreshed = await delegate.refresh().catch(() => null);
-        if (!current(session, turn)) return;
+        if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         const agent = refreshed?.agent as { activeTurn?: unknown; lastError?: string | null } | undefined;
         if (agent && turn.sent && !agent.activeTurn) {
           finish(session, turn, agent.lastError ? "failed" : "completed", agent.lastError ?? undefined);
@@ -949,17 +973,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       async function checkDelegate(session: Session, turn: Turn, delegate: AgentHandle, interval: number) {
-        if (!current(session, turn)) {
-          clearInterval(turn.watchdog);
-          return;
-        }
+        if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         if (Date.now() - turn.lastEventAt < interval) {
           turn.idleChecks = 0;
           return;
         }
         // A host that does not answer is tried again at the next check.
         const refreshed = await delegate.refresh().catch(() => undefined);
-        if (refreshed === undefined || !current(session, turn)) return;
+        if (refreshed === undefined || !current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         const target = turn.binding?.target ?? "the";
         if (refreshed === null || refreshed.agent.archivedAt) {
           const what = refreshed === null ? "deleted" : "archived";
@@ -978,57 +999,124 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         finish(session, turn, agent.lastError ? "failed" : "completed", agent.lastError ?? undefined);
       }
 
-      async function runTurn(session: Session, turn: Turn, work: Work) {
-        let resolved: Resolved | null = null;
+      async function resumeAfterQuota(session: Session, turn: Turn, work: Work, error: string) {
+        const previous = turn.binding;
+        if (!current(session, turn) || !previous) return;
         try {
           const api = deps.host();
-          resolved = await resolveDelegate(api, session, turn, work);
-          if (!resolved || !current(session, turn)) return;
-          const delegate = resolved.handle;
+          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
+          if (!current(session, turn)) return;
+          const tier = findTier(values, previous.tierId);
+          if (!values.resumeOnQuota || !tier) {
+            finish(session, turn, "failed", error);
+            return;
+          }
+
+          const options = { providers, usage, hasImages: work.images.length > 0 };
+          const plan = planTier(values, tier, "resuming after quota exhaustion", options);
+          const failedProvider = providerOf(previous.target);
+          const failedModel = modelIdOf(previous.target) || modelOf(providers?.get(failedProvider), "")?.id || "";
+          // Account-wide or unspecified quota failures may affect both Antigravity pools.
+          const failedPool = failedProvider === "antigravity" && /\bmodel quota\b/i.test(error)
+            ? antigravityQuotaPool(failedModel) : undefined;
+          const candidate = plan.candidates.find((entry) => {
+            if (entry.tierId !== tier.id || entry.quota?.level !== "ok" || entry.quota.age) return false;
+            if (entry.provider !== failedProvider) return true;
+            // Another Antigravity model can resume only on a verified, different quota pool.
+            const model = modelIdOf(entry.target) || modelOf(providers?.get(entry.provider), "")?.id || "";
+            const pool = antigravityQuotaPool(model);
+            return failedPool && pool && pool !== failedPool && entry.quota.peak?.id.startsWith(`${pool}-`);
+          });
+          if (!candidate) {
+            finish(session, turn, "failed", `${error} Auto found no other model in ${tier.name} with known quota available.`);
+            return;
+          }
+
+          const handoff = await handoffFor(api, session, values, previous.target, candidate.target, "", work.text);
+          if (!current(session, turn)) return;
+          if (!handoff) {
+            finish(session, turn, "failed", `${error} Auto could not prepare the chat history for a safe resume.`);
+            return;
+          }
+
+          const started = await startDelegate(api, session, turn, { ...plan, candidates: [candidate] }, providers);
+          if (!started) return;
+          const binding: Binding = {
+            ...previous,
+            target: started.candidate.target,
+            delegateId: started.handle.id,
+            entryId: started.candidate.entryId,
+            thinking: started.candidate.thinking || undefined,
+          };
+          await sendResolved(session, turn, work, {
+            handle: started.handle, binding, tierName: tier.name, created: true, previous, handoff,
+            notes: [{ key: "quota-resume", level: "warning", message: `${previous.target} exhausted its quota. Resuming on ${binding.target} with a chat summary.` },
+              ...started.notes.map((message, index) => ({ key: `resume-controls-${index}`, level: "info" as const, message }))],
+            patch: { binding, thinkingRestart: undefined },
+          }, QUOTA_RESUME_PROMPT, false);
+        } catch (failure) {
+          finish(session, turn, "failed", `${error} Automatic resume failed: ${describeError(failure)}`);
+        }
+      }
+
+      async function sendResolved(session: Session, turn: Turn, work: Work, resolved: Resolved, instructions: string, recordRequest: boolean) {
+        const delegate = resolved.handle;
+        let accepted = false;
+        try {
+          if (!current(session, turn)) return;
           turn.delegate = delegate;
           turn.binding = resolved.binding;
           turn.tierName = resolved.tierName;
-          if (resolved.staleTurnId) turn.staleTurnId = resolved.staleTurnId;
+          turn.staleTurnId = resolved.staleTurnId;
+          turn.delegateTurnId = undefined;
+          turn.sawStart = false;
+          turn.sent = false;
+          turn.idleChecks = 0;
           for (const item of resolved.notes) note(session, turn, item.key, item.level, item.message);
-          const relay = new TimelineRelay(`delegate:${turn.id}`);
-          const subscription = delegate.timeline.subscribe(({ event }) => onDelegateEvent(session, turn, delegate, relay, event));
+          const relay = new TimelineRelay(`delegate:${delegate.id}:${turn.id}`);
+          const subscription = delegate.timeline.subscribe(({ event }) => onDelegateEvent(session, turn, delegate, relay, work, event));
           turn.unsubscribe = subscription;
           await subscription.ready;
           if (!current(session, turn)) return;
-          const instructions = work.reroute ? work.reroute.instructions || CONTINUE_PROMPT : work.text;
           const attachments = resolved.handoff ? [...work.attachments, resolved.handoff] : work.attachments;
           turn.dispatched = true;
-          // From here the delegate may have the message, so no other delegate is tried.
           await delegate.send(instructions, {
             messageId: turn.id,
             ...(resolved.sessionMode ? { sessionMode: resolved.sessionMode } : {}),
             ...(work.images.length ? { images: work.images } : {}),
             ...(attachments.length ? { attachments } : {}),
           });
+          accepted = true;
           turn.sent = true;
-          if (current(session, turn)) watch(session, turn, delegate);
-          // The delegate has the message, so the chat now runs there, even if the turn was stopped meanwhile.
+          if (current(session, turn) && turn.dispatched) watch(session, turn, delegate);
+          // Keep the accepted binding even when the user stopped the turn during send().
           session.state = {
             ...session.state,
             ...resolved.patch,
             lastActivityAt: Date.now(),
-            ...(!work.command && (work.reroute ? work.reroute.instructions : work.text)
-              ? { lastRequest: instructions.slice(0, FIRST_REQUEST_LIMIT) }
-              : {}),
+            ...(recordRequest ? { lastRequest: instructions.slice(0, FIRST_REQUEST_LIMIT) } : {}),
           };
           persist(session);
           if (resolved.created) {
             void refreshCommands(session, delegate);
             void publishMetrics(session);
-            // The old delegate's work is in the handoff; archiving keeps it readable but out of the way.
             const old = resolved.previous?.delegateId;
-            if (old && old !== delegate.id) void api.agents.ref(old).archive().catch(() => undefined);
+            if (old && old !== delegate.id) void deps.host().agents.ref(old).archive().catch(() => undefined);
           }
+        } finally {
+          if (resolved.created && !accepted) void delegate.archive().catch(() => undefined);
+        }
+      }
+
+      async function runTurn(session: Session, turn: Turn, work: Work) {
+        try {
+          const resolved = await resolveDelegate(deps.host(), session, turn, work);
+          if (!resolved) return;
+          const instructions = work.reroute ? work.reroute.instructions || CONTINUE_PROMPT : work.text;
+          const recordRequest = !work.command && Boolean(work.reroute ? work.reroute.instructions : work.text);
+          await sendResolved(session, turn, work, resolved, instructions, recordRequest);
         } catch (error) {
           finish(session, turn, "failed", describeError(error));
-        } finally {
-          // A delegate started for a turn that never reached it would sit unused.
-          if (resolved?.created && !turn.sent) void resolved.handle.archive().catch(() => undefined);
         }
       }
 

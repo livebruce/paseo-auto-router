@@ -311,6 +311,114 @@ describe("resume routing", () => {
   });
 });
 
+describe("automatic quota recovery", () => {
+  const values = RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true });
+  const healthy: UsageInfo = { providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] };
+
+  async function begin({ usage = [healthy], enabled = true }: { usage?: UsageInfo[]; enabled?: boolean } = {}) {
+    const t = await setup({ values: { ...values, resumeOnQuota: enabled }, usage });
+    await t.open();
+    await t.prompt("task", "Add the second migration step");
+    await until(() => t.created[0]?.sent.length === 1);
+    const original = t.created[0]!;
+    original.emit({ type: "turn_started", turnId: "original" });
+    return { ...t, original };
+  }
+
+  it("uses a known-good model in the same tier and sends a resume, not the original prompt", async () => {
+    const t = await begin();
+    const error = "You’ve hit your usage limit. Try again later.";
+    t.original.emit({ type: "turn_failed", turnId: "original", error });
+    t.original.emit({ type: "turn_failed", turnId: "original", error });
+    await until(() => t.created[1]?.sent.length === 1);
+    const replacement = t.created[1]!;
+    expect(replacement.config.provider).toBe("claude/opus");
+    expect(replacement.sent[0]).toMatchObject({
+      text: expect.stringContaining("inspect the current workspace"),
+      options: { attachments: [
+        expect.objectContaining({ title: "Auto handoff", text: expect.stringContaining("Interrupted request (context): Add the second migration step") }),
+      ] },
+    });
+    expect(t.turnState("task")).toEqual(["started"]);
+    expect(t.events.some((event) => event.type === "session.permission")).toBe(false);
+    expect(t.persisted()?.persistence.data).toMatchObject({
+      binding: { delegateId: replacement.id, tierId: "medium" },
+      lastRequest: "Add the second migration step",
+    });
+    replacement.emit({ type: "turn_started", turnId: "recovery" });
+    replacement.emit({ type: "turn_completed", turnId: "recovery" });
+    expect(t.turnState("task")).toEqual(["started", "completed"]);
+  });
+
+  it("attempts recovery only once when the replacement also exhausts its quota", async () => {
+    const t = await begin();
+    t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your usage limit" });
+    await until(() => t.created[1]?.sent.length === 1);
+    t.created[1]!.emit({ type: "turn_started", turnId: "recovery" });
+    t.created[1]!.emit({ type: "turn_failed", turnId: "recovery", error: "You've hit your session limit" });
+    expect(t.turnState("task")).toEqual(["started", "failed"]);
+    expect(t.created).toHaveLength(2);
+  });
+
+  it.each([
+    ["no usage report", []],
+    ["usage above the threshold", [{ ...healthy, windows: [{ id: "5h", label: "Session", usedPct: 96 }] }]],
+    ["an outdated report", [{ ...healthy, fetchedAt: new Date(Date.now() - 3_600_000).toISOString() }]],
+  ] as const)("keeps the original failure when the other model has %s", async (_label, usage) => {
+    const t = await begin({ usage: [...usage] });
+    t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your usage limit" });
+    await until(() => t.turnState("task").includes("failed"));
+    expect(t.created).toHaveLength(1);
+    expect(t.original.archived).toBe(false);
+  });
+
+  it.each([
+    [false, "You've hit your usage limit"],
+    [true, "HTTP 429: Server is temporarily limiting requests (not your usage limit)"],
+    [true, "RESOURCE_EXHAUSTED: The model is overloaded"],
+  ])("preserves ordinary failures and the disabled setting (%s, %s)", async (enabled, error) => {
+    const t = await begin({ enabled });
+    t.original.emit({ type: "turn_failed", turnId: "original", error });
+    expect(t.turnState("task")).toEqual(["started", "failed"]);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it.each([
+    ["RESOURCE_EXHAUSTED: Model quota limit exceeded", "antigravity/claude-opus-5-5"],
+    ["Individual quota reached. Please upgrade your subscription.", null],
+  ])("uses a separate Antigravity pool only when the error is scoped to the model (%s)", async (error, target) => {
+    const picks = RoutingValuesSchema.parse({
+      resumeOnQuota: true,
+      defaultTierId: "medium",
+      tiers: [{
+        id: "medium", name: "Medium",
+        entries: [
+          { id: "neon", provider: "antigravity", model: "gemini-4-neon" },
+          { id: "hydrogen", provider: "antigravity", model: "gemini-4-hydrogen" },
+          { id: "opus", provider: "antigravity", model: "claude-opus-5-5" },
+        ],
+      }],
+    });
+    const usage = [{ providerId: "antigravity", windows: [
+      { id: "gemini-5h", label: "Gemini", usedPct: 25 },
+      { id: "3p-5h", label: "Claude and GPT", usedPct: 10 },
+    ] }];
+    const t = await setup({ values: picks, usage });
+    await t.open();
+    await t.prompt("task", "Transfer the first batch");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "agy" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "agy", error });
+    if (target) {
+      await until(() => t.created[1]?.sent.length === 1);
+      expect(t.created[1]!.config.provider).toBe(target);
+    } else {
+      await until(() => t.turnState("task").includes("failed"));
+      expect(t.created).toHaveLength(1);
+    }
+  });
+});
+
 describe("Auto provider", () => {
   it("routes, relays the reply, and ends the turn with the delegate's usage and Auto's metrics", async () => {
     const t = await setup();

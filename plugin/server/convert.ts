@@ -57,6 +57,12 @@ export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Only explicit quota failures. An HTTP status or a temporary rate limit is not enough. */
+export function isQuotaExhaustion(error: string | undefined): boolean {
+  const message = error?.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED):\s*)+/i, "");
+  return !!message && /^(?:you['’]ve hit your (?:usage|session|weekly|opus|sonnet|individual usage|monthly spend) limit\b|(?:model |individual )?quota (?:limit )?(?:reached|exceeded|exhausted)\b|usage[_ ]limit[_ ](?:reached|exceeded)\b|your AI credits balance is too low to continue\b)/i.test(message);
+}
+
 /**
  * Maps a delegate permission onto the Auto chat. A request the provider schema rejects still
  * reaches the user in a reduced form, so the delegate never waits on a card nobody can see.

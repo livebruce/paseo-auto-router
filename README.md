@@ -81,8 +81,8 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 
 ## How it behaves
 
-- **Sticky delegate.** The first message picks the tier and creates a delegate agent (a child of the Auto chat, in the same workspace). Later messages go to it. The model and tier change only through `/reroute` or when you accept a switch offered under [Existing chats](#existing-chats). The binding lives in Auto's provider persistence, so it survives daemon restarts.
-- **Fallback only before sending, within the tier.** Models that are missing, disabled, unavailable, over their usage limit, or unable to read an attached image are skipped, and a creation failure moves on to the next model in the same tier. After `send`, a failure is reported and nothing is retried elsewhere.
+- **Sticky delegate.** The first message picks the tier and creates a delegate agent (a child of the Auto chat, in the same workspace). Later messages go to it. The model and tier change only through `/reroute` or the options under [Existing chats](#existing-chats), which are off by default. The binding lives in Auto's provider persistence, so it survives daemon restarts.
+- **Fallback only before sending, within the tier.** Models that are missing, disabled, unavailable, over their usage limit, or unable to read an attached image are skipped, and a creation failure moves on to the next model in the same tier. After `send`, a failure is reported and nothing is retried elsewhere, unless you turn on **Resume automatically after quota exhaustion**.
 - **Route note.** Each new delegate is announced in the chat, for example `Auto → Complex · claude/opus (thinking: High) · matched “review”. Skipped codex/gpt-5.5 (5-hour usage at 93%).`
 - **Composer controls.** An Auto chat has its own Thinking, Permissions and Speed controls, set before the first message or at any time after. Auto translates them for whichever provider the chat runs on, and `/reroute` and a replacement delegate keep them.
   - **Thinking:** Auto (the default) uses the tier entry's thinking, or Medium when the entry has none. Low, Medium, High or Max overrides the entry. A level the model lacks becomes the nearest lower one, and the route note says so: `(thinking: High, Max not offered)`. Paseo cannot change thinking on a running model, so a change mid-chat restarts the same model with your next message, with a handoff summary. The note is a warning, because the new chat gets a summary, not the full history; switch back before sending to keep the current one.
@@ -110,13 +110,15 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 - **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. Routing and control changes in one chat run one at a time.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
-Auto keeps the selected model by default. The options under [Existing chats](#existing-chats) let it offer a change before a message is sent. Auto never retries a sent message on another delegate.
+Auto keeps the selected model by default. The options under [Existing chats](#existing-chats) let it offer or make a change. A message that was already sent is continued on another model only after an explicit quota failure, at most once, and only with **Resume automatically after quota exhaustion** on.
 
 ## Existing chats
 
-Both routing checks under **Existing chats** are optional. **Suggest switching when over quota** asks before sending the next message if another candidate in the same tier has known room. Keep using the current model, switch with a history summary, or cancel the message.
+These options are all off by default. **Suggest switching when over quota** asks before sending the next message if another candidate in the same tier has known room. Keep using the current model, switch with a history summary, or cancel the message.
 
 **Check for a new task after inactivity** uses your model classifier after the selected interval. It compares the new message with short excerpts of the current task and the previous request. It offers a different model only when the classifier identifies a clearly new task and that tier's first candidate differs. Continuations, ambiguous requests and classifier failures stay on the current model. A chat saved before this feature records its first activity on its next turn.
+
+**Resume automatically after quota exhaustion** handles an explicit quota failure after dispatch. Auto tries one other model from the same tier with known, recent headroom. It skips models sharing the exhausted provider quota, including the same Antigravity pool. The replacement receives the original request as context, its images and attachments, a chat summary, and an instruction to inspect the workspace before continuing the remaining work. Temporary rate limits and other failures are handled normally.
 
 ## Classifier
 
