@@ -22,6 +22,7 @@ export interface HandoffInput {
   hasOlder: boolean;
   /** The chat's first request, kept when older history is cut so the new model knows the task. */
   firstRequest?: string;
+  interruptedRequest?: string;
   fromTarget: string | null;
   toTarget: string;
   title?: string | null;
@@ -47,6 +48,9 @@ export function buildHandoff(input: HandoffInput): { text: string; includedItems
     `Chat history from this Paseo conversation before Auto moved it from ${input.fromTarget ?? "an unavailable delegate"} to ${input.toTarget}.`,
     ...(input.title?.trim() ? [`Conversation: ${input.title.trim().slice(0, 1_000)}`] : []),
     `Directory: ${input.cwd}`,
+    ...(input.interruptedRequest?.trim()
+      ? [`Interrupted request (context): ${input.interruptedRequest.trim().slice(0, Math.floor(input.budgetChars / 4))}`]
+      : []),
   ].join("\n");
   const wrap = (body: string) => `<chat-history-summary>\n${header}\n\n${body}\n</chat-history-summary>`;
   const budget = Math.max(0, input.budgetChars - wrap("").length);
