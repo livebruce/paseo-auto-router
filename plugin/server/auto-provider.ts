@@ -1142,7 +1142,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (!session.agentId) return reject("Auto could not identify its Paseo agent. Reload the auto-router plugin and try again.");
         if (session.active) {
           const turn = session.active;
-          if (message.delivery === "steer" && has("prompt.steer") && message.input.type === "message" && turn.sent && turn.delegate) {
+          // Not while a resume after quota exhaustion moves the turn: the exhausted delegate would get the message.
+          if (message.delivery === "steer" && has("prompt.steer") && message.input.type === "message" && turn.sent && turn.dispatched && turn.delegate) {
             void steer(session, turn, turn.delegate, message);
             return;
           }

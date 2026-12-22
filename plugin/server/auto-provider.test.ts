@@ -387,6 +387,25 @@ describe("automatic quota recovery", () => {
     expect(t.turnState("task")).toEqual(["started", "completed"]);
   });
 
+  it("does not steer a message into the exhausted model while the resume starts", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const t = await setup({ values, usage: [healthy], create: async (agent) => { if (agent.config.provider === "claude/opus") await gate; } });
+    await t.open();
+    await t.prompt("task", "Add the second migration step");
+    await until(() => t.created[0]?.sent.length === 1);
+    const original = t.created[0]!;
+    original.emit({ type: "turn_started", turnId: "original" });
+    original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your usage limit" });
+    await until(() => t.created.length === 2, "the replacement to be starting");
+    await t.send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: "late", delivery: "steer", input: { type: "message", content: [{ type: "text", text: "Also update the docs" }] } } });
+    await until(() => t.events.some((event) => event.type === "session.prompt_result" && event.clientMessageId === "late"));
+    release();
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(original.sent).toHaveLength(1);
+    expect(t.events.find((event) => event.type === "session.prompt_result" && event.clientMessageId === "late")).toMatchObject({ result: { type: "failed" } });
+  });
+
   it("attempts recovery only once when the replacement also exhausts its quota", async () => {
     const t = await begin();
     t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your usage limit" });
