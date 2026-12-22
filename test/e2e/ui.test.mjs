@@ -170,6 +170,8 @@ try {
   const idleCheck = page.getByTestId("auto-router-idle-route-hours");
   assert(await idleCheck.getByRole("button").first().isDisabled(), "the inactivity check needs a model classifier");
   await idleCheck.getByText("Needs a model classifier. Choose A model under Classifier to use this.").waitFor();
+  const escalate = page.getByTestId("auto-router-escalate");
+  assert(await escalate.getByRole("button").first().isDisabled(), "moving to a harder tier needs a model classifier");
   await choose("auto-router-classifier-mode", "A model");
   await choose("auto-router-classifier-provider", "fixture-planner (test)");
   await (await field("auto-router-preview-input")).fill("Write the docs [classify:Planning]");
@@ -182,6 +184,7 @@ try {
   await page.getByTestId("auto-router-tab-overview").click();
   // Existing chats: both off by default. The inactivity check opens up with a model classifier.
   assert(!(await idleCheck.getByRole("button").first().isDisabled()), "the inactivity check is available with a model classifier");
+  assert(!(await escalate.getByRole("button").first().isDisabled()), "moving to a harder tier is available with a model classifier");
   await choose("auto-router-idle-route-hours", "1 day");
   await page.getByTestId("auto-router-ask-on-quota").getByRole("switch").click();
   await choose("auto-router-classifier-mode", "Keywords only");

@@ -293,7 +293,11 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
               />
               <SettingsSelect
                 label="Move to a harder tier when a message needs it"
-                hint="The classifier checks longer messages in chats below the top tier and acts only when it is clearly sure. Requires a model classifier."
+                hint={
+                  values.classifier.mode === "model"
+                    ? "The classifier checks longer messages in chats below the top tier and acts only when it is clearly sure. Tiers higher in the list count as harder."
+                    : "Needs a model classifier. Choose A model under Classifier to use this."
+                }
                 value={values.escalate}
                 options={[
                   { label: "Off", value: "off" },
@@ -301,6 +305,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                   { label: "Switch automatically", value: "auto" },
                 ]}
                 onValueChange={(escalate) => change((current) => ({ ...current, escalate: escalate as "off" | "ask" | "auto" }))}
+                disabled={values.classifier.mode !== "model"}
                 testID="auto-router-escalate"
               />
               <SettingsSelect

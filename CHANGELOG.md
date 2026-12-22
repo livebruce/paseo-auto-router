@@ -1,13 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
+
+Optional routing for existing chats. Every new option is off by default, in a new **Existing chats** section; with the defaults Auto still picks a model once per chat and keeps it there.
 
 - **Ask before changing the model of an existing chat.** A new **Existing chats** section, off by default: Auto can offer another model in the same tier when the current one is over its usage limit, and, with a model classifier, check after a chosen time without messages whether a follow-up starts a new task. The message waits while you keep the model, switch with a chat summary, or cancel it. Thanks to @LK59 (#4).
 - **Resume once after quota exhaustion.** With **Resume automatically after quota exhaustion** on (off by default, under **Existing chats**), a turn whose model reports an exhausted quota continues once on another model in the same tier with a recent usage reading below its limit. The new model gets a chat summary and the interrupted request, and is told to inspect the workspace before continuing. Rate limits and other errors are reported as before. Thanks to @LK59 (#5).
+- **Move to a harder tier when a message needs it.** With a model classifier, longer follow-ups in a chat below the top tier can be checked against the tiers above it. Auto asks first, or with **Switch automatically** moves on its own, only when the classifier is clearly sure; doubt, errors and a 4 s timeout keep the model, and a tier you decline is not suggested again in that chat. Tiers higher in the list count as harder. Thanks to @LK59.
 - **A message typed while a resume starts is refused, not lost.** For the few seconds before the new model takes over, a follow-up went to the exhausted one, which nobody was listening to. It now gets "Auto is still working on the previous message", so it can be sent again.
 - **A switch you approve never loses the message.** If the chat summary cannot be built, the message goes to the new model without one and the chat says so, as with `/reroute`. If the new model cannot start, the message stays on the current model with a warning.
 - **Model rows no longer collapse with theme plugins.** A model row's on/off switch was React Native's, which renders a hidden checkbox on web. Chat Polish takes the box around any input on a Settings page for a text field and forces it to 32 px, so the second and later rows were squashed and drawn over each other. The switch is now drawn like Paseo's own, without an input.
-- **The inactivity check is greyed out with Keywords only**, says it needs a model classifier, and keeps its value for when you turn one on. Longer intervals read as days.
+- **The inactivity check and the move to a harder tier are greyed out with Keywords only**, say they need a model classifier, and keep their values for when you turn one on. Longer intervals read as days.
 
 ## 1.1.0
 
