@@ -217,8 +217,8 @@ describe("resume routing", () => {
     classifier: { mode: "model", provider: "claude", model: "opus" },
   });
 
-  async function resume(options: { reply?: string; ageHours?: number; usage?: UsageInfo[] } = {}) {
-    const t = await setup({ values, classifierReply: options.reply, usage: options.usage });
+  async function resume(options: { reply?: string; ageHours?: number; usage?: UsageInfo[]; create?: (agent: FakeAgent) => Promise<void> } = {}) {
+    const t = await setup({ values, classifierReply: options.reply, usage: options.usage, ...(options.create ? { create: options.create } : {}) });
     const delegate = new FakeAgent("existing", { provider: "codex/gpt", modeId: "auto" });
     t.agents.set(delegate.id, delegate);
     await t.open({
@@ -300,6 +300,43 @@ describe("resume routing", () => {
     expect(t.delegate.sent).toEqual([]);
     expect(t.created).toEqual([]);
     expect(t.events.some((event) => event.type === "session.permission_resolved")).toBe(true);
+  });
+
+  it("switches without a summary, and says so, when the summary cannot be built", async () => {
+    const t = await resume({ ageHours: 0, usage });
+    const chat = t.agents.get("auto-1")!;
+    const handle = chat.handle.bind(chat);
+    chat.handle = () => {
+      const base = handle();
+      return { ...base, timeline: { ...base.timeline, refetch: async () => Promise.reject(new Error("timeline unavailable")) } };
+    };
+    await t.prompt("next", "Keep working on the filter");
+    await until(() => Boolean(t.choice()));
+    await t.answer("switch");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.created[0]!.sent[0]!.options).not.toHaveProperty("attachments");
+    expect(t.delegate.sent).toEqual([]);
+    expect(t.notes()).toContainEqual(expect.stringContaining("could not build a handoff summary: timeline unavailable"));
+    expect(t.persisted()?.persistence.data).toMatchObject({ binding: { target: "claude/opus" } });
+  });
+
+  it("keeps the current model, and says so, when the chosen model cannot start", async () => {
+    const t = await resume({
+      ageHours: 0,
+      usage,
+      create: async (agent) => {
+        if (agent.config.provider === "claude/opus") throw new Error("login expired");
+      },
+    });
+    await t.prompt("next", "Keep working on the filter");
+    await until(() => Boolean(t.choice()));
+    await t.answer("switch");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.delegate.sent[0]!.text).toBe("Keep working on the filter");
+    expect(t.created.every((agent) => agent.sent.length === 0)).toBe(true);
+    expect(t.notes()).toContainEqual(expect.stringMatching(/The switch failed, so this message stays on codex\/gpt\..*login expired/));
+    expect(t.persisted()?.persistence.data).toMatchObject({ binding: { target: "codex/gpt" } });
   });
 
   it("does not offer a quota switch if the other model has no usage reading", async () => {

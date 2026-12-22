@@ -293,10 +293,15 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
               />
               <SettingsSelect
                 label="Check for a new task after inactivity"
-                hint="The classifier compares recent request text and asks before switching models. Requires a model classifier."
+                hint={
+                  values.classifier.mode === "model"
+                    ? "After this long without a message, the classifier compares the next one with the chat's task. Auto asks before switching models."
+                    : "Needs a model classifier. Choose A model under Classifier to use this."
+                }
                 value={String(values.idleRouteHours)}
-                options={[0, 6, 12, 24, 48, 72, 168].map((hours) => ({ label: hours ? `${hours} hours` : "Off", value: String(hours) }))}
+                options={[...new Set([...IDLE_ROUTE_HOURS, values.idleRouteHours])].sort((a, b) => a - b).map((hours) => ({ label: idleLabel(hours), value: String(hours) }))}
                 onValueChange={(value) => change((current) => ({ ...current, idleRouteHours: Number(value) }))}
+                disabled={values.classifier.mode !== "model"}
                 testID="auto-router-idle-route-hours"
               />
             </SettingsCard>
@@ -352,6 +357,15 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
       )}
     </View>
   );
+}
+
+const IDLE_ROUTE_HOURS = [0, 6, 12, 24, 48, 72, 168];
+
+/** "Off", "6 hours", "1 day", "7 days". A saved value not in the list still gets a label. */
+function idleLabel(hours: number): string {
+  if (!hours) return "Off";
+  if (hours % 24 === 0) return hours === 24 ? "1 day" : `${hours / 24} days`;
+  return `${hours} hours`;
 }
 
 function tierSummary(tier: Tier, values: RoutingValues, providers: ProviderMap | null): string {

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Ask before changing the model of an existing chat.** A new **Existing chats** section, off by default: Auto can offer another model in the same tier when the current one is over its usage limit, and, with a model classifier, check after a chosen time without messages whether a follow-up starts a new task. The message waits while you keep the model, switch with a chat summary, or cancel it. Thanks to @LK59 (#4).
+- **A switch you approve never loses the message.** If the chat summary cannot be built, the message goes to the new model without one and the chat says so, as with `/reroute`. If the new model cannot start, the message stays on the current model with a warning.
+- **Model rows no longer collapse with theme plugins.** A model row's on/off switch was React Native's, which renders a hidden checkbox on web. Chat Polish takes the box around any input on a Settings page for a text field and forces it to 32 px, so the second and later rows were squashed and drawn over each other. The switch is now drawn like Paseo's own, without an input.
+- **The inactivity check is greyed out with Keywords only**, says it needs a model classifier, and keeps its value for when you turn one on. Longer intervals read as days.
+
 ## 1.1.0
 
 - **Antigravity permissions work.** Auto no longer mistakes Antigravity for Codex, so it stops sending Codex-only options (`plan_mode`, `service_tier`) that Antigravity rejected and that kept Gemini models from starting. Ask uses Antigravity's approval-gated mode; Auto-review, which Antigravity lacks, falls back to Ask, not Accept edits. Thanks to @LK59 (#1).

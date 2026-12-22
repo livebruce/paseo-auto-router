@@ -66,6 +66,50 @@ export function Button({ label, a11y, onPress, disabled, theme, testID, tone }: 
   );
 }
 
+/**
+ * An on/off switch drawn like Paseo's own: a pressable with role "switch", a track and a thumb.
+ * React Native's Switch renders an <input type="checkbox"> on web, which theme plugins such as
+ * Chat Polish take for a text field and force to 32 px high, collapsing the card row around it.
+ */
+export function Toggle({ value, onValueChange, label, disabled, theme, testID }: {
+  value: boolean;
+  onValueChange(value: boolean): void;
+  /** What a screen reader says. */
+  label: string;
+  disabled?: boolean;
+  theme: Theme;
+  testID?: string;
+}) {
+  return (
+    <Pressable
+      role="switch"
+      aria-checked={value}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value, disabled: !!disabled }}
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={() => onValueChange(!value)}
+      hitSlop={6}
+      testID={testID}
+      style={{ opacity: disabled ? 0.4 : 1 }}
+    >
+      <View
+        style={{
+          width: 40,
+          height: 22,
+          borderRadius: 11,
+          padding: 2,
+          justifyContent: "center",
+          alignItems: value ? "flex-end" : "flex-start",
+          backgroundColor: value ? theme.colors.statusSuccess : theme.colors.border,
+        }}
+      >
+        <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: "#ffffff", shadowColor: "#000", shadowOpacity: 0.2, shadowRadius: 1, shadowOffset: { width: 0, height: 1 } }} />
+      </View>
+    </Pressable>
+  );
+}
+
 export function Buttons({ children }: { children: ReactNode }) {
   return <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>{children}</View>;
 }

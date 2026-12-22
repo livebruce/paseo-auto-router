@@ -769,11 +769,19 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                 return null;
               }
               if (choice === "switch") {
-                const handoff = await handoffFor(api, session, values, previous.target, target, work.text);
+                // As with /reroute, a missing summary is a warning, not a reason to drop the message.
+                const handoff = await handoffFor(api, session, values, previous.target, target, work.text).catch((error: unknown) => {
+                  notes.push({ key: "handoff", level: "warning", message: `Auto could not build a handoff summary: ${describeError(error)}` });
+                  return null;
+                });
                 if (!current(session, turn)) return null;
-                const started = await startDelegate(api, session, turn, proposal.plan, providers);
-                if (!started) return null;
-                approved = { plan: proposal.plan, started, handoff };
+                // The current model still works, so a switch that cannot start keeps the chat there.
+                const started = await startDelegate(api, session, turn, proposal.plan, providers).catch((error: unknown) => {
+                  notes.push({ key: "switch", level: "warning", message: `The switch failed, so this message stays on ${previous.target}. ${describeError(error)}` });
+                  return null;
+                });
+                if (!current(session, turn)) return null;
+                if (started) approved = { plan: proposal.plan, started, handoff };
               }
             }
             if (!approved) {

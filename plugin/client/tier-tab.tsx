@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { Switch, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { describeEntry, modelChoices, modelOf, providerLabel, providerProblem, quotaState, thinkingChoices, thresholdOf } from "../shared/catalog";
 import { defaultTier, parseKeywords } from "../shared/routing";
 import { AUTO_THINKING_FALLBACK } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, isRiskyPattern, MAX_ENTRIES, type Entry, type Tier } from "../shared/settings";
-import { Button, Buttons, move, THRESHOLDS, tierProblem, type SharedProps } from "./parts";
+import { Button, Buttons, move, THRESHOLDS, tierProblem, Toggle, type SharedProps } from "./parts";
 import { ModelPicker } from "./model-picker";
 
 export interface TierTabProps extends SharedProps {
@@ -235,15 +235,12 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
           )}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <Switch
+          <Toggle
             value={entry.enabled}
             onValueChange={(enabled) => changeEntry(tier.id, entry.id, { enabled })}
-            accessibilityLabel={`Use ${name}`}
+            label={`Use ${name}`}
+            theme={theme}
             testID={`${id}-enabled`}
-            trackColor={{ true: theme.colors.statusSuccess, false: theme.colors.border }}
-            thumbColor="#ffffff"
-            // react-native-web colours the "on" thumb separately.
-            {...({ activeThumbColor: "#ffffff" } as object)}
           />
           <Button label={editing ? "Done" : "Edit"} a11y={editing ? `Done editing ${name}` : `Edit ${name}`} theme={theme} onPress={onToggleEdit} testID={`${id}-edit`} />
           {narrow ? null : order}

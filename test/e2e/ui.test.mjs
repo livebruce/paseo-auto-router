@@ -101,7 +101,17 @@ try {
   await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();
   await page.getByTestId("auto-router-tab-tier-1").click();
   await page.getByTestId("auto-router-tier-1-entry-0").getByText(/5-hour 60% · over the limit/).waitFor();
-  console.log("PASS UI: Overview summarised each tier and previewed a route; a tier tab showed live usage on compact rows");
+  // Model rows hold no <input>: theme plugins such as Chat Polish restyle any input's box as a 32 px text field.
+  assert.equal(await page.locator('[data-testid^="auto-router-tier-1-entry-"] input').count(), 0, "model rows draw their switch without an <input>");
+  const useModel = page.getByTestId("auto-router-tier-1-entry-0-enabled");
+  assert.equal(await useModel.getAttribute("aria-checked"), "true");
+  const savedEnabled = () => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.tiers[1].entries[0].enabled;
+  await useModel.click();
+  await scratch.eventually(() => savedEnabled() === false, "the model to be turned off");
+  assert.equal(await useModel.getAttribute("aria-checked"), "false");
+  await useModel.click();
+  await scratch.eventually(() => savedEnabled() === true, "the model to be turned on again");
+  console.log("PASS UI: Overview summarised each tier and previewed a route; a tier tab showed live usage on compact rows, and its switch turned a model off and on");
 
   await page.getByTestId("auto-router-tab-add").click();
   assert.equal(await (await field("auto-router-tier-4-name")).inputValue(), "Tier 5");
@@ -157,6 +167,9 @@ try {
   // The classifier: off by default; with a model chosen, tiers get a Description and Try it can ask it.
   await page.getByTestId("auto-router-tab-overview").click();
   assert.equal(await page.getByTestId("auto-router-classifier-ask").count(), 0, "no Ask button with keywords only");
+  const idleCheck = page.getByTestId("auto-router-idle-route-hours");
+  assert(await idleCheck.getByRole("button").first().isDisabled(), "the inactivity check needs a model classifier");
+  await idleCheck.getByText("Needs a model classifier. Choose A model under Classifier to use this.").waitFor();
   await choose("auto-router-classifier-mode", "A model");
   await choose("auto-router-classifier-provider", "fixture-planner (test)");
   await (await field("auto-router-preview-input")).fill("Write the docs [classify:Planning]");
@@ -167,12 +180,21 @@ try {
   await page.getByTestId("auto-router-tab-tier-2").click();
   await page.getByTestId("auto-router-tier-2-description").waitFor();
   await page.getByTestId("auto-router-tab-overview").click();
+  // Existing chats: both off by default. The inactivity check opens up with a model classifier.
+  assert(!(await idleCheck.getByRole("button").first().isDisabled()), "the inactivity check is available with a model classifier");
+  await choose("auto-router-idle-route-hours", "1 day");
+  await page.getByTestId("auto-router-ask-on-quota").getByRole("switch").click();
   await choose("auto-router-classifier-mode", "Keywords only");
   await scratch.eventually(() => {
     const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
-    return values.classifier?.mode === "keywords" && values.classifier.provider === "fixture-planner";
-  }, "the classifier setting to be saved");
-  console.log("PASS UI: choosing a classifier model showed tier descriptions and an Ask button that ran the model and named its tier");
+    return values.classifier?.mode === "keywords" && values.classifier.provider === "fixture-planner" && values.idleRouteHours === 24 && values.askOnQuota === true;
+  }, "the classifier and existing-chat settings to be saved");
+  assert(await idleCheck.getByRole("button").first().isDisabled(), "back to keywords only, the inactivity check is off but keeps its value");
+  await idleCheck.getByText("1 day").waitFor();
+  // Later chats here should run as before, so the quota choice goes off again.
+  await page.getByTestId("auto-router-ask-on-quota").getByRole("switch").click();
+  await scratch.eventually(() => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.askOnQuota === false, "the quota choice to be turned off");
+  console.log("PASS UI: choosing a classifier model showed tier descriptions and an Ask button that ran the model and named its tier; the inactivity check needs that model and the existing-chat settings saved");
 
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
