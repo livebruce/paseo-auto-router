@@ -124,6 +124,26 @@ export interface QuotaState {
   summary: string;
   /** For example "from 3 h ago", when the reading is old. */
   age?: string;
+  /** For example "resets in 40 min", when the fullest window says when. */
+  resets?: string;
+  /**
+   * Over the limit, but every window over it resets within the hour and still has a little room, so
+   * a running chat loses less by staying than by moving to another model.
+   */
+  resetsSoon?: boolean;
+}
+
+const RESET_SOON_MS = 60 * 60_000;
+/** Above this a model is too close to stopping to wait for its reset. */
+const NEARLY_EXHAUSTED_PCT = 97;
+
+function resetsIn(resetsAt: string | null | undefined, now: number): string | undefined {
+  const ms = resetsAt ? Date.parse(resetsAt) - now : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 90) return `resets in ${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `resets in ${hours} h` : `resets in ${Math.round(hours / 24)} days`;
 }
 
 const STALE_MS = 15 * 60_000;
@@ -171,11 +191,17 @@ export function quotaState(
   if (!report || windows.length === 0) return { level: "unknown", summary: "usage unknown" };
   const peak = windows.reduce((top, window) => (window.usedPct > top.usedPct ? window : top));
   const fetched = report.fetchedAt ? Date.parse(report.fetchedAt) : NaN;
+  const resets = resetsIn(peak.resetsAt, now);
+  const full = windows.filter((window) => window.usedPct > threshold);
+  const resetsSoon = full.length > 0 && full.every((window) =>
+    window.usedPct < NEARLY_EXHAUSTED_PCT && window.resetsAt && Date.parse(window.resetsAt) - now <= RESET_SOON_MS);
   return {
     level: peak.usedPct > threshold ? "over" : "ok",
     peak,
     summary: windows.map((window) => `${window.label} ${Math.round(window.usedPct)}%`).join(" · "),
     ...(Number.isFinite(fetched) && now - fetched > STALE_MS ? { age: `from ${ago(now - fetched)}` } : {}),
+    ...(resets ? { resets } : {}),
+    ...(resetsSoon ? { resetsSoon } : {}),
   };
 }
 

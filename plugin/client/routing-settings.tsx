@@ -279,7 +279,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             <SettingsCard>
               <SettingsSwitch
                 label="Suggest switching when over quota"
-                hint="Ask before sending a follow-up if another model in the same tier has quota."
+                hint="Ask before sending a follow-up if another model in the same tier has quota. Not when the limit resets within the hour."
                 value={values.askOnQuota}
                 onValueChange={(askOnQuota) => change((current) => ({ ...current, askOnQuota }))}
                 testID="auto-router-ask-on-quota"

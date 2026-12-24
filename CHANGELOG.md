@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+
+Found by reading back three weeks of real routing history.
+
+- **Handoff summaries keep your messages.** A summary was built from the chat's last 80 rows, and in a busy chat those could all be tool calls, so the new model got none of your recent requests. Auto now reads back until the summary is full, and keeps your messages first, then replies, then tool calls.
+- **Going back to a model reopens its session.** A chat that returns within 24 hours to a model it ran on, at the same thinking level, continues that session with its full history and a summary of only what it missed, instead of starting blank.
+- **No switch question for a limit that resets within the hour.** The chat stays, and the warning says when: `which resets in 40 min`. Above 97% Auto still asks.
+- **The harder-tier check no longer holds up messages for nothing.** It is skipped when no helper is ready, sees the previous request for context, and pauses for five messages after three checks in a row that changed nothing, unless keywords point to a harder tier.
+- **A classifier helper that waited too long is no longer treated as warm.** Paseo stops idle runtimes after an hour, after which the first question often missed the short deadline. Such a helper is replaced when a chat opens, or gets the longer deadline.
+- **A classifier helper that fails to start is tried again**, up to three times, and one that hangs is given up after 45 s.
+- **A local routing log** in `plugin-data/auto-router/routing.jsonl` records decisions and timings, never message text.
+- **New description:** "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder."
+- Stopping a chat while an approved switch was starting left the new model's chat open; it is now archived.
+
 ## 1.2.0
 
 Optional routing for existing chats. Every new option is off by default, in a new **Existing chats** section; with the defaults Auto still picks a model once per chat and keeps it there.

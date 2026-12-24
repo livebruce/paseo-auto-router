@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { TimelineRelay } from "./relay";
-import { buildHandoff } from "./handoff";
+import { buildHandoff, handoffIsFull } from "./handoff";
 import { mapPermission, splitContent } from "./convert";
 import type { DelegateItem, DelegatePermission } from "./types";
 
@@ -110,6 +110,48 @@ describe("buildHandoff", () => {
     expect(result.text.length).toBeLessThanOrEqual(2_000);
     expect(result.text).toContain("[Message truncated]");
     expect(result.text).toContain("END");
+  });
+
+  it("keeps the user's messages and the replies when the newest rows are all tool calls", () => {
+    const tool = (index: number) => ({ type: "tool_call", name: "Bash", status: "completed", detail: { command: `run step ${index} ${"y".repeat(150)}` } });
+    const entries = [
+      ...Array.from({ length: 6 }, (_, index) => [{ type: "user_message", text: `request ${index}` }, { type: "assistant_message", text: `answer ${index} ${"z".repeat(300)}` }]).flat(),
+      ...Array.from({ length: 300 }, (_, index) => tool(index)),
+    ];
+    const result = buildHandoff({ ...base, hasOlder: true, budgetChars: 8_000, entries, firstRequest: "the very first request" })!;
+    expect(result.text.length).toBeLessThanOrEqual(8_000);
+    expect(result.userMessages).toBe(6);
+    for (let index = 0; index < 6; index++) expect(result.text).toContain(`User: request ${index}`);
+    expect(result.text).toContain("answer 5");
+    expect(result.text).toContain("run step 299");
+    expect(result.text).not.toContain("run step 0 ");
+    expect(result.text).toContain("User (first request): the very first request");
+    expect(result.text.indexOf("request 0")).toBeLessThan(result.text.indexOf("request 5"));
+    expect(result.text.indexOf("answer 5")).toBeLessThan(result.text.indexOf("run step 299"));
+  });
+
+  it("does not let one long paste crowd out the other requests", () => {
+    const entries = [{ type: "user_message", text: "use Postgres" }, { type: "user_message", text: `log ${"p".repeat(50_000)}` }, { type: "user_message", text: "now fix it" }];
+    const result = buildHandoff({ ...base, hasOlder: false, budgetChars: 5_000, entries })!;
+    expect(result.text.length).toBeLessThanOrEqual(5_000);
+    expect(result.text).toContain("User: use Postgres");
+    expect(result.text).toContain("User: now fix it");
+  });
+
+  it("stays within every budget", () => {
+    const kinds = ["user_message", "assistant_message", "tool_call"];
+    const entries = Array.from({ length: 90 }, (_, index) => ({ type: kinds[index % 3]!, name: "t", text: "w".repeat((index * 137) % 4_000) }));
+    for (const budgetChars of [2_000, 3_333, 24_000, 100_000]) {
+      expect(buildHandoff({ ...base, hasOlder: true, budgetChars, entries, firstRequest: "f".repeat(4_000) })!.text.length).toBeLessThanOrEqual(budgetChars);
+    }
+  });
+
+  it("knows when more history could still add something", () => {
+    const tools = Array.from({ length: 500 }, () => ({ type: "tool_call", name: "Bash", detail: { command: "x".repeat(160) } }));
+    expect(handoffIsFull(tools, 2_000)).toBe(false);
+    expect(handoffIsFull([{ type: "user_message", text: "x".repeat(50_000) }], 2_000)).toBe(false);
+    const talk = Array.from({ length: 20 }, () => [{ type: "user_message", text: "x".repeat(200) }, { type: "assistant_message", text: "y".repeat(200) }]).flat();
+    expect(handoffIsFull(talk, 2_000)).toBe(true);
   });
 
   it("returns null when there is nothing to hand off", () => {

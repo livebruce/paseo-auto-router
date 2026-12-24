@@ -72,7 +72,7 @@ interface Active {
  * A deterministic provider. Its reply names the provider and its session key, so a test can tell
  * which native session answered. Markers in the prompt choose behavior:
  * `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
- * `[two-messages]` answers with two assistant messages. `fixture-broken` never opens. The reasoning
+ * `[two-messages]` answers with two assistant messages, `[many-tools]` runs 450 tool calls first. `fixture-broken` never opens. The reasoning
  * row names the thinking level the session opened with. It offers a `/tidy` command, takes a
  * message mid-turn as a steer, and reports usage and a metric when a turn completes.
  */
@@ -219,6 +219,22 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           );
           return;
         }
+        // Auto's harder-tier check: `[harder:Name]` in the latest request names that tier.
+        if (raw.includes("A coding chat runs on a model tier")) {
+          const latest = raw.match(/"latestRequest":"((?:[^"\\]|\\.)*)"/)?.[1] ?? "";
+          const tier = latest.match(/\[harder:([^\]]+)\]/)?.[1];
+          const active: Active = { id: message.clientMessageId, timers: [] };
+          session.active = active;
+          emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
+          emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
+          active.timers.push(
+            setTimeout(() => {
+              item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: tier ? `{"escalate":true,"tier":"${tier}","why":"needs planning"}` : '{"escalate":false}' });
+              finish(sessionId, active, "completed");
+            }, 60),
+          );
+          return;
+        }
         const active: Active = { id: message.clientMessageId, timers: [] };
         session.active = active;
         item(sessionId, { id: `user:${active.id}`, type: "user_message", text, clientMessageId: active.id });
@@ -230,6 +246,16 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
         item(sessionId, { id: `config:${active.id}`, type: "reasoning", text: `Running in ${session.mode} mode with options ${JSON.stringify(session.options)}.` });
         item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "shell", command: "ls fixtures" } });
+        const envelope = raw.match(summary)?.[0];
+        if (envelope) {
+          const users = envelope.split("\n").filter((line) => line.startsWith("User: "));
+          item(sessionId, { id: `summary:${active.id}`, type: "reasoning", text: `Summary (${envelope.includes("You worked on this Paseo conversation earlier") ? "since I left" : "whole chat"}) with requests: ${users.join(" | ")}` });
+        }
+        if (text.includes("[many-tools]")) {
+          for (let index = 0; index < 450; index++) {
+            item(sessionId, { id: `many:${active.id}:${index}`, type: "tool_call", callId: `many-${active.id}-${index}`, name: "inspect", status: "completed", error: null, detail: { type: "shell", command: `ls fixtures/${index}`, output: "", exitCode: 0 } });
+          }
+        }
         const stream = () => {
           item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "completed", error: null, detail: { type: "shell", command: "ls fixtures", output: "notes.md", exitCode: 0 } });
           // Growing snapshots under one ID: Paseo turns these into deltas.

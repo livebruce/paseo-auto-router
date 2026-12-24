@@ -295,6 +295,8 @@ try {
   console.error(scratch.failureContext());
   process.exitCode = 1;
 } finally {
-  await browser.close();
+  // Some Chrome and playwright-core pairs never answer close(), which left the suite running for ever.
+  const closed = await Promise.race([browser.close().then(() => true), new Promise((done) => setTimeout(done, 10_000, false))]);
   await scratch.stop();
+  if (!closed) process.exit();
 }
