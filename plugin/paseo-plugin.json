@@ -1,7 +1,7 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "Routes each chat to a fast or strong model by its first message, and keeps the chat there.",
+  "description": "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder.",
   "icon": "icon.png",
   "media": [
     "media/01-hero.png",

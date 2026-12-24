@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutingValuesSchema } from "../shared/settings";
-import { classifierPrompt, classify, closeClassifiers, parseVerdict, sweepClassifiers, WARM_PROMPT, warmClassifier } from "./classifier";
+import { classifierPrompt, classifierReady, classify, closeClassifiers, escalationPrompt, parseVerdict, sweepClassifiers, WARM_FOR_MS, WARM_PROMPT, warmClassifier } from "./classifier";
 import type { PaseoApi } from "./types";
 
 const values = RoutingValuesSchema.parse({
@@ -204,6 +204,86 @@ describe("classify", () => {
     const verdict = await classify({ api, values, providers: loading, text: "Hello" });
     expect(verdict.tier?.id).toBe("simple");
     expect(created[0]!.config).toMatchObject({ modeId: "plan" });
+  });
+});
+
+describe("a waiting helper over time", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+  const ok = async () => ({ status: "idle", lastMessage: "Simple" });
+
+  it("gives a helper whose runtime the daemon has stopped the longer deadline, and says so", async () => {
+    const { api, created } = fakeApi(ok);
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(WARM_FOR_MS - 1_000);
+    expect(classifierReady(api, values, providers)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const verdict = await classify({ api, values, providers, text: "a" });
+    expect(verdict).toMatchObject({ cold: true, answered: true, reason: expect.stringMatching(/ while it started$/) });
+    expect(created[0]!.runs).toBe(2);
+  });
+
+  it("replaces a helper that waited too long when a chat opens, and leaves a warm one alone", async () => {
+    const { api, created } = fakeApi(ok);
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(WARM_FOR_MS / 2);
+    warmClassifier(api, values, providers);
+    expect(created).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(WARM_FOR_MS);
+    expect(created).toHaveLength(1);
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(created.map((helper) => helper.archived)).toEqual([true, false]);
+  });
+
+  it("tries a helper that failed to start again, a few times and then not", async () => {
+    let working = false;
+    const { api, created } = fakeApi(async () => (working ? ok() : { status: "error", lastMessage: null, error: "offline" }));
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(created).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(created).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(created).toHaveLength(4);
+    expect(created.every((helper) => helper.archived)).toBe(true);
+    working = true;
+    expect(classifierReady(api, values, providers)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(classifierReady(api, values, providers)).toBe(true);
+    expect(created).toHaveLength(5);
+  });
+
+  it("gives up on a helper that hangs while starting", async () => {
+    const { api, created } = fakeApi(ok, [], 60_800);
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(51_000);
+    expect(created).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(created[0]!.archived).toBe(true);
+  });
+
+  it("stops trying once the classifier is off or the plugin stops", async () => {
+    const { api, created } = fakeApi(async () => ({ status: "error", lastMessage: null }));
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(1);
+    warmClassifier(api, { ...values, classifier: { ...values.classifier, mode: "keywords" } }, providers);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(created).toHaveLength(1);
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(1);
+    closeClassifiers();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(created).toHaveLength(2);
+  });
+});
+
+describe("escalationPrompt", () => {
+  it("shows the previous request as context only", () => {
+    const [simple, , complex] = values.tiers;
+    const prompt = escalationPrompt("Go ahead, then compare", { current: simple!, harder: [complex!], previousRequest: "Redesign the sync engine" });
+    expect(prompt).toContain('{"previousRequest":"Redesign the sync engine","latestRequest":"Go ahead, then compare"}');
+    expect(prompt).toContain("Judge the latest request only.");
   });
 });
 

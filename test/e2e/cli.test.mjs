@@ -1,6 +1,6 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
@@ -147,8 +147,12 @@ async function scenarios() {
   assert.match(await notes(autoId), /delegate is no longer available/);
   const replacement = answeredBy(log, "fixture-planner", "Plan after the delegate was archived");
   assert.equal(replacement.attachments, "handoff-summary");
-  assert.notEqual(replacement.key, planner.key);
-  console.log("PASS: an archived delegate was replaced with a handoff summary");
+  // The chat ran on this model before, so its earlier session comes back rather than a blank one.
+  assert.equal(replacement.key, planner.key);
+  assert.match(log, /Summary \(since I left\) with requests: .*Finish the task with the builder\..*Keep going/);
+  assert.doesNotMatch(log, /Summary \(since I left\) with requests: .*Plan a verification task/);
+  assert.match(await notes(autoId), /continues its earlier session in this chat/);
+  console.log("PASS: an archived delegate was replaced by the chat's earlier session, with a summary of only what it missed");
 
   const quota = run("Check the quota");
   assert.equal(quota.status, "completed");
@@ -211,6 +215,28 @@ async function scenarios() {
   assert.match(await notes(resumed.agentId), /fixture-builder\/fixture exhausted its quota\. Resuming on fixture-spare\/fixture/);
   setRouting(ROUTING);
   console.log("PASS: an explicit quota failure resumed once on a model with headroom without resending the original message");
+
+  // A long run of tool calls does not push the user's requests out of the summary.
+  const busy = run("Only use the paper account");
+  assert.equal(send(busy.agentId, "Sort the shelves [many-tools]").status, "completed");
+  assert.equal(send(busy.agentId, "/reroute fixture-spare/fixture Take it from here.").status, "completed");
+  assert.match(logs(busy.agentId), /Summary \(whole chat\) with requests: User: Only use the paper account \| User: Sort the shelves \[many-tools\]/);
+  console.log("PASS: after 450 tool calls the handoff summary still held every request");
+
+  // Away and back: the first model's session and history are used again, across a daemon restart.
+  const firstKey = answeredBy(logs(busy.agentId), "fixture-builder", "Only use the paper account").key;
+  await scratch.restart();
+  await (await hostClient()).setAgentMode(busy.agentId, "full-access");
+  assert.equal(send(busy.agentId, "/reroute fixture-builder/fixture Back to you.").status, "completed");
+  const back = answeredBy(logs(busy.agentId), "fixture-builder", "Back to you.");
+  assert.equal(back.key, firstKey);
+  assert.equal(back.attachments, "handoff-summary");
+  await eventually(() => delegatesOf(busy.agentId).length === 1, "the other delegate to be archived");
+  const returned = idOf(delegatesOf(busy.agentId)[0]);
+  assert.equal(inspect(returned).Mode, "full-access", "an earlier session takes the chat's current permissions");
+  assert.equal(send(busy.agentId, "And one more").status, "completed");
+  assert.equal(answeredBy(logs(busy.agentId), "fixture-builder", "And one more").key, firstKey);
+  console.log("PASS: moving back to a model reopened its earlier session after a restart, with the chat's current permissions");
 
   const spread = run("Spread the load");
   assert.equal(spread.status, "completed");
@@ -331,6 +357,25 @@ async function scenarios() {
   answeredBy(logs(slow.agentId), "fixture-builder", "Write the notes [classify-slow]");
   console.log("PASS: the classifier routed an unmatched message, keywords still won, and a slow classifier fell back to the default tier with a note");
 
+  // The harder-tier check: it moves a chat up when told to, and stays otherwise.
+  setRouting({ ...ROUTING, escalate: "auto", classifier: { mode: "model", provider: "fixture-planner", model: "fixture" } });
+  const rising = run("Write the glossary [classify:Default]");
+  assert.match(await notes(rising.agentId), /Auto → Default · fixture-builder\/fixture/);
+  const warmHelper = () => eventually(() => {
+    const waiting = running(helpers());
+    return waiting.length === 1 && /idle/i.test(inspect(waiting[0].id).Status) && logs(waiting[0].id).includes("Reply with only the word ready") && logs(waiting[0].id).includes(" received ");
+  }, "a warmed-up classifier helper");
+  await warmHelper();
+  assert.equal(send(rising.agentId, "Add three more entries to the glossary please").status, "completed");
+  answeredBy(logs(rising.agentId), "fixture-builder", "Add three more entries to the glossary please");
+  await warmHelper();
+  const harder = "Restructure the glossary around the new domain model [harder:Planning]";
+  assert.equal(send(rising.agentId, harder).status, "completed");
+  assert.equal(answeredBy(logs(rising.agentId), "fixture-planner", harder).attachments, "handoff-summary");
+  assert.match(await notes(rising.agentId), /Auto → Planning · fixture-planner\/fixture \(thinking: High\) · harder task · needs planning/);
+  setRouting({ ...ROUTING, classifier: { mode: "model", provider: "fixture-planner", model: "fixture" } });
+  console.log("PASS: the harder-tier check kept an ordinary follow-up in place and moved a harder one up");
+
   // Each question had a helper of its own, archived after its answer; one started helper waits for the next.
   assert.match(await notes(run("Write the readme [classify:Planning]").agentId), /classified by fixture-planner\/fixture/);
   const before = await eventually(() => {
@@ -351,6 +396,18 @@ async function scenarios() {
     throw new Error(`${error.message}: ${JSON.stringify(helpers().map(({ id, status, archivedAt, createdAt }) => ({ id, status, archivedAt, createdAt })))} (before: ${before[0].id})`);
   });
   console.log("PASS: after a crash, the leftover classifier helper was archived and a new one answered");
+
+  // A full model that resets within the hour keeps its chat, even with a spare model and the question on.
+  writeFileSync(join(scratch.home, "fixture-usage.json"), JSON.stringify({ "fixture-builder": { usedPct: 92, resetsAt: new Date(Date.now() + 40 * 60_000).toISOString() } }));
+  setRouting({ ...withSpare, quotaThreshold: 100 });
+  const patient = run("Write the footnotes");
+  answeredBy(logs(patient.agentId), "fixture-builder", "Write the footnotes");
+  await scratch.restart();
+  setRouting({ ...withSpare, quotaThreshold: 90, askOnQuota: true });
+  assert.equal(send(patient.agentId, "Write more footnotes").status, "completed");
+  answeredBy(logs(patient.agentId), "fixture-builder", "Write more footnotes");
+  assert.match(await notes(patient.agentId), /fixture-builder\/fixture is at 92% of its 5-hour limit, which resets in \d+ min\. This chat stays on it until then/);
+  console.log("PASS: a chat whose model has room again within the hour stayed on it and said when");
 
   setRouting(ROUTING_V1, 1);
   const migrated = run("Review the migration");
@@ -398,6 +455,23 @@ async function scenarios() {
   assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture \(thinking: Low, Medium not offered\): failed to start: fixture-broken cannot start/);
   console.log("PASS: when no model can start, the chat shows why");
 
+  // Every decision above is in the local log, and nothing anyone typed is.
+  const logFile = join(scratch.home, "plugin-data/auto-router/routing.jsonl");
+  const events = readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const has = (match) => assert(events.some((event) => Object.entries(match).every(([key, value]) => event[key] === value)), `no ${JSON.stringify(match)} in the routing log`);
+  has({ type: "route", cause: "first-message", chat: autoId, tier: "Planning", to: "fixture-planner/fixture" });
+  has({ type: "route", cause: "reroute", chat: busy.agentId, returned: true, to: "fixture-builder/fixture" });
+  has({ type: "route", cause: "lost", chat: autoId, returned: true });
+  has({ type: "route", cause: "quota-exhausted", chat: resumed.agentId });
+  has({ type: "route", cause: "harder-tier", chat: rising.agentId, tier: "Planning" });
+  has({ type: "classify", purpose: "harder-tier", outcome: "stay", chat: rising.agentId });
+  has({ type: "classify", purpose: "first-message", outcome: "answered", chat: classified.agentId, tier: "Planning" });
+  has({ type: "classify", purpose: "first-message", outcome: "failed", chat: slow.agentId });
+  has({ type: "choice", about: "over-quota", choice: "switch", chat: review.agentId });
+  has({ type: "quota", outcome: "stay-reset-soon", chat: patient.agentId });
+  assert.doesNotMatch(readFileSync(logFile, "utf8"), /verification task|paper account|glossary|footnotes|needs planning/);
+  assert.equal(statSync(logFile).mode & 0o777, 0o600);
+  console.log("PASS: the routing log held every decision, no message text, and is private to the user");
 
   command(["agent", "archive", autoId]);
   await eventually(

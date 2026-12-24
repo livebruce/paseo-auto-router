@@ -1,8 +1,8 @@
 {
   "name": "paseo-auto-router",
   "private": true,
-  "version": "1.2.0",
-  "description": "Routes each chat to a fast or strong model by its first message, and keeps the chat there.",
+  "version": "1.3.0",
+  "description": "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

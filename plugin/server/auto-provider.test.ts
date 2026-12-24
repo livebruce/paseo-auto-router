@@ -1,6 +1,7 @@
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { beforeEach, describe, expect, it } from "vitest";
 import { closeClassifiers } from "./classifier";
+import type { RouteEvent } from "./route-log";
 import type { UsageInfo } from "../shared/catalog";
 import { RoutingValuesSchema, type RoutingValues } from "../shared/settings";
 import { AGENT_ID_ENV, createAutoProvider, DELEGATE_METADATA_KEY, delegateRoute } from "./auto-provider";
@@ -19,6 +20,11 @@ class FakeAgent {
   /** The host no longer has the agent: refresh reads null. */
   deleted = false;
   reloads = 0;
+  reloadError?: Error;
+  /** Prompts given to `run`, for the classifier helper. */
+  asked: string[] = [];
+  /** This chat's rows, oldest first, when a test needs more than one. */
+  rows: Array<{ item: Record<string, unknown>; timestamp: string }> | null = null;
   answers: unknown[] = [];
   options: Record<string, unknown> = {};
   activeTurn: { turnId: string } | null = null;
@@ -57,6 +63,10 @@ class FakeAgent {
       },
       async reload() {
         agent.reloads++;
+        if (agent.reloadError) throw agent.reloadError;
+        // Like the host, reopening an archived agent restores it.
+        agent.archived = false;
+        return this.refresh();
       },
       async send(text: string, options: Record<string, unknown> = {}) {
         if (agent.sendGate) await agent.sendGate;
@@ -72,7 +82,8 @@ class FakeAgent {
       async commands() {
         return { agentId: agent.id, commands: [{ name: "compact", description: "Compact the chat", argumentHint: "" }], error: null, requestId: "r" };
       },
-      async run() {
+      async run(prompt: string) {
+        agent.asked.push(prompt);
         return { status: "idle", final: null, error: null, lastMessage: agent.reply };
       },
       async archive() {
@@ -85,7 +96,12 @@ class FakeAgent {
           const stop = () => agent.listeners.delete(listener);
           return Object.assign(stop, { ready: Promise.resolve() });
         },
-        async refetch() {
+        async refetch(options: { direction?: string; limit?: number; cursor?: { seq: number } } = {}) {
+          if (agent.rows) {
+            const end = options.direction === "before" ? options.cursor!.seq : agent.rows.length;
+            const start = Math.max(0, end - (options.limit ?? 100));
+            return { entries: agent.rows.slice(start, end), hasOlder: start > 0, startCursor: { epoch: "e", seq: start } };
+          }
           return { entries: [{ item: { type: "user_message", text: "First question" } }], hasOlder: false };
         },
       },
@@ -169,7 +185,8 @@ async function setup({
       listModels: async () => ({ models: [] }),
     },
   } as unknown as PaseoApi;
-  const provider = createAutoProvider({ host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}) });
+  const recorded: RouteEvent[] = [];
+  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}) });
   const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
@@ -192,7 +209,7 @@ async function setup({
   const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
   const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
   const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
-  return { agents, created, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+  return { recorded, agents, created, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
 }
 
 async function until(check: () => boolean, label = "condition") {
@@ -348,9 +365,188 @@ describe("resume routing", () => {
   });
 });
 
+describe("a full model that has room again soon", () => {
+  const values = RoutingValuesSchema.parse({ ...VALUES, askOnQuota: true });
+  const usage = (usedPct: number, minutes: number): UsageInfo[] => [
+    { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct, resetsAt: new Date(Date.now() + minutes * 60_000 + 5_000).toISOString() }] },
+    { providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] },
+  ];
+  async function followUp(report: UsageInfo[]) {
+    const t = await setup({ values, usage: report });
+    const delegate = new FakeAgent("existing", { provider: "codex/gpt", modeId: "auto" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "codex/gpt", reason: "no keywords matched", delegateId: delegate.id, tierId: "medium", entryId: "m1" } });
+    await t.prompt("next", "Keep working on the filter");
+    return { ...t, delegate, asked: () => t.events.some((event) => event.type === "session.permission") };
+  }
+
+  it("keeps the chat there and says when", async () => {
+    const t = await followUp(usage(92, 40));
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.asked()).toBe(false);
+    expect(t.notes()).toContainEqual(expect.stringContaining("codex/gpt is at 92% of its 5-hour limit, which resets in 40 min. This chat stays on it until then; use /reroute"));
+    expect(t.recorded).toContainEqual(expect.objectContaining({ type: "quota", outcome: "stay-reset-soon", usedPct: 92 }));
+  });
+
+  it.each([
+    ["the reset is hours away", 92, 180, "resets in 3 h"],
+    ["it is nearly exhausted", 98, 40, "resets in 40 min"],
+  ])("still offers a switch when %s", async (_label, usedPct, minutes, when) => {
+    const t = await followUp(usage(usedPct, minutes));
+    await until(t.asked);
+    expect(t.events.find((event) => event.type === "session.permission")).toMatchObject({ request: { description: expect.stringContaining(when) } });
+    expect(t.delegate.sent).toEqual([]);
+  });
+});
+
+describe("moving between models", () => {
+  const done = (agent: FakeAgent, turnId: string) => {
+    agent.emit({ type: "turn_started", turnId });
+    agent.emit({ type: "turn_completed", turnId });
+  };
+  const row = (type: string, text: string, at = Date.now()) => ({ item: { type, text }, timestamp: new Date(at).toISOString() });
+
+  async function awayAndBack(change?: (first: FakeAgent) => void) {
+    const t = await setup();
+    const chat = t.agents.get("auto-1")!;
+    chat.rows = [row("user_message", "Before the move", Date.now() - 60_000)];
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const first = t.created[0]!;
+    done(first, "t1");
+    await t.command("m2", "reroute", "claude/opus Take over");
+    await until(() => t.created[1]?.sent.length === 1);
+    await until(() => first.archived);
+    chat.rows.push(row("user_message", "Said while away"), row("assistant_message", "Done while away"));
+    done(t.created[1]!, "t2");
+    change?.(first);
+    await t.command("m3", "reroute", "codex/gpt Carry on");
+    return { ...t, first, second: t.created[1]! };
+  }
+
+  it("goes back to the earlier session with only what happened since", async () => {
+    const t = await awayAndBack();
+    await until(() => t.first.sent.length === 2);
+    expect(t.created).toHaveLength(2);
+    expect(t.first.archived).toBe(false);
+    const [handoff] = t.first.sent[1]!.options.attachments as Array<{ text: string }>;
+    expect(handoff!.text).toContain("You worked on this Paseo conversation earlier");
+    expect(handoff!.text).toContain("Said while away");
+    expect(handoff!.text).not.toContain("Before the move");
+    await until(() => t.second.archived);
+    expect(t.notes().at(-1)).toContain("continues its earlier session");
+    expect(t.persisted()?.persistence.data).toMatchObject({ binding: { delegateId: t.first.id }, parked: [{ model: "claude/opus", delegateId: t.second.id }] });
+    expect(t.recorded.filter((event) => event.type === "route")).toMatchObject([
+      { cause: "first-message", to: "codex/gpt", returned: false },
+      { cause: "reroute", from: "codex/gpt", to: "claude/opus", returned: false },
+      { cause: "reroute", from: "claude/opus", to: "codex/gpt", returned: true, handoffUserMessages: 1 },
+    ]);
+  });
+
+  it.each([
+    ["cannot be reopened", (first: FakeAgent) => void (first.reloadError = new Error("session file missing"))],
+    ["was deleted", (first: FakeAgent) => void (first.deleted = true)],
+    ["is in use on its own", (first: FakeAgent) => void (first.archived = false)],
+  ])("starts a new session with a full summary when the earlier one %s", async (_label, change) => {
+    const t = await awayAndBack(change);
+    await until(() => t.created[2]?.sent.length === 1);
+    expect(t.first.sent).toHaveLength(1);
+    const [handoff] = t.created[2]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(handoff!.text).toContain("Before the move");
+    expect(t.turnState("m3")).toEqual(["started"]);
+  });
+
+  it.each([["auto", true], ["high", false]] as const)("goes back to a session started before thinking levels were known, with thinking on %s: %s", async (thinking, returns) => {
+    const t = await setup();
+    const earlier = new FakeAgent("earlier", { provider: "claude/opus", modeId: "default" });
+    earlier.archived = true;
+    const now = new FakeAgent("now", { provider: "codex/gpt", modeId: "auto" });
+    t.agents.set(earlier.id, earlier).set(now.id, now);
+    await t.open({
+      key: "k",
+      controls: { mode: "ask", thinking, speed: "normal" },
+      binding: { target: "codex/gpt", reason: "chosen with /reroute", delegateId: now.id },
+      parked: [{ model: "claude/opus", thinking: "", delegateId: earlier.id, leftAt: Date.now() - 1_000 }],
+    });
+    await t.command("m1", "reroute", "claude/opus Carry on");
+    await until(() => (returns ? earlier : t.created[0])?.sent.length === 1);
+    expect(t.created).toHaveLength(returns ? 0 : 1);
+    if (returns) expect(t.notes().at(-1)).toMatch(/^Auto → claude\/opus · chosen/);
+  });
+
+  it("brings the earlier session to the chat's current permissions", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    done(t.created[0]!, "t1");
+    await t.command("m2", "reroute", "claude/opus Take over");
+    await until(() => t.created[1]?.sent.length === 1);
+    done(t.created[1]!, "t2");
+    await until(() => t.created[0]!.archived);
+    await t.send({ type: "session.configure", sessionId: "s1", requestId: "cfg", changes: { mode: "full-access" } });
+    await t.command("m3", "reroute", "codex/gpt Carry on");
+    await until(() => t.created[0]!.sent.length === 2);
+    expect(t.created[0]!.sent[1]!.options.sessionMode).toBe("full-access");
+  });
+
+  it("reads back past a long run of tool calls for the summary", async () => {
+    const t = await setup();
+    const at = Date.now() - 60_000;
+    t.agents.get("auto-1")!.rows = [
+      row("user_message", "Only trade in the paper account", at),
+      row("assistant_message", "Understood", at),
+      ...Array.from({ length: 700 }, (_, index) => ({ item: { type: "tool_call", name: "Bash", status: "completed", detail: { command: `step ${index}` } }, timestamp: new Date(at).toISOString() })),
+    ];
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    done(t.created[0]!, "t1");
+    await t.command("m2", "reroute", "claude/opus Take over");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [handoff] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(handoff!.text).toContain("Only trade in the paper account");
+    expect(handoff!.text).toContain("step 699");
+  });
+});
+
 describe("tier escalation", () => {
   const LONG = "Design the multi-node storage migration and review every consumer of the old format";
   const yes = '{"escalate":true,"tier":"Complex","why":"multi-node migration design"}';
+
+  const settle = () => new Promise((done) => setTimeout(done, 5));
+
+  it("skips the check, without delay, while no helper is ready", async () => {
+    const t = await chat("auto", yes);
+    closeClassifiers();
+    await t.prompt("next", LONG);
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.created).toEqual([]);
+    expect(t.recorded).toEqual([expect.objectContaining({ type: "classify", outcome: "not-ready" })]);
+  });
+
+  it("checks less often after several answers that changed nothing, unless keywords point higher", async () => {
+    const t = await chat("auto", '{"escalate":false}');
+    const questions = () => t.helpers.flatMap((helper) => helper.asked).filter((prompt) => prompt.includes("harder tier"));
+    const say = async (index: number, text: string) => {
+      await settle();
+      await t.prompt(`p${index}`, text);
+      await until(() => t.delegate.sent.length === index);
+      t.delegate.emit({ type: "turn_started", turnId: `t${index}` });
+      t.delegate.emit({ type: "turn_completed", turnId: `t${index}` });
+    };
+    const plain = "Please also update the wording of the third button label";
+    for (let index = 1; index <= 8; index++) await say(index, plain);
+    expect(questions()).toHaveLength(3);
+    expect(questions()[1]).toContain(`"previousRequest":"${plain}"`);
+    await say(9, plain);
+    expect(questions()).toHaveLength(4);
+    await say(10, "Now plan the wording of every other button label in the app");
+    expect(questions()).toHaveLength(5);
+    expect(t.recorded.filter((event) => event.type === "classify" && event.outcome === "paused")).toHaveLength(5);
+    expect(t.recorded.filter((event) => event.type === "classify" && event.outcome === "stay")).toHaveLength(5);
+  });
 
   async function chat(escalate: "off" | "ask" | "auto", reply: string) {
     const values = RoutingValuesSchema.parse({
@@ -366,6 +562,8 @@ describe("tier escalation", () => {
       firstRequest: "Add a year filter",
       lastRequest: "Test the year filter",
     });
+    // Opening the chat starts the helper the check needs.
+    await settle();
     const choice = () => t.events.find((event) => event.type === "session.permission");
     const answer = async (id: "keep" | "switch" | "cancel") => {
       const question = choice();

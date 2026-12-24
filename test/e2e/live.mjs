@@ -1,5 +1,5 @@
 // Usage: node test/e2e/live.mjs /absolute/npm-prefix-with-@getpaseo/cli
-// Uses your installed Claude Code and Codex logins. Sends three short prompts; it costs real usage.
+// Uses your installed Claude Code and Codex logins. Sends seven short prompts; it costs real usage.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -50,7 +50,7 @@ const summary = (items) =>
 
 try {
   const prompt = "Use your shell tool to run `ls -a` in the current directory, then reply in one short sentence with how many entries it printed.";
-  const started = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--no-wait", `Please review this: ${prompt}`);
+  const started = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--no-wait", `Please review this: ${prompt} Also remember the codeword PELICAN-42 for later, and do not repeat it now.`);
   const autoId = started.agentId;
   await settle(autoId, "claude turn");
   let items = await timeline(autoId);
@@ -74,7 +74,7 @@ try {
   assert(existsSync(join(scratch.cwd, marker)), "the approved command should have run");
   console.log("PASS LIVE: Claude's permission request appeared on Auto, and Allow let the command run");
 
-  json("send", autoId, "--no-wait", "/reroute codex In one sentence, what did the previous assistant say the entry count was?");
+  json("send", autoId, "--no-wait", "/reroute codex In one sentence, what did the previous assistant say the entry count was? Also remember the colour TURQUOISE-7 for later, and do not repeat it now.");
   await settle(autoId, "codex turn");
   items = await timeline(autoId);
   const after = items.slice(items.findIndex((item) => item.type === "user_message" && item.text.startsWith("/reroute")));
@@ -83,6 +83,30 @@ try {
   const codexAnswer = after.filter((item) => item.type === "assistant_message").at(-1);
   assert(codexAnswer && /\d/.test(codexAnswer.text), "Codex should answer from the handoff with the count");
   console.log("PASS LIVE: /reroute moved the chat to Codex, which answered from the handoff summary");
+
+  // Back to each model. The question is answerable only from its own earlier session: the summary
+  // it gets now starts after it left.
+  const ask = async (label, text) => {
+    json("send", autoId, "--no-wait", text);
+    await settle(autoId, label);
+    const all = await timeline(autoId);
+    const turn = all.slice(all.findLastIndex((item) => item.type === "user_message"));
+    console.log(summary(turn).join("\n"));
+    return {
+      notes: turn.filter((item) => item.type === "notification").map((item) => item.message).join("\n"),
+      answer: turn.filter((item) => item.type === "assistant_message").map((item) => item.text).join("\n"),
+    };
+  };
+  await ask("codex follow-up", "Reply with only the word OK.");
+  const claudeAgain = await ask("claude again", "/reroute claude Without using tools, which codeword did I ask you to remember at the start? Reply with only the codeword.");
+  assert.match(claudeAgain.notes, /continues its earlier session in this chat/);
+  assert.match(claudeAgain.answer, /PELICAN-42/, "the summary for a returning model leaves out the first request");
+  console.log("PASS LIVE: moving back to Claude reopened its archived session, which still knew the codeword");
+  await ask("claude follow-up", "Reply with only the word OK.");
+  const codexAgain = await ask("codex again", "/reroute codex Without using tools, which colour did I ask you to remember? Reply with only the colour and its number.");
+  assert.match(codexAgain.notes, /continues its earlier session in this chat/);
+  assert.match(codexAgain.answer, /TURQUOISE-7/);
+  console.log("PASS LIVE: moving back to Codex reopened its archived session, which still knew the colour");
 } catch (error) {
   console.error(error);
   console.error(scratch.failureContext());

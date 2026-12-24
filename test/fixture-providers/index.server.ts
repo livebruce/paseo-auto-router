@@ -1,6 +1,14 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createFixtureProvider } from "./server/fixture-provider";
+
+/** Usage a test sets while the daemon is down: `{ "<provider>": { "usedPct": 92, "resetsAt": "…" } }`. */
+function usageOverride(id: string): { usedPct?: number; resetsAt?: string } {
+  const path = join(process.env.PASEO_HOME ?? "", "fixture-usage.json");
+  return process.env.PASEO_HOME && existsSync(path) ? (JSON.parse(readFileSync(path, "utf8"))[id] ?? {}) : {};
+}
 
 export default function contribute(server: PluginServerContext) {
   for (const id of ["fixture-planner", "fixture-builder", "fixture-broken", "fixture-spare"]) {
@@ -17,10 +25,11 @@ export default function contribute(server: PluginServerContext) {
         return [{ key: "fixture", label: "Fixture account", provider: id, input: {} }];
       },
       async fetch() {
+        const { usedPct: used = usedPct, resetsAt } = usageOverride(id);
         return {
           status: "available",
           planLabel: "Fixture",
-          windows: [{ id: "five_hour", label: "5-hour", shortLabel: "5h", usedPct, remainingPct: 100 - usedPct, durationSeconds: 18_000 }],
+          windows: [{ id: "five_hour", label: "5-hour", shortLabel: "5h", usedPct: used, remainingPct: 100 - used, durationSeconds: 18_000, ...(resetsAt ? { resetsAt } : {}) }],
         };
       },
     });

@@ -6,6 +6,7 @@ import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./
 import { matchRoute, tryClassifier } from "./shared/rpc";
 import { matchTier, setPatternTester } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
+import { createRouteLog } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
 import { subagentInstruction } from "./shared/subagents";
 import type { PaseoApi } from "./server/types";
@@ -68,6 +69,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.registerProvider(
     createAutoProvider({
+      record: createRouteLog().record,
       host() {
         if (!api) throw new Error("Auto has not opened a Paseo agent yet");
         return api;
