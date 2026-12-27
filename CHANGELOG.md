@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+
+- **A chat that hits Claude's 5-hour limit now resumes on another model.** With **Resume automatically after quota exhaustion** on, Auto recognised only some names for a used-up limit. Claude's "You've hit your 5-hour limit" was not one of them, so the turn stopped. Any plan limit now counts, as does running out of usage credits; rate, context and fast-mode limits still do not.
+- **A resume after a long turn reads usage again.** It used the reading from the turn's start, and once that was over 15 minutes old no model qualified.
+- **A quota failure missed while reconnecting is resumed too**, instead of only being reported.
+
 ## 1.3.0
 
 Found by reading back three weeks of real routing history.

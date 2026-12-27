@@ -57,10 +57,24 @@ export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * What providers say when a plan's quota is used up. Claude names the limit that was hit and changes
+ * those names ("session", then "5-hour"), so any name is accepted except the limits that are not a
+ * plan's: a rate, one request's size, or fast mode.
+ */
+const QUOTA_FAILURES = [
+  /^you['’]ve (?:hit|reached) your (?!(?:[\w'’.-]+ ){0,4}(?:rate|fast|context|tokens?|requests?|concurren\w+|turns?|length) )(?:[\w'’.-]+ ){0,5}limit\b/i,
+  /^(?:you['’]re|your org(?:anization)? is) out of (?:extra )?usage\b/i,
+  /^(?:\d+-(?:hour|day)|session|weekly) limit reached\b/i,
+  /^(?:model |individual )?quota (?:limit )?(?:reached|exceeded|exhausted)\b/i,
+  /^usage[_ ]limit[_ ](?:reached|exceeded)\b/i,
+  /^your AI credits balance is too low to continue\b/i,
+];
+
 /** Only explicit quota failures. An HTTP status or a temporary rate limit is not enough. */
 export function isQuotaExhaustion(error: string | undefined): boolean {
   const message = error?.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED):\s*)+/i, "");
-  return !!message && /^(?:you['’]ve hit your (?:usage|session|weekly|opus|sonnet|individual usage|monthly spend) limit\b|(?:model |individual )?quota (?:limit )?(?:reached|exceeded|exhausted)\b|usage[_ ]limit[_ ](?:reached|exceeded)\b|your AI credits balance is too low to continue\b)/i.test(message);
+  return !!message && QUOTA_FAILURES.some((pattern) => pattern.test(message));
 }
 
 /**

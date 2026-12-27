@@ -267,7 +267,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             if (text.includes("[two-messages]")) {
               item(sessionId, { id: `reply2:${active.id}`, type: "assistant_message", text: `Second message from ${id}.` });
             }
-            const error = text.includes("[exhaust-after-send]") ? "You've hit your usage limit. Try again later."
+            const error = text.includes("[exhaust-after-send]") ? "You've hit your 5-hour limit · resets 1:20pm (America/Los_Angeles)"
               : text.includes("[fail-after-send]") ? "Fixture failed after receiving the prompt" : undefined;
             finish(sessionId, active, error ? "failed" : "completed", error);
           });
