@@ -1224,19 +1224,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             return;
           case "turn_failed":
             if (!ours(event.turnId)) return;
-            if (turn.resumeOnQuota && !turn.recoveryAttempted && turn.binding?.tierId &&
-                (turn.sawStart || turn.sent) && isQuotaExhaustion(event.error)) {
-              turn.recoveryAttempted = true;
-              turn.dispatched = false;
-              releaseDelegateEvents(session, turn);
-              // A failure can arrive before send() resolves. Wait for its binding to be persisted.
-              void serial(session, () => resumeAfterQuota(session, turn, work, event.error ?? "Quota exhausted"));
-            } else {
-              finish(session, turn, "failed", event.error);
-            }
+            fail(session, turn, work, event.error);
             return;
           case "subscription_restored":
-            void recover(session, turn, delegate);
+            void recover(session, turn, delegate, work);
             return;
           case "error":
             // The turn can no longer be followed, so the delegate is stopped rather than left running unseen.
@@ -1246,13 +1237,28 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
+      /** Ends a turn the delegate failed, or continues it on another model when its quota ran out. */
+      function fail(session: Session, turn: Turn, work: Work, error: string | undefined) {
+        if (error && turn.resumeOnQuota && !turn.recoveryAttempted && turn.binding?.tierId &&
+            (turn.sawStart || turn.sent) && isQuotaExhaustion(error)) {
+          turn.recoveryAttempted = true;
+          turn.dispatched = false;
+          releaseDelegateEvents(session, turn);
+          // A failure can arrive before send() resolves. Wait for its binding to be persisted.
+          void serial(session, () => resumeAfterQuota(session, turn, work, error));
+        } else {
+          finish(session, turn, "failed", error);
+        }
+      }
+
       /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
-      async function recover(session: Session, turn: Turn, delegate: AgentHandle) {
+      async function recover(session: Session, turn: Turn, delegate: AgentHandle, work: Work) {
         const refreshed = await delegate.refresh().catch(() => null);
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         const agent = refreshed?.agent as { activeTurn?: unknown; lastError?: string | null } | undefined;
         if (agent && turn.sent && !agent.activeTurn) {
-          finish(session, turn, agent.lastError ? "failed" : "completed", agent.lastError ?? undefined);
+          if (agent.lastError) fail(session, turn, work, agent.lastError);
+          else finish(session, turn, "completed");
           return;
         }
         note(session, turn, `restored:${randomUUID()}`, "warning", "Auto reconnected to the delegate. Some output may be missing here; the delegate chat has all of it.");
@@ -1263,14 +1269,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        * while it worked, or its stream went quiet after the delegate stopped. Without this, the chat
        * would show it is working until the user pressed Stop, and refuse every new message.
        */
-      function watch(session: Session, turn: Turn, delegate: AgentHandle) {
+      function watch(session: Session, turn: Turn, delegate: AgentHandle, work: Work) {
         const interval = deps.watchIntervalMs ?? WATCH_INTERVAL_MS;
         turn.lastEventAt = Date.now();
-        turn.watchdog = setInterval(() => void checkDelegate(session, turn, delegate, interval), interval);
+        turn.watchdog = setInterval(() => void checkDelegate(session, turn, delegate, work, interval), interval);
         turn.watchdog.unref?.();
       }
 
-      async function checkDelegate(session: Session, turn: Turn, delegate: AgentHandle, interval: number) {
+      async function checkDelegate(session: Session, turn: Turn, delegate: AgentHandle, work: Work, interval: number) {
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         if (Date.now() - turn.lastEventAt < interval) {
           turn.idleChecks = 0;
@@ -1294,7 +1300,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.idleChecks += 1;
         if (turn.idleChecks < IDLE_CHECKS) return;
         note(session, turn, "missed-end", "warning", "Auto missed the end of this turn from the delegate, so some output may be missing here. The delegate chat has all of it.");
-        finish(session, turn, agent.lastError ? "failed" : "completed", agent.lastError ?? undefined);
+        if (agent.lastError) fail(session, turn, work, agent.lastError);
+        else finish(session, turn, "completed");
       }
 
       async function resumeAfterQuota(session: Session, turn: Turn, work: Work, error: string) {
@@ -1304,7 +1311,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const leftAt = Date.now();
         try {
           const api = deps.host();
-          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
+          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), readings.usageFresh(api)]);
           if (!current(session, turn)) return;
           const tier = findTier(values, previous.tierId);
           if (!values.resumeOnQuota || !tier) {
@@ -1412,7 +1419,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           });
           accepted = true;
           turn.sent = true;
-          if (current(session, turn) && turn.dispatched) watch(session, turn, delegate);
+          if (current(session, turn) && turn.dispatched) watch(session, turn, delegate, work);
           // Keep the accepted binding even when the user stopped the turn during send().
           session.state = {
             ...session.state,

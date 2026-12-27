@@ -1,5 +1,5 @@
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { closeClassifiers } from "./classifier";
 import type { RouteEvent } from "./route-log";
 import type { UsageInfo } from "../shared/catalog";
@@ -665,6 +665,50 @@ describe("automatic quota recovery", () => {
     replacement.emit({ type: "turn_started", turnId: "recovery" });
     replacement.emit({ type: "turn_completed", turnId: "recovery" });
     expect(t.turnState("task")).toEqual(["started", "completed"]);
+  });
+
+  it("resumes on Claude's 5-hour limit", async () => {
+    const t = await begin();
+    t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your 5-hour limit · resets 1:20pm (America/Los_Angeles)" });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+    expect(t.turnState("task")).toEqual(["started"]);
+  });
+
+  it("reads usage again after a long turn instead of judging by the reading from its start", async () => {
+    const start = Date.now();
+    const usage: UsageInfo[] = [{ ...healthy, fetchedAt: new Date(start).toISOString() }];
+    const t = await begin({ usage });
+    const later = start + 2 * 3_600_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+    try {
+      usage[0] = { ...healthy, fetchedAt: new Date(later).toISOString() };
+      t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your 5-hour limit" });
+      await until(() => t.created[1]?.sent.length === 1 || t.turnState("task").includes("failed"));
+    } finally {
+      clock.mockRestore();
+    }
+    expect(t.turnState("task")).toEqual(["started"]);
+    expect(t.created).toHaveLength(2);
+  });
+
+  it("resumes when the quota failure was missed during a reconnect", async () => {
+    const t = await begin();
+    t.original.lastError = "You've hit your 5-hour limit";
+    t.original.emit({ type: "subscription_restored" });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.turnState("task")).toEqual(["started"]);
+  });
+
+  it("resumes when the watchdog finds a quota failure it was never told about", async () => {
+    const t = await setup({ values, usage: [healthy], watchIntervalMs: 15 });
+    await t.open();
+    await t.prompt("task", "Add the second migration step");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.lastError = "You've hit your 5-hour limit";
+    t.created[0]!.emit({ type: "turn_started", turnId: "original" });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
   });
 
   it("does not steer a message into the exhausted model while the resume starts", async () => {

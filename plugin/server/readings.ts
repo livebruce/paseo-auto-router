@@ -40,6 +40,22 @@ export class HostReadings {
   usageNow(api: PaseoApi): Promise<UsageMap | null> {
     const usage = this.usage;
     if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
+    const load = this.loadUsage(api);
+    if (usage) return Promise.resolve(usage.value);
+    return Promise.race([load, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
+  }
+
+  /**
+   * Like `usageNow`, but waits for the new reading instead of using an old one. A turn can run for
+   * hours, so the reading from its start says nothing about which model has room when it ends.
+   */
+  usageFresh(api: PaseoApi): Promise<UsageMap | null> {
+    const usage = this.usage;
+    if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
+    return this.loadUsage(api);
+  }
+
+  private loadUsage(api: PaseoApi): Promise<UsageMap | null> {
     this.usageLoad ??= Promise.race([
       api.providers.listUsage().then((result) => usageMap(result.providers)),
       new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
@@ -50,7 +66,6 @@ export class HostReadings {
         this.usageLoad = undefined;
         return value;
       });
-    if (usage) return Promise.resolve(usage.value);
-    return Promise.race([this.usageLoad, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
+    return this.usageLoad;
   }
 }
