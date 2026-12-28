@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A new delegate waits while its provider is still loading.** Right after the daemon starts, providers have not reported their permission modes, so a Full access chat could start in the provider's default mode. Unless the chat is on Ask, Auto now waits for them for up to 30 s, and skips a model found unavailable after the wait. If the modes do not arrive, Full access and Plan skip that model and say why. A provider that has already loaded is treated as before.
+
 ## 1.3.1
 
 - **A chat that hits Claude's 5-hour limit now resumes on another model.** With **Resume automatically after quota exhaustion** on, Auto recognised only some names for a used-up limit. Claude's "You've hit your 5-hour limit" was not one of them, so the turn stopped. Any plan limit now counts, as does running out of usage credits; rate, context and fast-mode limits still do not.
