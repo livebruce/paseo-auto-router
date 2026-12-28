@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A delegate keeps the instructions and tools of a chat created on Auto.** Its system prompt and MCP servers did not reach the model that does the work. New delegates now get them. A chat switched to Auto without a creation record is unchanged, and so is a route whose provider cannot take the servers, which says so.
+
 ## 1.3.1
 
 - **A chat that hits Claude's 5-hour limit now resumes on another model.** With **Resume automatically after quota exhaustion** on, Auto recognised only some names for a used-up limit. Claude's "You've hit your 5-hour limit" was not one of them, so the turn stopped. Any plan limit now counts, as does running out of usage credits; rate, context and fast-mode limits still do not.

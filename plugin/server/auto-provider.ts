@@ -60,12 +60,14 @@ import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../
 import { classifierReady, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
+  CHAT_ENV,
   controlsFrom,
   DELEGATE_METADATA_KEY,
   describeError,
   isQuotaExhaustion,
   mapPermission,
   metricsOf,
+  ownConfig,
   providerModesOf,
   splitContent,
   usageOf,
@@ -187,6 +189,8 @@ interface Session {
   agentId?: string;
   cwd: string;
   title?: string;
+  /** The instructions and MCP servers the chat was created with, which new delegates get too. */
+  own: ReturnType<typeof ownConfig<NonNullable<Input<"session.open">["config"]["mcpServers"]>[string]>>;
   state: Persisted;
   active?: Turn;
   controls: Controls;
@@ -441,6 +445,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           agentId,
           cwd: input.config.cwd,
           title: input.config.title,
+          own: ownConfig(input.config, input.config.env?.[CHAT_ENV]),
           state,
           controls: controls ?? { ...DEFAULT_CONTROLS },
           // A new chat starts from the defaults; a chat routed before Auto had controls mirrors its delegate.
@@ -610,6 +615,31 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
+      /**
+       * Creates a delegate with the chat's instructions and MCP servers. When the host says it cannot
+       * take the servers, it is created once more without the chat's configuration. Any other error
+       * may quote that configuration, secrets included, so its message is not passed on.
+       */
+      async function createDelegate(api: PaseoApi, session: Session, turn: Turn, options: Parameters<PaseoApi["agents"]["create"]>[0]) {
+        if (!session.own.systemPrompt && !session.own.mcpServers) return { handle: await api.agents.create(options), notes: [] as string[] };
+        let reason: string;
+        try {
+          return { handle: await api.agents.create({ ...options, config: { ...options.config!, ...session.own } }), notes: [] as string[] };
+        } catch (error) {
+          const message = describeError(error);
+          if (/does not support MCP servers/.test(message)) reason = "this provider takes no MCP servers";
+          else if (/MCP server '.+' from plugin .+ collides with/.test(message)) reason = "a plugin adds an MCP server with the same name as one of them";
+          else reason = "";
+          if (!reason || !current(session, turn)) {
+            throw new Error("Paseo could not create it with the chat's system prompt and MCP servers (details are withheld, as they can repeat their secrets)");
+          }
+        }
+        return {
+          handle: await api.agents.create({ ...options, idempotencyKey: `${options.idempotencyKey}:plain` }),
+          notes: [`It started without the chat's system prompt and MCP servers: ${reason}.`],
+        };
+      }
+
       async function startDelegate(api: PaseoApi, session: Session, turn: Turn, plan: RoutePlan, providers: ProviderMap | null): Promise<Started | null> {
         const failed: RoutePlan["skipped"] = [];
         for (const planned of plan.candidates) {
@@ -625,7 +655,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             }
             if (!current(session, turn)) return null;
             // No prompt goes with creation, so a failure here cannot have delivered the message.
-            const handle = await api.agents.create({
+            const { handle, notes } = await createDelegate(api, session, turn, {
               parent: agentIdOf(session),
               cwd: session.cwd,
               title: `Auto · ${candidate.target}`,
@@ -633,7 +663,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               config: start.config,
               metadata: { [DELEGATE_METADATA_KEY]: { target: provider, ...(candidate.tierId ? { tierId: candidate.tierId } : {}) } },
             });
-            return { handle, candidate, model: provider, failed, notes: start.notes };
+            return { handle, candidate, model: provider, failed, notes: [...start.notes, ...notes] };
           } catch (error) {
             failed.push({ label: candidate.label, reason: `failed to start: ${describeError(error)}` });
           }

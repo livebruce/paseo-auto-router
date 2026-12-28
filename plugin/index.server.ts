@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
-import { AGENT_ID_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./server/convert";
+import { AGENT_ID_ENV, chatEnv, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
 import { matchRoute, tryClassifier } from "./shared/rpc";
 import { matchTier, setPatternTester } from "./shared/routing";
@@ -33,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
     }
   };
   const removeSubscription = settings.subscribe((state) => warm(state).catch(() => undefined));
+  const removeCreateHook = server.addHook("agent.create.before", async ({ request }) => markChat(request));
   const removeHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (!api) {
       api = context.paseo;
@@ -45,7 +46,7 @@ export default function contribute(server: PluginServerContext) {
     }
     if (request.provider === AUTO_PROVIDER_ID) {
       api = context.paseo;
-      return { ...request, env: { ...request.env, [AGENT_ID_ENV]: request.agentId } };
+      return { ...request, env: { ...chatEnv(request.env, request.metadata), [AGENT_ID_ENV]: request.agentId } };
     }
     // An Auto delegate learns how to pick its subagents' models.
     if (request.purpose !== "interactive") return;
@@ -85,6 +86,7 @@ export default function contribute(server: PluginServerContext) {
   );
   return () => {
     stopped = true;
+    removeCreateHook();
     removeHook();
     removeSubscription();
     closeClassifiers();
