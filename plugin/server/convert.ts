@@ -11,6 +11,8 @@ import type { DelegatePermission, SendAttachment } from "./types";
 export const AGENT_ID_ENV = "AUTO_ROUTER_AGENT_ID";
 /** Delegate metadata naming where Auto routed it, read when the delegate opens. */
 export const DELEGATE_METADATA_KEY = "auto-router.delegate";
+/** Set by the open hook when Paseo opens Auto for an agent that Auto made as a delegate. */
+export const DELEGATE_ENV = "AUTO_ROUTER_IS_DELEGATE";
 const DELEGATE_TITLE = /^Auto · (\S+)$/;
 
 /**
