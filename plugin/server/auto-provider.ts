@@ -678,12 +678,18 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         fromTarget: string | null,
         toTarget: string,
         currentText: string,
-        { interruptedRequest, since }: { interruptedRequest?: string; since?: number } = {},
+        { turnId, interruptedRequest, since }: { turnId?: string; interruptedRequest?: string; since?: number } = {},
       ): Promise<Handoff | null> {
         const { entries, hasOlder } = await chatHistory(api, session, values.handoffBudgetChars, since);
-        // The current message reaches the delegate as its prompt, not as history.
-        const last = entries.at(-1);
-        if (last?.type === "user_message" && last.text?.trim() === currentText.trim()) entries.pop();
+        // The current message reaches the delegate as its prompt, not as history. Its row is known by
+        // its ID: the text Auto gets can hold more than the row, such as inlined text attachments.
+        const sent = entries.findIndex((entry) => entry.type === "user_message" && turnId !== undefined && (entry.messageId === turnId || entry.clientMessageId === turnId));
+        if (sent >= 0) entries.splice(sent, 1);
+        else {
+          // A row with no client ID, which is what the turn ID would match, can only be known by its text.
+          const last = entries.at(-1);
+          if (last?.type === "user_message" && !last.clientMessageId && last.text?.trim() === currentText.trim()) entries.pop();
+        }
         const handoff = buildHandoff({
           entries,
           hasOlder,
@@ -698,7 +704,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         });
         if (!handoff) return null;
         return {
-          attachment: { type: "text", mimeType: "text/plain", title: "Auto handoff", text: handoff.text } as SendAttachment,
+          // Paseo puts chat history ahead of the message; other attachments follow it.
+          attachment: { type: "text", mimeType: "text/plain", title: "Auto handoff", contextKind: "chat_history", text: handoff.text } as SendAttachment,
           chars: handoff.text.length,
           userMessages: handoff.userMessages,
         };
@@ -1051,7 +1058,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                 }
                 if (started) {
                   // As with /reroute, a missing summary is a warning, not a reason to drop the message.
-                  const handoff = await handoffFor(api, session, values, previous.target, target, work.text, { since: started.leftAt }).catch((error: unknown) => {
+                  const handoff = await handoffFor(api, session, values, previous.target, target, work.text, { turnId: turn.id, since: started.leftAt }).catch((error: unknown) => {
                     notes.push({ key: "handoff", level: "warning", message: `Auto could not build a handoff summary: ${describeError(error)}` });
                     return null;
                   });
@@ -1157,7 +1164,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         let handoff: Handoff | null = approved?.handoff ?? null;
         if (previous && !approved) {
           const shown = work.reroute ? `/reroute ${work.reroute.args}` : work.text;
-          handoff = await handoffFor(api, session, values, previous.target, binding.target, shown, { since: started.leftAt }).catch((error: unknown) => {
+          handoff = await handoffFor(api, session, values, previous.target, binding.target, shown, { turnId: turn.id, since: started.leftAt }).catch((error: unknown) => {
             notes.push({ key: "handoff", level: "warning", message: `Auto could not build a handoff summary: ${describeError(error)}` });
             return null;
           });
@@ -1409,7 +1416,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           turn.unsubscribe = subscription;
           await subscription.ready;
           if (!current(session, turn)) return;
-          const attachments = resolved.handoff ? [...work.attachments, resolved.handoff.attachment] : work.attachments;
+          // A command must stay the first thing the model reads, so its summary does not go ahead of it.
+          const summary = resolved.handoff && (work.command ? ({ ...resolved.handoff.attachment, contextKind: undefined } as SendAttachment) : resolved.handoff.attachment);
+          const attachments = !summary ? work.attachments : work.command ? [...work.attachments, summary] : [summary, ...work.attachments];
           turn.dispatched = true;
           await delegate.send(instructions, {
             messageId: turn.id,

@@ -1137,3 +1137,103 @@ describe("Auto provider", () => {
     expect(t.notes()[0]).toMatch(/^Auto → Medium · codex\/gpt .*classifier claude\/opus gave no tier name, so it used the default tier/);
   });
 });
+
+describe("where the summary goes", () => {
+  const rows = (items: Record<string, unknown>[]) => items.map((item) => ({ item, timestamp: new Date(0).toISOString() }));
+
+  it("is marked as history and does not repeat the message", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    // The host's row holds only the typed text; a text attachment reaches Auto as part of the message.
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", messageId: "m1" },
+      { type: "assistant_message", text: "Hi." },
+      { type: "user_message", text: "/reroute complex Ship it", messageId: "m2" },
+    ]);
+    await t.command("m2", "reroute", "complex Ship it");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string; contextKind?: string }>;
+    expect(summary).toMatchObject({ contextKind: "chat_history" });
+    expect(summary!.text).toContain("User: Hello");
+    expect(summary!.text).not.toContain("Ship it");
+  });
+
+  it("puts the summary first among the attachments of a message a lost delegate's replacement gets", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", messageId: "m1" },
+      { type: "user_message", text: "Read this", clientMessageId: "m2" },
+    ]);
+    const note = { type: "text", mimeType: "text/plain", title: "Note", text: "Sent by the on-call person." };
+    await t.send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: "m2", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Read this" }, note] } } });
+    await until(() => t.created[1]?.sent.length === 1);
+    const attachments = t.created[1]!.sent[0]!.options.attachments as Array<{ title?: string; text: string }>;
+    expect(attachments.map((item) => item.title)).toEqual(["Auto handoff", "Note"]);
+    expect(attachments[0]!.text).not.toContain("Read this");
+  });
+
+  it("keeps an earlier message that reads the same as the current one", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Continue");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Continue", clientMessageId: "m1" },
+      { type: "user_message", text: "Continue", clientMessageId: "m2" },
+    ]);
+    await t.prompt("m2", "Continue");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text.match(/User: Continue/g)).toHaveLength(1);
+  });
+
+  it("leaves out the current message when its row has only an ID of the provider's", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", clientMessageId: "m1" },
+      { type: "user_message", text: "Read this", messageId: "provider-7" },
+    ]);
+    await t.prompt("m2", "Read this");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text).not.toContain("Read this");
+  });
+
+  it("keeps the end of a long first request when resuming after a quota failure", async () => {
+    const usage: UsageInfo[] = [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }];
+    const t = await setup({ values: RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true, handoffBudgetChars: 24000 }), usage });
+    const request = `First request. ${"Some detail. ".repeat(540)}END-MARKER`;
+    await t.open();
+    t.agents.get("auto-1")!.rows = rows([{ type: "user_message", text: request, clientMessageId: "task" }]);
+    await t.prompt("task", request);
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "original" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "original", error: "You've hit your 5-hour limit" });
+    await until(() => t.created[1]?.sent.length === 1 || t.turnState("task").includes("failed"), "the resume");
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text).toContain("END-MARKER");
+  });
+});
