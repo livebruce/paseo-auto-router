@@ -56,7 +56,7 @@ paseo plugin add /absolute/path/to/paseo-auto-router/plugin
 
 The first installs from the [Paseo registry](https://paseo.sh/plugins/livebruce/auto-router), which reviews each version. `paseo plugin update auto-router` then moves only to a version the registry has approved, so a new release here can take a while to reach it.
 
-To release, update the version in `plugin/package.json` and `plugin/package-lock.json`. From `plugin/`, run `npm run typecheck`, `npm test` and `npm pack --dry-run`. Publish with `npm publish --access public`. Request review of `paseo-auto-router@<version>` as the npm source for the existing `livebruce/auto-router` listing. Once the listing uses npm, Paseo opens review PRs for subsequent versions. [Paseo publishing guide](https://paseo.sh/docs/plugins/publishing)
+To release, update the version in `plugin/package.json` and `plugin/package-lock.json`, merge that into `main`, then push a matching tag such as `v1.7.2`. The [publish workflow](.github/workflows/publish.yml) runs CI and publishes to npm through [trusted publishing](https://docs.npmjs.com/trusted-publishers/), with no stored token. Paseo then opens a review PR for the new version, and registry users get it once that is approved. [Paseo publishing guide](https://paseo.sh/docs/plugins/publishing)
 
 Auto works right away: until any tier has a model, it sends each new chat to the first ready provider and says so in the chat. Opening **Settings → Plugins → Auto router** changes nothing on its own; it offers **Use <provider>**, which puts that provider on the default tier.
 
