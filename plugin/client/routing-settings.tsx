@@ -151,7 +151,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
       const taken = new Set(current.tiers.map((tier) => tier.name.toLowerCase()));
       let number = current.tiers.length + 1;
       while (taken.has(`tier ${number}`)) number += 1;
-      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "order", description: "" }] };
+      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "order", description: "", level: "auto" }] };
     });
     setTab(id);
   };

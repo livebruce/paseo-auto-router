@@ -41,8 +41,9 @@ import {
   findTier,
   firstRunCandidates,
   isUnconfigured,
+  isUndecided,
   matchTier,
-  NO_MATCH_REASON,
+  messageSize,
   parseReroute,
   planExplicit,
   planNext,
@@ -52,12 +53,13 @@ import {
   providerOf,
   routeNote,
   tierMatches,
+  undecidedFallback,
   type Candidate,
   type PlanOptions,
   type RoutePlan,
 } from "../shared/routing";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../shared/settings";
-import { classifierReady, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
+import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
   CHAT_ENV,
@@ -936,7 +938,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const { lastActivityAt, lastRequest, taskRequest, firstRequest } = session.state;
         if (
           asks && values.idleRouteHours > 0 && values.classifier.mode === "model" && lastRequest &&
-          lastActivityAt !== undefined && Date.now() - lastActivityAt >= values.idleRouteHours * HOUR_MS
+          lastActivityAt !== undefined && Date.now() - lastActivityAt >= values.idleRouteHours * HOUR_MS &&
+          !skipSlow(session, values, "new-task")
         ) {
           const verdict = await classify({
             api, values, providers: options.providers ?? null, text: work.text,
@@ -986,7 +989,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (values.escalate === "off" || values.classifier.mode !== "model" || !tier) return;
         if (values.escalate === "ask" && !asks) return;
         const text = work.text.trim();
-        if (text.length < ESCALATE_MIN_CHARS || text.split(/\s+/).length < ESCALATE_MIN_WORDS) return;
+        const size = messageSize(text);
+        if (size.chars < ESCALATE_MIN_CHARS || size.words < ESCALATE_MIN_WORDS) return;
         const rank = values.tiers.findIndex((candidate) => candidate.id === tier.id);
         const usable = new Set(classifierTiers(values).map((candidate) => candidate.id));
         const declined = new Set(session.state.escalationDeclined ?? []);
@@ -999,6 +1003,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           record(session, { type: "classify", purpose: "harder-tier", outcome: "paused" });
           return;
         }
+        if (skipSlow(session, values, "harder-tier")) return;
         if (!classifierReady(api, values, options.providers ?? null)) {
           record(session, { type: "classify", purpose: "harder-tier", outcome: "not-ready" });
           return;
@@ -1032,6 +1037,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       const record = (session: Session, event: RouteEvent) =>
         deps.record?.({ ...event, ...(session.agentId ? { chat: session.agentId } : {}) });
+
+      /** True when the classifier keeps timing out, so a check the chat can do without is skipped. */
+      function skipSlow(session: Session, values: RoutingValues, purpose: "new-task" | "harder-tier"): boolean {
+        if (!classifierSlow(values)) return false;
+        record(session, { type: "classify", purpose, outcome: "slow" });
+        return true;
+      }
 
       function recordVerdict(session: Session, values: RoutingValues, purpose: "first-message" | "new-task" | "harder-tier", verdict: Verdict) {
         const { provider, model } = values.classifier;
@@ -1202,7 +1214,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
 
         let plan = approved?.plan ?? (restart && previous ? planRestart(values, previous, options) : planFor(values, work, previous, options, providers, notes));
-        // The classifier judges only a new chat's first message that matched no keywords.
+        // The classifier judges only a new chat's first message, when keywords left its tier open.
+        const matched = matchTier(values, work.text);
         if (
           !previous &&
           !work.reroute &&
@@ -1210,9 +1223,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           values.classifier.mode === "model" &&
           !isUnconfigured(values) &&
           work.text &&
-          matchTier(values, work.text).reason === NO_MATCH_REASON
+          isUndecided(matched)
         ) {
-          const verdict = await classify({ api, values, providers, text: work.text });
+          const verdict = await classify({ api, values, providers, text: work.text, fallback: undecidedFallback(matched) });
           recordVerdict(session, values, "first-message", verdict);
           if (!current(session, turn)) return null;
           plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, options) : { ...plan, reason: verdict.reason };

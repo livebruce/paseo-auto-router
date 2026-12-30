@@ -4,7 +4,7 @@ import { createAutoProvider } from "./server/auto-provider";
 import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
 import { matchRoute, tryClassifier } from "./shared/rpc";
-import { matchTier, setPatternTester } from "./shared/routing";
+import { matchTier, setPatternTester, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
 import { createRouteLog } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
@@ -65,7 +65,7 @@ export default function contribute(server: PluginServerContext) {
   // The screen sends its current values, so a model chosen but not yet saved can be tried.
   server.handle(tryClassifier, async ({ text, values }, { paseo }) => {
     const providers = await providersOf(paseo);
-    const verdict = await classify({ api: paseo, values: { ...values, classifier: { ...values.classifier, mode: "model" } }, providers, text, purpose: "try" });
+    const verdict = await classify({ api: paseo, values: { ...values, classifier: { ...values.classifier, mode: "model" } }, providers, text, purpose: "try", fallback: undecidedFallback(matchTier(values, text)) });
     return { tier: verdict.tier?.name ?? null, reason: verdict.reason, ms: verdict.ms };
   });
   server.handle(matchRoute, async ({ text, values }) => {

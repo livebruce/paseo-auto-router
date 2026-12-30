@@ -174,13 +174,20 @@ try {
   assert(await escalate.getByRole("button").first().isDisabled(), "moving to a harder tier needs a model classifier");
   await choose("auto-router-classifier-mode", "A model");
   await choose("auto-router-classifier-provider", "fixture-planner (test)");
+  // One matching tier settles it; two leave it to the classifier, as does none.
+  await (await field("auto-router-preview-input")).fill("Plan the docs");
+  await page.getByText("Several tiers matched, so the classifier model decides this one. Press Ask to try it.").waitFor();
   await (await field("auto-router-preview-input")).fill("Write the docs [classify:Planning]");
+  await page.getByText("Several tiers matched").waitFor({ state: "detached" });
   await (await field("auto-router-preview-input")).fill("Tidy the notes [classify:Planning]");
   await page.getByText("No keywords matched, so the classifier model decides this one. Press Ask to try it.").waitFor();
   await page.getByTestId("auto-router-classifier-ask").getByRole("button").first().click();
   await page.getByTestId("auto-router-classifier-ask").getByText(/^Planning · classified by fixture-planner\/fixture in \d+\.\d s while it started$/).waitFor({ timeout: 20_000 });
   await page.getByTestId("auto-router-tab-tier-2").click();
   await page.getByTestId("auto-router-tier-2-description").waitFor();
+  await page.getByTestId("auto-router-tier-2-level").getByText("From the name (Complex)").waitFor();
+  await choose("auto-router-tier-2-level", "Medium");
+  await scratch.eventually(() => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.tiers[2].level === "medium", "the tier's level to be saved");
   await page.getByTestId("auto-router-tab-overview").click();
   // Existing chats: both off by default. The inactivity check opens up with a model classifier.
   assert(!(await idleCheck.getByRole("button").first().isDisabled()), "the inactivity check is available with a model classifier");

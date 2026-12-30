@@ -592,6 +592,17 @@ describe("tier escalation", () => {
     expect(t.delegate.sent).toEqual([]);
   });
 
+  it("checks a long message in Chinese, and not a short one", async () => {
+    const t = await chat("auto", yes);
+    await t.prompt("next", "请把整个存储层迁移到多节点架构，并检查所有仍在使用旧格式的模块");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    const short = await chat("auto", yes);
+    await short.prompt("next", "继续吧，然后运行测试");
+    await until(() => short.delegate.sent.length === 1);
+    expect(short.recorded).toEqual([]);
+  });
+
   it("moves up without asking in automatic mode", async () => {
     const t = await chat("auto", yes);
     await t.prompt("next", LONG);
@@ -1141,6 +1152,27 @@ describe("Auto provider", () => {
     await until(() => keyword.created[0]?.sent.length === 1);
     expect(keyword.helpers).toHaveLength(0);
     expect(keyword.notes()[0]).toMatch(/matched “plan”/);
+  });
+
+  it("lets the classifier decide when several tiers match, and uses the first match without an answer", async () => {
+    const values = RoutingValuesSchema.parse({
+      ...VALUES,
+      tiers: [...VALUES.tiers, { id: "simple", name: "Simple", keywords: ["typo"], entries: [{ id: "s1", provider: "codex", model: "gpt" }] }],
+      classifier: { mode: "model", provider: "claude", model: "opus" },
+    });
+    const text = "Fix the typo in the release plan";
+    const t = await setup({ values, classifierReply: '{"tier": "Simple"}' });
+    await t.open();
+    await t.prompt("m1", text);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.notes()[0]).toMatch(/^Auto → Simple · codex\/gpt .*· classified by claude\/opus/);
+
+    closeClassifiers();
+    const failed = await setup({ values, classifierReply: "no idea" });
+    await failed.open();
+    await failed.prompt("m1", text);
+    await until(() => failed.created[0]?.sent.length === 1);
+    expect(failed.notes()[0]).toMatch(/^Auto → Complex · .*gave no tier name, so it used the first match, Complex/);
   });
 
   it("uses the default tier and says why when the classifier answers badly", async () => {

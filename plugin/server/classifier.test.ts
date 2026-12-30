@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutingValuesSchema } from "../shared/settings";
-import { classifierPrompt, classifierReady, classify, closeClassifiers, escalationPrompt, parseVerdict, sweepClassifiers, WARM_FOR_MS, WARM_PROMPT, warmClassifier } from "./classifier";
+import { classifierPrompt, classifierReady, classifierSlow, classify, closeClassifiers, escalationPrompt, parseVerdict, SLOW_PAUSE_MS, sweepClassifiers, WARM_FOR_MS, WARM_PROMPT, warmClassifier } from "./classifier";
 import type { PaseoApi } from "./types";
 
 const values = RoutingValuesSchema.parse({
@@ -159,6 +159,33 @@ describe("classify", () => {
     expect(verdict.reason).toBe("classifier claude/claude-haiku-5-5 took longer than 0.0 s, so it used the default tier");
     await settle();
     expect(created[0]!.archived).toBe(true);
+  });
+
+  it("counts as slow after two timeouts in a row, for a while and for that model only", async () => {
+    let answer: { status: string; lastMessage: string | null } = { status: "timeout", lastMessage: null };
+    const { api } = fakeApi(async (prompt) => (prompt === WARM_PROMPT ? { status: "idle", lastMessage: "ready" } : answer));
+    const ask = (purpose: "route" | "try" = "route") => classify({ api, values, providers, text: "Hello", purpose });
+    const now = vi.spyOn(Date, "now");
+    try {
+      await ask("try");
+      await ask("try");
+      await ask();
+      expect(classifierSlow(values)).toBe(false);
+      await ask();
+      expect(classifierSlow(values)).toBe(true);
+      expect(classifierSlow({ ...values, classifier: { ...values.classifier, model: "other" } })).toBe(false);
+      const later = Date.now() + SLOW_PAUSE_MS + 1;
+      now.mockImplementation(() => later);
+      expect(classifierSlow(values)).toBe(false);
+      // One more timeout after the pause is enough to pause again; an answer clears the count.
+      await ask();
+      expect(classifierSlow(values)).toBe(true);
+      answer = { status: "idle", lastMessage: "Simple" };
+      await ask();
+      expect(classifierSlow(values)).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("reports the host's own run timeout as the deadline, so the note is the same either way", async () => {

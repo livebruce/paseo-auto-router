@@ -1,6 +1,6 @@
 /**
  * The optional classifier: a model the user chose sorts a first message that matched no keywords
- * into a tier. It runs as a hidden background agent in the provider's Plan mode at its lowest
+ * into a tier, and one that matched several tiers. It runs as a hidden background agent in the provider's Plan mode at its lowest
  * thinking level, sees only the typed text, and has a hard deadline. Any failure leaves the chat
  * on the default tier, and the reason says so.
  *
@@ -40,6 +40,10 @@ export const WARM_FOR_MS = 55 * 60_000;
 const START_LIMIT_MS = 45_000;
 /** Waits before a waiting helper that failed to start is tried again; after the last, a question starts one. */
 const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
+
+/** After this many timeouts in a row, the checks a chat can do without are skipped for a while. */
+const SLOW_AFTER = 2;
+export const SLOW_PAUSE_MS = 5 * 60_000;
 
 /** Tiers the classifier may answer with: those with a model that is switched on. */
 export function classifierTiers(values: RoutingValues): Tier[] {
@@ -193,6 +197,22 @@ const spares = new Map<Purpose, Helper>();
 const live = new Set<Helper>();
 /** The next try at a waiting helper that failed to start, and how many tries failed in a row. */
 const retries = new Map<Purpose, { key: string; failures: number; timer?: ReturnType<typeof setTimeout> }>();
+
+/** Timeouts in a row on the current classifier model, and until when its optional checks are skipped. */
+let slow = { model: "", timeouts: 0, until: 0 };
+const modelKey = (values: RoutingValues) => `${values.classifier.provider}/${values.classifier.model}`;
+
+function noteTimeout(values: RoutingValues) {
+  const model = modelKey(values);
+  const timeouts = (slow.model === model ? slow.timeouts : 0) + 1;
+  // The count stays after the pause, so one more timeout pauses again; an answer clears it.
+  slow = { model, timeouts, until: timeouts >= SLOW_AFTER ? Date.now() + SLOW_PAUSE_MS : 0 };
+}
+
+/** True while the classifier model has just timed out repeatedly, so optional checks should not wait for it. */
+export function classifierSlow(values: RoutingValues): boolean {
+  return slow.model === modelKey(values) && Date.now() < slow.until;
+}
 
 const isWarm = (helper: Helper) => !helper.retired && helper.warmedAt !== undefined && Date.now() - helper.warmedAt < WARM_FOR_MS;
 /** Warmed once, but so long ago that its runtime is gone or about to be. */
@@ -395,6 +415,7 @@ export async function sweepClassifiers(api: PaseoApi): Promise<void> {
 
 /** Archives every helper, when the plugin stops. */
 export function closeClassifiers(): void {
+  slow = { model: "", timeouts: 0, until: 0 };
   for (const purpose of [...retries.keys()]) cancelRetry(purpose);
   for (const helper of [...live]) retire(helper);
 }
@@ -409,10 +430,12 @@ export async function classify(input: {
   escalate?: EscalationContext;
   timeoutMs?: number;
   coldTimeoutMs?: number;
+  /** What a new chat does without an answer, for the reason. */
+  fallback?: string;
 }): Promise<Verdict> {
   const { api, values, providers, text } = input;
   const started = Date.now();
-  const fallback = input.resume || input.escalate ? "the chat kept its model" : "it used the default tier";
+  const fallback = input.resume || input.escalate ? "the chat kept its model" : (input.fallback ?? "it used the default tier");
   let cold = false;
   const fail = (why: string, answered = false): Verdict => ({ tier: null, reason: `classifier ${why}, so ${fallback}`, ms: Date.now() - started, answered, cold });
   const tiers = classifierTiers(values);
@@ -436,7 +459,11 @@ export async function classify(input: {
       ? escalationPrompt(text, input.escalate)
       : input.resume ? resumePrompt(values, text, input.resume) : classifierPrompt(values, text);
     const result = await ask(helper, prompt, Math.max(1, timeoutMs - (Date.now() - started)));
-    if (result === "timeout" || result.status === "timeout") return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`);
+    if (result === "timeout" || result.status === "timeout") {
+      if (input.purpose !== "try") noteTimeout(values);
+      return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`);
+    }
+    if (input.purpose !== "try" && result.status === "idle") slow = { model: "", timeouts: 0, until: 0 };
     if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`);
     const reply = result.lastMessage ?? "";
     if (input.escalate) {

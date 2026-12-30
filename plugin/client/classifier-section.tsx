@@ -30,15 +30,15 @@ export function ClassifierSection({ values, providers, errors, change }: Pick<Sh
   return (
     <SettingsSection
       title="Classifier"
-      info="Keywords decide first. With a model chosen, a new chat's first message that matches no keywords is sorted by that model instead of going straight to the default tier."
+      info="Keywords decide first. With a model chosen, a new chat's first message that matches no keywords, or those of several tiers, is sorted by that model."
     >
       <SettingsCard>
         <SettingsSelect
-          label="Sort unmatched messages with"
+          label="Sort undecided messages with"
           hint={
             classifier.mode === "model"
-              ? "The first message's text (up to 2,000 characters, no images or attachments) goes to this model through your login. Each message gets a fresh session, so the model never sees another chat's message. It adds about a second; after 8 s (15 s while a session warms up) the chat uses the default tier."
-              : "Messages that match no keywords go to the default tier."
+              ? "The first message's text (up to 2,000 characters, no images or attachments) goes to this model through your login. Each message gets a fresh session, so the model never sees another chat's message. It adds about a second; after 8 s (15 s while a session warms up) the chat uses the first tier that matched, or the default tier."
+              : "Messages that match no keywords go to the default tier. When several tiers match, the first wins."
           }
           value={classifier.mode}
           options={[

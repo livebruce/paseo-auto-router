@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.3
+
+- **Keywords work in Chinese, Japanese, Korean and Thai.** A keyword matched only when it stood apart from the letters around it, so `重构` missed "请重构这个模块" and `review` missed "请review这段代码". The Keywords field also splits at `，` and `、`.
+- **The harder-tier check works for messages without spaces.** It counted words by spaces, so a long Chinese request counted as one word and was never checked.
+- **The classifier decides when several tiers match.** "Fix the typo in the design doc" matches both Simple and Complex, and the first tier won. With a model classifier on, that message now goes to it; without an answer the first match is used, as before. A message that matches one tier is still routed at once, and Keywords only works as before.
+- **A classifier that keeps timing out no longer slows a chat.** After two timeouts in a row, the harder-tier and new-task checks are skipped for five minutes. A new chat's first message is still classified. The routing log records these as `slow`.
+- **Level of work** on a tier's tab says which subagent work its Codex and Muse models are for, when the tier's name does not.
+- **More default keywords:** planning, reviewing, refactoring, investigating, debugging, typos, renaming and formatting. Tiers you have saved keep their own.
+
 ## 1.3.2
 
 The first four fixes are by @stevenvo780 (#8, #9, #10, #11).

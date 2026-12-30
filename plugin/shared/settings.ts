@@ -75,6 +75,8 @@ export const TierSchema = z.object({
   pick: z.enum(["order", "headroom"]).default("order"),
   /** What the tier is for, in plain words. Only the classifier model reads it. Empty uses the built-in text for Simple, Medium and Complex. */
   description: z.string().trim().max(300, "Use 300 characters or fewer").default(""),
+  /** How hard the tier's work is, for routing Codex and Muse subagents. Auto reads it from the tier's name. */
+  level: z.enum(["auto", "simple", "medium", "complex"]).default("auto"),
 });
 
 /** Used when a Simple, Medium or Complex tier has no description of its own. */
@@ -85,7 +87,7 @@ export const DEFAULT_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 export const ClassifierSchema = z.object({
-  /** Keywords: tiers' keywords and patterns only. Model: a model you choose judges first messages that match no keywords. */
+  /** Keywords: tiers' keywords and patterns only. Model: a model you choose judges first messages that match no keywords, or those of several tiers. */
   mode: z.enum(["keywords", "model"]).default("keywords"),
   provider: z.string().default(""),
   /** Empty means the provider's default model. */
@@ -103,14 +105,15 @@ export const DEFAULT_TIERS: Tier[] = [
   {
     id: "complex",
     name: "Complex",
-    keywords: ["plan", "review", "architecture", "design", "refactor", "investigate", "debug"],
+    keywords: ["plan", "review", "architecture", "design", "refactor", "investigate", "debug", "planning", "reviewing", "refactoring", "investigating", "debugging"],
     pattern: "",
     entries: [],
     pick: "order",
     description: "",
+    level: "auto",
   },
-  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order", description: "" },
-  { id: "simple", name: "Simple", keywords: ["typo", "rename", "format", "lint", "quick fix"], pattern: "", entries: [], pick: "order", description: "" },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order", description: "", level: "auto" },
+  { id: "simple", name: "Simple", keywords: ["typo", "typos", "rename", "format", "lint", "quick fix", "renaming", "formatting"], pattern: "", entries: [], pick: "order", description: "", level: "auto" },
 ];
 
 export const RoutingValuesSchema = z
@@ -230,11 +233,12 @@ export function migrateV1(input: unknown): RoutingValues {
     entries: chain(target),
     pick: "order",
     description: "",
+    level: "auto",
   }));
   const defaultId = slug("Default", taken);
   const defaultEntries = usable(old.defaultTarget) ? chain(old.defaultTarget) : [...new Set(old.fallbacks.filter(usable))].slice(0, MAX_ENTRIES).map(entry);
   return RoutingValuesSchema.parse({
-    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order", description: "" }],
+    tiers: [...ruleTiers, { id: defaultId, name: "Default", keywords: [], pattern: "", entries: defaultEntries, pick: "order", description: "", level: "auto" }],
     defaultTierId: defaultId,
     handoffBudgetChars: Math.min(100_000, Math.max(2_000, old.handoffBudgetChars)),
   });

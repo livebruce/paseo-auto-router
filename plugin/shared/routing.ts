@@ -64,15 +64,46 @@ function escape(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. */
+/**
+ * Letters of scripts that put no spaces between words (Thai, Chinese, Japanese), and Korean, which
+ * attaches particles to them. Plain ranges, since not every app runtime knows `\p{Script=…}`.
+ */
+const UNSPACED = "\\u0e00-\\u0e7f\\u1100-\\u11ff\\u3005-\\u3007\\u3040-\\u30ff\\u3130-\\u318f\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff66-\\uff9f\\u{20000}-\\u{3ffff}";
+const STARTS_UNSPACED = new RegExp(`^[${UNSPACED}]`, "u");
+const ENDS_UNSPACED = new RegExp(`[${UNSPACED}]$`, "u");
+const UNSPACED_LETTERS = new RegExp(`[${UNSPACED}]`, "gu");
+
+/**
+ * Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. Where words have no
+ * spaces between them, “重构” matches anywhere in a sentence, and “review” matches in “请review代码”.
+ */
 export function matchesKeyword(text: string, keyword: string): boolean {
-  const words = keyword.trim().split(/\s+/).map(escape).join("\\s+");
-  return words !== "" && new RegExp(`(?:^|[^\\p{L}\\p{N}_])${words}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(text);
+  const trimmed = keyword.trim();
+  if (!trimmed) return false;
+  const words = trimmed.split(/\s+/).map(escape).join("\\s+");
+  const edge = `[^\\p{L}\\p{N}_]|[${UNSPACED}]`;
+  const before = STARTS_UNSPACED.test(trimmed) ? "" : `(?:^|${edge})`;
+  const after = ENDS_UNSPACED.test(trimmed) ? "" : `(?=$|${edge})`;
+  return new RegExp(`${before}${words}${after}`, "iu").test(text);
 }
 
-/** Splits the keyword field's text into keywords. */
+/**
+ * How much a message says, in English-like characters and words. A Chinese or Japanese letter says
+ * about as much as two English ones, and about two of them make a word.
+ */
+export function messageSize(text: string): { chars: number; words: number } {
+  const unspaced = (part: string) => part.match(UNSPACED_LETTERS)?.length ?? 0;
+  const trimmed = text.trim();
+  const parts = trimmed ? trimmed.split(/\s+/) : [];
+  return {
+    chars: trimmed.length + unspaced(trimmed),
+    words: parts.reduce((sum, part) => sum + Math.max(1, Math.floor(unspaced(part) / 2)), 0),
+  };
+}
+
+/** Splits the keyword field's text into keywords, at commas of either width or “、”. */
 export function parseKeywords(text: string): string[] {
-  return [...new Set(text.split(",").map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
+  return [...new Set(text.split(/[,，、]/).map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
 }
 
 /**
@@ -149,6 +180,19 @@ export function matchTier(values: RoutingValues, text: string): TierChoice {
   const [first, ...rest] = matched;
   if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
   return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [], slow, unchecked };
+}
+
+/**
+ * True when a classifier model, if one is on, should pick the tier: nothing matched, or several
+ * tiers did, as in "fix the typo in the design doc", where the first match is only a guess.
+ */
+export function isUndecided(choice: Pick<TierChoice, "reason" | "alsoMatched">): boolean {
+  return choice.reason === NO_MATCH_REASON || choice.alsoMatched.length > 0;
+}
+
+/** What a new chat does when the classifier has no answer, to end "classifier …, so …". */
+export function undecidedFallback(choice: Pick<TierChoice, "tier" | "alsoMatched">): string {
+  return choice.alsoMatched.length > 0 ? `it used the first match, ${choice.tier.name}` : "it used the default tier";
 }
 
 /** True when a tier's keywords or pattern match `text`. */

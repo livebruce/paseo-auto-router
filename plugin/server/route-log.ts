@@ -13,7 +13,7 @@ export type RouteEvent =
       type: "classify";
       chat?: string;
       purpose: "first-message" | "new-task" | "harder-tier";
-      outcome: "answered" | "stay" | "failed" | "not-ready" | "paused";
+      outcome: "answered" | "stay" | "failed" | "not-ready" | "paused" | "slow";
       model?: string;
       tier?: string;
       ms?: number;
