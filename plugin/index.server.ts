@@ -1,13 +1,17 @@
+import { rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
 import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
-import { summarize } from "./shared/activity";
+import { arrivals, summarize } from "./shared/activity";
 import { clearActivity, matchRoute, readActivity, tryClassifier } from "./shared/rpc";
-import { KEEPS_CONVERSATION, matchTier, setPatternTester, undecidedFallback } from "./shared/routing";
+import { KEEPS_CONVERSATION, matchTier, setPatternTester, TURNS_FOR_MS, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
-import { createRouteLog } from "./server/route-log";
+import { QuotaLedger } from "./server/ledger";
+import { sweepReviewers } from "./server/review";
+import { createRouteLog, routeLogPath } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
 import { subagentInstruction } from "./shared/subagents";
 import type { PaseoApi } from "./server/types";
@@ -16,6 +20,11 @@ export default function contribute(server: PluginServerContext) {
   // Tier patterns run only with a time limit, so a slow one cannot stall the daemon.
   setPatternTester(createPatternTester());
   const settings = server.registerSettings(routingSettings);
+  const log = createRouteLog();
+  const ledger = new QuotaLedger(async () => arrivals(await log.read(), Date.now() - TURNS_FOR_MS));
+  // Copies of workspaces for reviews. Any left there are from reviews that a restart ended.
+  const reviewsDir = join(dirname(routeLogPath()), "reviews");
+  void rm(reviewsDir, { recursive: true, force: true }).catch(() => undefined);
   // Provider connections receive no Paseo API or agent ID, so the open hook supplies both.
   let api: PaseoApi | undefined;
   const providersOf = async (paseo: PaseoApi) => {
@@ -39,6 +48,7 @@ export default function contribute(server: PluginServerContext) {
     if (!api) {
       api = context.paseo;
       const paseo = api;
+      void sweepReviewers(paseo, reviewsDir).catch(() => undefined);
       void sweepClassifiers(paseo)
         .catch(() => undefined)
         .then(() => settings.read())
@@ -71,9 +81,8 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(matchRoute, async ({ text, values }) => {
     const matched = matchTier(values, text);
-    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id) };
+    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list() };
   });
-  const log = createRouteLog();
   server.handle(readActivity, async () => {
     const state = await settings.read();
     if (state.status === "invalid") throw new Error(`Auto settings are invalid: ${state.error}`);
@@ -81,11 +90,14 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(clearActivity, async () => {
     await log.clear();
+    ledger.clear();
     return {};
   });
   server.registerProvider(
     createAutoProvider({
       record: log.record,
+      ledger,
+      reviewsDir,
       // The end-to-end tests name their fixture providers here.
       keepsConversation: new Set([...KEEPS_CONVERSATION, ...(process.env.AUTO_ROUTER_KEEPS_CONVERSATION?.split(",") ?? [])]),
       host() {

@@ -32,6 +32,8 @@ export interface UsageWindowInfo {
   shortLabel?: string;
   usedPct?: number | null;
   resetsAt?: string | null;
+  /** The window's full length, when the provider says. */
+  durationSeconds?: number;
 }
 
 export interface UsageInfo {
@@ -174,6 +176,83 @@ function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, mod
 
   const pool = antigravityQuotaPool(model);
   return pool ? windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id)) : [];
+}
+
+/** What names a quota: its provider, and for Antigravity which of its two pools. */
+export function quotaKey(provider: string, model: string): string {
+  const pool = provider === "antigravity" ? antigravityQuotaPool(model) : undefined;
+  return pool ? `${provider}:${pool}` : provider;
+}
+
+/** "Claude", "Antigravity · Gemini". */
+export function quotaLabel(providers: ProviderMap | null | undefined, key: string): string {
+  const [provider = key, pool] = key.split(":");
+  const label = providerLabel(providers, provider);
+  return pool ? `${label} · ${pool === "3p" ? "Claude and GPT" : "Gemini"}` : label;
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+/** Used when a provider gives neither a window's length nor a name that says it. */
+const USUAL_DAYS = 7;
+/** A reset closer than this counts as this far away, so the last few percent of a quota do not win. */
+const MIN_DAYS = 1;
+/** What one chat is assumed to use of a quota until a reading shows it. */
+export const CHAT_COST_PCT = 2;
+/** Chats sent this recently count when a reading does not say when it was taken. */
+const UNDATED_READING_MS = 5 * 60_000;
+/** A chat that started this soon before a reading has hardly used anything yet, so it still counts. */
+const JUST_STARTED_MS = 60_000;
+
+function windowDays({ id, label, durationSeconds }: UsageWindowInfo): number | undefined {
+  if (durationSeconds && durationSeconds > 0) return durationSeconds / 86_400;
+  const name = `${id} ${label}`.toLowerCase();
+  if (/month/.test(name)) return 30;
+  if (/week/.test(name)) return 7;
+  if (/\bday\b|daily/.test(name)) return 1;
+  if (/hour|\b\d+h\b|session/.test(name)) return 5 / 24;
+  return undefined;
+}
+
+export interface QuotaStanding {
+  /** Percent left per day until the reset. The higher, the more would go unused. */
+  perDay: number;
+  /** For example "Weekly 29% used, resets in 3 days". */
+  summary: string;
+}
+
+/**
+ * How much of a quota is left for each day until it resets, by its longest window: shorter ones only
+ * decide whether a model has room now. A window whose reset has passed since the reading, or that
+ * has not started, is unused with its whole length ahead. Null when the usage is unknown.
+ */
+export function quotaStanding(
+  usage: UsageMap | null | undefined,
+  { provider, model }: Pick<Entry, "provider" | "model">,
+  { now = Date.now(), sentSince = () => 0 }: { now?: number; sentSince?: (at: number) => number } = {},
+): QuotaStanding | null {
+  const report = usage?.get(provider);
+  const windows = quotaWindows(report?.windows ?? [], provider, model).filter(
+    (window): window is UsageWindowInfo & { usedPct: number } => typeof window.usedPct === "number",
+  );
+  if (!report || windows.length === 0) return null;
+  const read = report.fetchedAt ? Date.parse(report.fetchedAt) : NaN;
+  const countFrom = Number.isFinite(read) ? read - JUST_STARTED_MS : now - UNDATED_READING_MS;
+  const judged = windows.map((window) => {
+    const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+    const left = (resetsAt - now) / DAY_MS;
+    const passed = left <= 0;
+    const days = windowDays(window) ?? (left > 0 ? left : USUAL_DAYS);
+    const used = (passed ? 0 : window.usedPct) + CHAT_COST_PCT * sentSince(passed ? Math.max(countFrom, resetsAt) : countFrom);
+    const resets = resetsIn(window.resetsAt, now);
+    return {
+      days,
+      perDay: Math.max(0, 100 - used) / Math.max(MIN_DAYS, left > 0 ? left : days),
+      summary: passed ? `${window.label} has reset` : `${window.label} ${Math.round(window.usedPct)}% used${resets ? `, ${resets}` : ""}`,
+    };
+  });
+  const longest = Math.max(...judged.map(({ days }) => days));
+  const { perDay, summary } = judged.filter(({ days }) => days === longest).reduce((least, item) => (item.perDay < least.perDay ? item : least));
+  return { perDay, summary };
 }
 
 /** The fullest active usage window for the model's quota pool, or its provider's usage. */

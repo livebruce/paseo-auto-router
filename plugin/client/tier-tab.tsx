@@ -100,14 +100,14 @@ export function TierTab(props: TierTabProps) {
           <SettingsSelect
             label="Pick"
             hint={
-              tier.pick === "headroom"
-                ? "Each new chat goes to the model with the most usage headroom. Models with unknown usage come after those with known room."
+              tier.pick === "balance"
+                ? "Each new chat goes to the quota with the most left per day until it resets. Quotas with unknown usage take turns."
                 : "Each new chat goes to the first model that can start."
             }
             value={tier.pick}
             options={[
               { label: "In order", value: "order" },
-              { label: "Most usage headroom", value: "headroom" },
+              { label: "Balance quotas", value: "balance" },
             ]}
             onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
             testID={`${id}-pick`}
@@ -153,7 +153,7 @@ export function TierTab(props: TierTabProps) {
 
       <SettingsSection
         title={`Models · ${tier.entries.length} of ${MAX_ENTRIES}`}
-        info={tier.pick === "headroom" ? "The order is used for ties and for models with unknown usage." : "Tried top to bottom. Later models are fallbacks when earlier ones cannot start, cannot read an image, or are over their usage limit."}
+        info={tier.pick === "balance" ? "The order is used for ties and between models on the same quota. Any of these models can get a chat, so turn off ones that are not good enough for this tier." : "Tried top to bottom. Later models are fallbacks when earlier ones cannot start, cannot read an image, or are over their usage limit."}
         testID={`${id}-models`}
       >
         <SettingsCard>

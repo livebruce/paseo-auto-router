@@ -135,7 +135,7 @@ try {
   await page.getByTestId("auto-router-tier-4-entry-0-edit").click();
   await choose("auto-router-tier-4-entry-0-thinking", "High");
   await page.getByTestId("auto-router-tier-4-entry-0-edit").click();
-  await choose("auto-router-tier-4-pick", "Most usage headroom");
+  await choose("auto-router-tier-4-pick", "Balance quotas");
   await page.getByTestId("auto-router-tier-4-pattern-toggle").getByRole("button").first().click();
   await (await field("auto-router-tier-4-pattern")).fill("(");
   await page.getByText("Enter a valid regular expression").first().waitFor();
@@ -146,7 +146,7 @@ try {
 
   await page.getByTestId("auto-router-tab-overview").click();
   await (await field("auto-router-preview-input")).fill("Update the docs");
-  await page.getByTestId("auto-router-preview-result").getByText("Docs · fixture-builder/fixture · matched “docs” · most usage headroom (5-hour 60%)").waitFor();
+  await page.getByTestId("auto-router-preview-result").getByText("Docs · fixture-builder/fixture · matched “docs” · balanced: 5-hour 60% used").waitFor();
   // Patterns run only on the daemon; Try it asks it and shows the answer.
   await (await field("auto-router-preview-input")).fill("Write the changelog");
   await page.getByTestId("auto-router-preview-result").getByText(/^Docs · fixture-builder\/fixture · matched its pattern/).waitFor();
@@ -167,7 +167,7 @@ try {
     ],
   );
   await page.screenshot({ path: join(scratch.root, "settings.png") });
-  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the headroom pick and the daemon's pattern match; it all saved itself");
+  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the balanced pick and the daemon's pattern match; it all saved itself");
 
   // The classifier: off by default; with a model chosen, tiers get a Description and Try it can ask it.
   await page.getByTestId("auto-router-tab-overview").click();
@@ -373,6 +373,57 @@ try {
   await row("period").getByText("Nothing recorded yet").waitFor();
   assert(!existsSync(logFile), "the old log is gone");
   console.log("PASS UI: Activity was empty at first, then counted choices, a stopped turn and a correction with its keyword, and followed a rename; Clear asked first, ignored a double-click, said when it failed and deleted the log");
+
+  // A builder and a reviewer by other makers, from the settings to the findings.
+  await page.getByTestId("auto-router-tab-overview").click();
+  assert(await page.getByTestId("auto-router-balance-tip").isVisible(), "tiers in order over several quotas get the tip");
+  await page.getByTestId("auto-router-balance-all").click();
+  await page.getByTestId("auto-router-balance-tip").waitFor({ state: "detached" });
+  await scratch.eventually(() => settingsNow().values.tiers.filter((tier) => tier.entries.length > 1).every((tier) => tier.pick === "balance"), "every tier to balance");
+  await choose("auto-router-builder", "Different maker");
+  await page.getByTestId("auto-router-review").getByText(/\/cross-review asks for one at any time/).waitFor();
+  await choose("auto-router-review", "Ask first");
+  await page.getByTestId("auto-router-review").getByText(/Sends your request, the plan and the changed code to another provider/).waitFor();
+  await choose("auto-router-review-tier", "Default");
+  await page.getByTestId("auto-router-review-tier").getByText(/Your tiers have fewer than two/).waitFor();
+  const chosen = await scratch.eventually(() => {
+    const now = settingsNow();
+    return now.values.builder === "different" && now.values.review === "ask" && now.values.reviewTierId === "default" ? now : false;
+  }, "the builder and review settings to be saved");
+  const made = (id, provider, model) => ({ id, provider, model, thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+  const tierNamed = (id) => chosen.values.tiers.find((tier) => tier.id === id);
+  tierNamed("planning").entries = [made("p", "fixture-planner", "claude-fixture")];
+  tierNamed("quota").entries = [made("q", "fixture-builder", "gpt-fixture")];
+  tierNamed("default").entries = [made("d", "fixture-spare", "gemini-fixture")];
+  writeFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), JSON.stringify(chosen));
+  await openSettings();
+  await page.getByTestId("auto-router-build-tier").getByText(/Anthropic plans: .*gpt-fixture/i).waitFor();
+  await page.getByTestId("auto-router-review-tier").getByText(/OpenAI work: fixture-spare\/gemini-fixture\./).waitFor();
+  await page.screenshot({ path: join(scratch.root, "settings-review.png"), fullPage: true });
+  await page.goto(url);
+  await openWorkspace();
+  await openDraft();
+  await chooseModel("auto-router", "auto");
+  await send("Plan the garden [ask-plan] [writes]");
+  await page.getByRole("button", { name: "Implement on GPT Fixture", exact: true }).click();
+  await page.getByText("took over the plan on gpt-fixture").waitFor();
+  await page.screenshot({ path: join(scratch.root, "review-offer.png") });
+  await page.getByRole("button", { name: "Review with Gemini Fixture", exact: true }).click();
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: join(scratch.root, "review-running.png") });
+  const sendFindings = page.getByRole("button", { name: "Send to builder", exact: true });
+  await sendFindings.waitFor();
+  await page.getByText("changed [built-by-fixture-builder.txt]").first().waitFor();
+  await page.screenshot({ path: join(scratch.root, "review.png") });
+  await sendFindings.click();
+  await page.getByText(/fixture-builder [0-9a-f-]+ received .*Gemini Fixture reviewed your changes/).waitFor();
+  await stop.waitFor({ state: "hidden" });
+  await openSettings();
+  await page.getByTestId("auto-router-tab-activity").click();
+  await row("quota-fixture-planner").getByText("1 chat · 50%").waitFor();
+  await row("review-Google").getByText(/^With findings 1 · None found 0 · Failed 0 · Sent to builder 1 · Dismissed 0 · Typical review/).waitFor();
+  await page.screenshot({ path: join(scratch.root, "activity-reviews.png"), fullPage: true });
+  console.log("PASS UI: the tip balanced every tier; a plan was built by another maker, reviewed by a third on request, and its findings sent to the builder; Activity counted them");
 
   await page.getByTestId("auto-router-tab-overview").click();
   await page.getByTestId("auto-router-advanced").getByRole("button").first().click();

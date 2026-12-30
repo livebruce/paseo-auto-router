@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { closeClassifiers } from "./classifier";
@@ -51,6 +55,9 @@ class FakeAgent {
   sendError?: Error;
   /** What `run` answers, for the classifier helper. */
   reply: string | null = null;
+  runGate?: Promise<void>;
+  /** What `run` returns instead, for a reviewer that fails. */
+  runResult?: Record<string, unknown>;
   metadata: Record<string, unknown> = {};
   constructor(
     readonly id: string,
@@ -99,6 +106,8 @@ class FakeAgent {
         return {
           agent: {
             id: agent.id,
+            workspaceId: "w1",
+            cwd: agent.config.cwd,
             archivedAt: agent.archived ? "now" : null,
             activeTurn: agent.activeTurn,
             lastError: agent.lastError,
@@ -134,6 +143,8 @@ class FakeAgent {
       },
       async run(prompt: string) {
         agent.asked.push(prompt);
+        if (agent.runGate) await agent.runGate;
+        if (agent.runResult) return agent.runResult;
         return { status: "idle", final: null, error: null, lastMessage: agent.reply };
       },
       async archive() {
@@ -207,17 +218,22 @@ async function setup({
   snapshot = () => PROVIDERS,
   modesWaitMs,
   modern = false,
-}: { modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+  reviewer,
+  reviewsDir,
+}: { reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
+  const reviewers: FakeAgent[] = [];
+  /** Workspaces opened for reviews and not archived yet. */
+  const workspaces = new Map<string, { source: { projectId: string }; background: boolean }>();
   agents.set("auto-1", new FakeAgent("auto-1"));
   let count = 0;
   const api = {
     agents: {
       // Like the host, `ref` is lazy and an unknown agent reads null on refresh.
       ref: (id: string) => agents.get(id)?.handle() ?? { id, refresh: async () => (refreshError ? Promise.reject(refreshError) : null), archive: async () => ({ archivedAt: "now" }) },
-      async create(input: { config: Record<string, unknown>; background?: boolean; metadata?: Record<string, unknown> }) {
+      async create(input: { config: Record<string, unknown>; background?: boolean; cwd?: string; parent?: string; labels?: Record<string, string>; metadata?: Record<string, unknown> }) {
         if (input.background) {
           const helper = new FakeAgent(`helper${++count}`, input.config);
           helper.reply = classifierReply;
@@ -234,6 +250,25 @@ async function setup({
         return agent.handle();
       },
     },
+    workspaces: {
+      ref: (id: string) => ({ id, refresh: async () => ({ projectId: "project" }) }),
+      async create(input: { source: { path: string; projectId: string }; background: boolean }) {
+        const workspace = { id: `w-${++count}`, ...input };
+        workspaces.set(workspace.id, workspace);
+        return {
+          id: workspace.id,
+          agents: {
+            async create(options: { config: Record<string, unknown>; parent: string }) {
+              const agent = new FakeAgent(`r${++count}`, { ...options.config, cwd: input.source.path, parent: options.parent });
+              reviewers.push(agent);
+              reviewer?.(agent);
+              return agent.handle();
+            },
+          },
+        };
+      },
+      archive: async (id: string) => void workspaces.delete(id),
+    },
     providers: {
       snapshot: async () => ({ entries: await snapshot() }),
       listUsage: async () => ({ providers: usage }),
@@ -241,7 +276,7 @@ async function setup({
     },
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
-  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
+  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
   const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
@@ -264,11 +299,11 @@ async function setup({
   const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
   const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
   const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
-  return { recorded, agents, created, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+  return { recorded, agents, created, reviewers, workspaces, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
 }
 
 async function until(check: () => boolean, label = "condition") {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 1500; i++) {
     if (check()) return;
     await new Promise((done) => setTimeout(done, 2));
   }
@@ -2405,5 +2440,327 @@ describe("moves that keep the conversation, and building a plan", () => {
     planEnds(t.created[0]!);
     await until(() => Boolean(card(t)));
     expect(card(t)!.request.actions).toHaveLength(2);
+  });
+
+  describe("a different maker's builder", () => {
+    const plan = (request: object) => ({ ...request, input: { plan: "1. Add the filter" } });
+
+    it("builds a Claude plan on another maker's model, which gets the request, the plan and a summary", async () => {
+      const t = await chat("plan it", { afterPlan: "auto", builder: "different" });
+      t.d.activeTurn = { turnId: "d-first" };
+      t.d.emit({ type: "permission_requested", request: plan(CLAUDE_PLAN) });
+      await answer(t, "implement");
+      await until(() => t.created[1]?.sent.length === 1);
+      const [, builder] = t.created;
+      expect(builder!.config.provider).toBe("codex/mini");
+      expect(builder!.sent[0]!.text).toContain("1. Add the filter");
+      expect(builder!.sent[0]!.text).toContain("plan it");
+      expect(builder!.sent[0]!.options.attachments).toEqual([expect.objectContaining({ title: "Auto handoff" })]);
+      expect(t.d.answers).toEqual([]);
+      expect(t.d.cancels).toBe(1);
+      expect(resolved(t)).toBe(1);
+      expect(t.notes().at(-1)).toMatch(/^Auto → Medium · codex\/mini.* · plan approved.*It has the plan and a summary/);
+      // Providers may name a turn after its message, which both delegates got.
+      builder!.emit({ type: "turn_started", turnId: "d-first" });
+      builder!.emit({ type: "timeline", turnId: "d-first", item: { type: "assistant_message", text: "Built" } });
+      builder!.emit({ type: "turn_completed", turnId: "d-first" });
+      await until(() => t.turnState("first").includes("completed"));
+      expect(saved(t)).toMatchObject({ binding: { target: "codex/mini", tierId: "medium", delegateId: builder!.id }, choice: { moved: true } });
+      expect(t.recorded.find((event) => event.type === "route" && event.cause === "build")).toMatchObject({ from: "claude/opus", to: "codex/mini" });
+    });
+
+    it("offers it on a Codex plan's card and builds in a turn of its own", async () => {
+      const t = await chat("deep work", { afterPlan: "ask", builder: "different" });
+      t.d.emit({ type: "permission_requested", request: plan(CODEX_PLAN) });
+      t.d.emit({ type: "turn_completed", turnId: "d-first" });
+      await until(() => Boolean(card(t)) && t.turnState("first").includes("completed"));
+      expect(card(t)!.request.actions.map(({ label }) => label)).toEqual(["Dismiss", "Implement", "Implement on Sonnet"]);
+      await answer(t, "auto-router-build");
+      await until(() => t.created[1]?.sent.length === 1);
+      expect(t.created[1]!.config.provider).toBe("claude/sonnet");
+      const build = started(t).turnId;
+      expect(build).not.toBe("first");
+      t.created[1]!.emit({ type: "turn_started", turnId: "b" });
+      t.created[1]!.emit({ type: "turn_completed", turnId: "b" });
+      await until(() => t.turnState(build).includes("completed"));
+    });
+
+    it("leaves Plan mode for a builder, as an approval does", async () => {
+      const t = await setup({ values: valuesOf({ afterPlan: "auto", builder: "different" }), snapshot: () => MODELS, modern: true });
+      await t.open(undefined, { mode: "plan" });
+      await t.prompt("first", "deep work");
+      await until(() => t.created[0]?.sent.length === 1);
+      const d = t.created[0]!;
+      d.emit({ type: "turn_started", turnId: "d-first" });
+      d.emit({ type: "permission_requested", request: plan(CODEX_PLAN) });
+      d.emit({ type: "turn_completed", turnId: "d-first" });
+      await answer(t as never, "implement");
+      await until(() => t.created[1]?.sent.length === 1);
+      expect(t.created[1]!.config.modeId).toBe("acceptEdits");
+    });
+
+    it.each([
+      ["no other maker's model is in the build tier", { buildTierId: "complex" }, undefined],
+      ["none of them starts", {}, async (agent: FakeAgent) => { if (agent.id !== "d1") throw new Error("no login"); }],
+    ])("lets the plan's own provider build, and says so, when %s", async (_name, extra, create) => {
+      const t = await setup({ values: valuesOf({ afterPlan: "auto", builder: "different", ...extra }), snapshot: () => MODELS, modern: true, ...(create ? { create } : {}) });
+      await t.open();
+      await t.prompt("first", "plan it");
+      await until(() => t.created[0]?.sent.length === 1);
+      const d = t.created[0]!;
+      d.emit({ type: "turn_started", turnId: "d-first" });
+      d.emit({ type: "permission_requested", request: plan(CLAUDE_PLAN) });
+      await answer(t as never, "implement");
+      await until(() => d.answers.length === 1);
+      expect(d.archived).toBe(false);
+      expect(t.notes().join("\n")).toMatch(/so claude builds this plan\./);
+      expect(saved(t as never).binding.delegateId).toBe(d.id);
+    });
+
+    it("starts nothing when stopped while the builder starts", async () => {
+      const held = gate();
+      const t = await setup({ values: valuesOf({ afterPlan: "auto", builder: "different" }), snapshot: () => MODELS, modern: true, create: async (agent) => { if (agent.id !== "d1") await held.promise; } });
+      await t.open();
+      await t.prompt("first", "plan it");
+      await until(() => t.created[0]?.sent.length === 1);
+      const d = t.created[0]!;
+      d.emit({ type: "turn_started", turnId: "d-first" });
+      d.emit({ type: "permission_requested", request: plan(CLAUDE_PLAN) });
+      await answer(t as never, "implement");
+      await until(() => t.created.length === 2);
+      await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+      held.release();
+      await until(() => t.created[1]!.archived);
+      expect(t.created[1]!.sent).toEqual([]);
+      expect(d.answers).toEqual([]);
+      expect(saved(t as never).binding.delegateId).toBe(d.id);
+    });
+  });
+
+  describe("reviews by another maker", () => {
+    const FOUND = '{"findings":[{"severity":"high","file":"new.txt","line":1,"problem":"It is wrong.","why":"Always."}]}';
+    function workspace() {
+      const dir = mkdtempSync(join(tmpdir(), "auto-router-review-"));
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd: dir });
+      git("init", "-q", "-b", "main");
+      writeFileSync(join(dir, "old.txt"), "old\n");
+      git("add", "-A");
+      git("commit", "-qm", "first");
+      return dir;
+    }
+    async function reviewed(extra: object = {}, { reply = FOUND, prepare, cwd = workspace(), usage }: { reply?: string; prepare?: (agent: FakeAgent) => void; cwd?: string; usage?: UsageInfo[] } = {}) {
+      const reviewsDir = mkdtempSync(join(tmpdir(), "auto-router-reviews-"));
+      const seen: string[][] = [];
+      const opened: object[] = [];
+      const t: Kit = await setup({
+        values: valuesOf({ reviewTierId: "deep", ...extra }), snapshot: () => MODELS, modern: true, reviewsDir, ...(usage ? { usage } : {}),
+        reviewer: (agent) => {
+          agent.reply = reply;
+          seen.push(readdirSync(String(agent.config.cwd)).sort());
+          prepare?.(agent);
+          opened.push(...[...t.workspaces.values()].map(({ source, background }) => ({ projectId: source.projectId, background })));
+        },
+      });
+      await t.open(undefined, { cwd });
+      await t.prompt("first", "plan it");
+      await until(() => t.created[0]?.sent.length === 1 && Boolean(saved(t)?.binding));
+      const d = t.created[0]!;
+      d.emit({ type: "turn_started", turnId: "d-first" });
+      const write = (name: string, text = "new\n") => writeFileSync(join(cwd, name), text);
+      /** Approves a plan, which the same session then builds. */
+      const build = async (change = () => write("new.txt")) => {
+        d.emit({ type: "permission_requested", request: { ...CLAUDE_PLAN, input: { plan: "1. Add the filter" } } });
+        await answer(t, "implement");
+        await until(() => d.answers.length === 1);
+        d.emit({ type: "permission_resolved", requestId: "p1", resolution: { behavior: "allow" } });
+        change();
+        d.emit({ type: "turn_completed", turnId: "d-first" });
+      };
+      const said = () => t.events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "assistant_message" ? [event.item.text] : [])).join("\n");
+      const own = () => t.events.filter((event) => event.type === "session.permission" && event.request.id.startsWith("card-")).at(-1) as { request: { id: string; title: string; description: string; actions: Array<{ id: string }> } } | undefined;
+      const choose = (id: string) => t.send({ type: "session.permission", sessionId: "s1", permissionId: own()!.request.id, response: { behavior: id === "dismiss" ? "deny" : "allow", selectedActionId: id } });
+      const reviews = () => t.recorded.filter((event) => event.type === "review");
+      return { ...t, d, cwd, reviewsDir, seen, opened, write, build, said, own, choose, reviews };
+    }
+
+    it("reviews a build in a copy, shows the findings and sends them to the builder when asked", async () => {
+      const t = await reviewed({ review: "auto" }, { prepare: (agent) => writeFileSync(join(String(agent.config.cwd), "old.txt"), "the reviewer's edit") });
+      t.write("mine.txt", "there before\n");
+      await t.build();
+      await until(() => t.said().includes("It is wrong."));
+      const [reviewer] = t.reviewers;
+      expect(reviewer!.config).toMatchObject({ provider: "codex/gpt", parent: "auto-1", toolPolicy: { preapproved: [], unmatched: "deny" } });
+      expect(String(reviewer!.config.cwd).startsWith(t.reviewsDir)).toBe(true);
+      expect(t.seen).toEqual([["mine.txt", "new.txt", "old.txt"]]);
+      expect(readFileSync(join(t.cwd, "old.txt"), "utf8")).toBe("old\n");
+      expect(reviewer!.asked[0]).toContain("1. Add the filter");
+      expect(reviewer!.asked[0]).toContain("<changed_files>\nnew.txt\n</changed_files>");
+      expect(reviewer!.asked[0]).not.toContain("there before");
+      expect(reviewer!.archived).toBe(true);
+      expect(t.opened).toEqual([{ projectId: "project", background: true }]);
+      expect(t.workspaces.size).toBe(0);
+      expect(existsSync(String(reviewer!.config.cwd))).toBe(false);
+      expect(t.said()).toMatch(/Review by .* \(OpenAI\):\*\* 1 finding\./);
+      expect(t.reviews()).toEqual([expect.objectContaining({ trigger: "build", maker: "OpenAI", outcome: "findings", findings: 1, files: 1 })]);
+      expect(JSON.stringify(t.recorded)).not.toContain("wrong");
+
+      await t.choose("send");
+      await until(() => t.d.sent.length === 2);
+      expect(t.d.sent[1]!.text).toContain("It is wrong.");
+      expect(t.recorded.at(-1)).toMatchObject({ type: "review-answer", maker: "OpenAI", choice: "sent" });
+      // The fixes are not a build, so no second review follows.
+      t.d.emit({ type: "turn_started", turnId: "fix" });
+      t.d.emit({ type: "turn_completed", turnId: "fix" });
+      await new Promise((done) => setTimeout(done, 100));
+      expect(t.reviewers).toHaveLength(1);
+    });
+
+    it("asks first when set to, and does nothing when skipped", async () => {
+      const t = await reviewed({ review: "ask" });
+      await t.build();
+      await until(() => Boolean(t.own()));
+      expect(t.own()!.request.description).toContain("1 file changed. The changes, your request and the plan go to codex/gpt");
+      expect(t.reviewers).toEqual([]);
+      await t.choose("dismiss");
+      await new Promise((done) => setTimeout(done, 20));
+      expect(t.reviewers).toEqual([]);
+      // The build can still be reviewed later.
+      await t.command("later", "cross-review", "races");
+      await until(() => t.said().includes("It is wrong."));
+      expect(t.reviewers[0]!.asked[0]).toContain("races");
+      expect(t.reviewers[0]!.asked[0]).toContain("1. Add the filter");
+      expect(t.turnState("later")).toEqual(["started", "completed"]);
+    });
+
+    it("starts the review from the card, and withdraws the card for a message", async () => {
+      const t = await reviewed({ review: "ask" }, { reply: '{"findings":[]}' });
+      await t.build();
+      await until(() => Boolean(t.own()));
+      const { id } = t.own()!.request;
+      await t.choose("review");
+      await until(() => t.said().includes("no problems found"));
+      expect(t.own()!.request.id).toBe(id);
+      const other = await reviewed({ review: "ask" });
+      await other.build();
+      await until(() => Boolean(other.own()));
+      await other.prompt("next", "go on");
+      expect(other.events).toContainEqual({ type: "session.permission_resolved", sessionId: "s1", permissionId: other.own()!.request.id });
+      await until(() => other.d.sent.length === 2);
+      expect(other.reviewers).toEqual([]);
+    });
+
+    it("reviews uncommitted changes on request, without a build and with reviews off", async () => {
+      const t = await reviewed();
+      t.d.emit({ type: "turn_completed", turnId: "d-first" });
+      t.write("new.txt");
+      await t.command("ask", "cross-review");
+      await until(() => t.said().includes("It is wrong."));
+      expect(t.notes().join("\n")).toContain("to review the uncommitted changes (1 file)");
+      expect(t.d.sent).toHaveLength(1);
+      await until(() => readdirSync(t.reviewsDir).length === 0);
+    });
+
+    it("keeps the result until a running turn ends", async () => {
+      const held = gate();
+      const t = await reviewed({ review: "auto" }, { prepare: (agent) => void (agent.runGate = held.promise) });
+      await t.build();
+      await until(() => t.reviewers[0]?.asked.length === 1);
+      await t.command("again", "cross-review");
+      expect(t.notes().at(-1)).toContain("already running");
+      await t.prompt("next", "go on");
+      await until(() => t.d.sent.length === 2);
+      t.write("more.txt");
+      held.release();
+      await until(() => t.reviews().length === 1);
+      await new Promise((done) => setTimeout(done, 100));
+      expect(t.said()).not.toContain("It is wrong.");
+      t.d.emit({ type: "turn_started", turnId: "n" });
+      t.d.emit({ type: "turn_completed", turnId: "n" });
+      await until(() => t.said().includes("It is wrong."));
+      expect(t.said()).toContain("The code has changed since the review began");
+    });
+
+    it.each([
+      ["nothing changed", {}, { change: () => {} }, "nothing changed since the plan was approved"],
+      ["there is no repository", {}, { cwd: mkdtempSync(join(tmpdir(), "auto-router-plain-")) }, "not a Git repository"],
+      ["no other maker is in the review tier", { reviewTierId: "complex" }, {}, "Complex has no model that can start from another maker than Anthropic"],
+      ["the others are over their limit", {}, { usage: [{ providerId: "codex", windows: [{ id: "w", label: "Weekly", usedPct: 99 }] }] }, "over its usage limit"],
+    ])("says why there is no review when %s", async (_name, extra, { change, ...options }: { change?: () => void; cwd?: string; usage?: UsageInfo[] }, reason) => {
+      const t = await reviewed({ review: "auto", reviewTierId: "medium", ...extra }, options);
+      await t.build(change);
+      await until(() => t.notes().some((message) => message.startsWith("No review:")));
+      expect(t.notes().at(-1)).toContain(reason);
+      expect(t.reviewers).toEqual([]);
+      expect(t.reviews()).toEqual([expect.objectContaining({ outcome: "skipped" })]);
+    });
+
+    it("says when a reviewer takes too long, and shows an answer it cannot read as it came", async () => {
+      const slow = await reviewed({ review: "auto" }, { prepare: (agent) => void (agent.runResult = { status: "timeout" }) });
+      await slow.build();
+      await until(() => slow.notes().at(-1)!.includes("took longer than 10 min"));
+      expect(slow.reviewers[0]!.archived).toBe(true);
+      const prose = await reviewed({ review: "auto" }, { reply: "Looks fine to me." });
+      await prose.build();
+      await until(() => prose.said().includes("Looks fine to me."));
+      expect(prose.reviews()).toEqual([expect.objectContaining({ outcome: "unclear" })]);
+      expect(prose.own()).toBeUndefined();
+    });
+
+    it("never lets a reviewer work outside its copy", async () => {
+      const t = await reviewed({ review: "auto" }, { prepare: (agent) => void (agent.config.cwd = tmpdir()) });
+      await t.build();
+      await until(() => t.notes().at(-1)!.startsWith("No review:"));
+      expect(t.notes().at(-1)).toContain("did not run it in its copy");
+      expect(t.reviewers[0]!.asked).toEqual([]);
+      expect(t.reviewers[0]!.archived).toBe(true);
+      expect(t.workspaces.size).toBe(0);
+    });
+
+    it("does not review a build that was stopped", async () => {
+      const t = await reviewed({ review: "auto" });
+      await t.build(() => {
+        t.write("new.txt");
+        t.d.emit({ type: "turn_canceled", turnId: "d-first" });
+      });
+      await new Promise((done) => setTimeout(done, 100));
+      expect(t.reviewers).toEqual([]);
+    });
+
+    it("ends with the chat", async () => {
+      const held = gate();
+      const t = await reviewed({ review: "auto" }, { prepare: (agent) => void (agent.runGate = held.promise) });
+      await t.build();
+      await until(() => t.reviewers[0]?.asked.length === 1);
+      await t.send({ type: "session.close", requestId: "bye", sessionId: "s1" });
+      await until(() => t.reviewers[0]!.archived);
+      held.release();
+      await new Promise((done) => setTimeout(done, 50));
+      expect(t.said()).toBe("");
+    });
+  });
+
+  it("spreads chats of a balanced tier, and keeps a harder tier with the chat's provider", async () => {
+    const reading = (providerId: string, usedPct: number) => ({ providerId, windows: [{ id: "weekly", label: "Weekly", usedPct, durationSeconds: 604_800, resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString() }] });
+    const values = valuesOf({ tiers: [
+      { id: "hard", name: "Hard", keywords: ["hard"], pick: "balance", entries: [{ id: "h1", provider: "codex", model: "gpt" }, { id: "h2", provider: "claude", model: "opus" }] },
+      { ...base.tiers[2], pick: "balance" },
+    ] });
+    const t = await setup({ values, snapshot: () => MODELS, modern: true, usage: [reading("claude", 20), reading("codex", 10)] });
+    await t.open();
+    await t.prompt("first", "hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("codex/mini");
+    expect(t.notes().at(-1)).toContain("balanced: Weekly 10% used, resets in 3 days");
+    const other = await setup({ values, snapshot: () => MODELS, modern: true, usage: [reading("claude", 10), reading("codex", 20)] });
+    await other.open();
+    await other.prompt("first", "hello");
+    await until(() => other.created[0]?.sent.length === 1 && Boolean(saved(other)?.binding));
+    const d = other.created[0]!;
+    d.emit({ type: "turn_started", turnId: "x" });
+    d.emit({ type: "turn_completed", turnId: "x" });
+    await other.command("up", "reroute", "hard");
+    await until(() => saved(other).binding.tierId === "hard");
+    expect(saved(other).binding.target).toBe("claude/opus");
+    expect(other.created).toHaveLength(1);
   });
 });

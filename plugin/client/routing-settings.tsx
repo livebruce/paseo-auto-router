@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
-import { describeEntry, providerChoices, providerLabel, type ProviderMap, type UsageMap } from "../shared/catalog";
-import { buildTier, defaultTier, isUnconfigured, KEEPS_CONVERSATION, planBuild } from "../shared/routing";
+import { describeEntry, providerChoices, providerLabel, targetOf, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { makerOf } from "../shared/makers";
+import { buildTier, defaultTier, findTier, isUnconfigured, KEEPS_CONVERSATION, planBuild, planBuildElsewhere, planReview, quotaOf } from "../shared/routing";
 import { MAX_TIERS, routingSettings, RoutingValuesSchema, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
 import { ActivityTab } from "./activity-tab";
@@ -140,6 +141,9 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const others = values.tiers.filter((tier) => tier.id !== fallbackTier.id).map((tier) => tier.name);
   const otherTierNames = others.length > 1 ? `${others.slice(0, -1).join(", ")} and ${others.at(-1)}` : (others[0] ?? "more tiers");
   const showBanner = !values.setupBannerDismissed && fallbackTier.entries.length > 0 && otherTiersEmpty;
+  /** Tiers kept in order whose models draw on more than one quota, so that balancing would spread their chats. */
+  const unbalanced = values.balanceTipDismissed ? [] : values.tiers.filter((tier) =>
+    tier.pick === "order" && new Set(tier.entries.filter((entry) => entry.enabled).map((entry) => quotaOf(targetOf(entry), providers))).size > 1);
   const status =
     errors.size > 0
       ? "Fix the highlighted fields to save"
@@ -155,7 +159,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
       const taken = new Set(current.tiers.map((tier) => tier.name.toLowerCase()));
       let number = current.tiers.length + 1;
       while (taken.has(`tier ${number}`)) number += 1;
-      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "order", description: "", level: "auto" }] };
+      return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "balance", description: "", level: "auto" }] };
     });
     setTab(id);
   };
@@ -194,7 +198,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           })
         } />
       ) : tab === ACTIVITY_TAB ? (
-        <ActivityTab theme={theme} revision={settings.revision} />
+        <ActivityTab theme={theme} revision={settings.revision} providers={providers} />
       ) : (
         <>
           {starter ? (
@@ -220,6 +224,23 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                   onPress={() => change((current) => ({ ...current, setupBannerDismissed: true }))}
                   testID="auto-router-banner-dismiss"
                 />
+              </SettingsCard>
+            </SettingsSection>
+          ) : null}
+
+          {unbalanced.length ? (
+            <SettingsSection title="Balance your quotas" testID="auto-router-balance-tip">
+              <SettingsCard>
+                <SettingsRow
+                  label={`${unbalanced.map((tier) => tier.name).join(", ")}: chats always go to the first model.`}
+                  hint="Balance quotas sends each new chat to the quota that would otherwise go unused, so the later models get chats too."
+                >
+                  <Buttons>
+                    <Button label="Balance quotas" theme={theme} testID="auto-router-balance-all"
+                      onPress={() => change((current) => ({ ...current, tiers: current.tiers.map((tier) => (unbalanced.some(({ id }) => id === tier.id) ? { ...tier, pick: "balance" } : tier)) }))} />
+                    <Button label="Keep the order" theme={theme} testID="auto-router-balance-dismiss" onPress={() => change((current) => ({ ...current, balanceTipDismissed: true }))} />
+                  </Buttons>
+                </SettingsRow>
               </SettingsCard>
             </SettingsSection>
           ) : null}
@@ -317,7 +338,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
               />
               <SettingsSelect
                 label="After planning"
-                hint="When you approve a Claude or Codex plan, a model from the build tier can build it with the whole conversation. Needs Paseo 0.23 or later."
+                hint="When you approve a plan, a model from the build tier can build it."
                 value={values.afterPlan}
                 options={[
                   { label: "Off", value: "off" },
@@ -328,15 +349,56 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 testID="auto-router-after-plan"
               />
               {values.afterPlan === "off" ? null : (
-                <SettingsSelect
-                  label="Build tier"
-                  hint={buildSummary(values, providers, usage)}
-                  value={buildTier(values).id}
-                  options={values.tiers.map((tier) => ({ label: tier.name, value: tier.id }))}
-                  onValueChange={(buildTierId) => change((current) => ({ ...current, buildTierId }))}
-                  testID="auto-router-build-tier"
-                />
+                <>
+                  <SettingsSelect
+                    label="Build tier"
+                    hint={buildSummary(values, providers, usage)}
+                    value={buildTier(values).id}
+                    options={values.tiers.map((tier) => ({ label: tier.name, value: tier.id }))}
+                    onValueChange={(buildTierId) => change((current) => ({ ...current, buildTierId }))}
+                    testID="auto-router-build-tier"
+                  />
+                  <SettingsSelect
+                    label="Builder"
+                    hint={
+                      values.builder === "different"
+                        ? "A new session gets your request, the plan and a summary of the chat, but not what the planner read. If no other maker's model can start, the plan's own provider builds."
+                        : "Claude and Codex plans are built in the same session, with the whole conversation. Needs Paseo 0.23 or later."
+                    }
+                    value={values.builder}
+                    options={[
+                      { label: "Same provider", value: "same" },
+                      { label: "Different maker", value: "different" },
+                    ]}
+                    onValueChange={(builder) => change((current) => ({ ...current, builder: builder as RoutingValues["builder"] }))}
+                    testID="auto-router-builder"
+                  />
+                </>
               )}
+              <SettingsSelect
+                label="Review after building"
+                hint={
+                  values.review === "off"
+                    ? "Have a model from another maker check what an approved plan's build changed. /cross-review asks for one at any time."
+                    : "Sends your request, the plan and the changed code to another provider. The reviewer reads a copy, so it cannot change your files, and nothing is fixed until you say so. Each review uses that provider's quota."
+                }
+                value={values.review}
+                options={[
+                  { label: "Off", value: "off" },
+                  { label: "Ask first", value: "ask" },
+                  { label: "Review automatically", value: "auto" },
+                ]}
+                onValueChange={(review) => change((current) => ({ ...current, review: review as RoutingValues["review"] }))}
+                testID="auto-router-review"
+              />
+              <SettingsSelect
+                label="Review tier"
+                hint={reviewSummary(values, providers, usage)}
+                value={findTier(values, values.reviewTierId)?.id ?? ""}
+                options={[{ label: "The tier that planned", value: "" }, ...values.tiers.map((tier) => ({ label: tier.name, value: tier.id }))]}
+                onValueChange={(reviewTierId) => change((current) => ({ ...current, reviewTierId }))}
+                testID="auto-router-review-tier"
+              />
               <SettingsSelect
                 label="Check for a new task after inactivity"
                 hint={
@@ -416,6 +478,16 @@ function idleLabel(hours: number): string {
 
 /** Which model builds each provider's plans, for the providers the tiers use. */
 function buildSummary(values: RoutingValues, providers: ProviderMap | null, usage: UsageMap | null): string {
+  if (values.builder === "different") {
+    const planners = makersOf(values, providers);
+    if (planners.length < 2) return "Your tiers have models from one maker only, so the plan's own provider builds.";
+    return planners
+      .map(({ maker, target }) => {
+        const [build] = planBuildElsewhere(values, target, { hasImages: false, providers, usage });
+        return build ? `${maker} plans: ${build.label}.` : `${maker} plans: no other maker in ${buildTier(values).name}, so the plan's own provider builds.`;
+      })
+      .join(" ");
+  }
   const used = [...KEEPS_CONVERSATION].filter((id) => values.tiers.some((tier) => tier.entries.some((entry) => entry.enabled && entry.provider === id)));
   if (!used.length) return "No tier has a Claude or Codex model, so this changes nothing.";
   return used
@@ -427,12 +499,35 @@ function buildSummary(values: RoutingValues, providers: ProviderMap | null, usag
     .join(" ");
 }
 
+/** The makers of the models in use, each with one of its models. */
+function makersOf(values: RoutingValues, providers: ProviderMap | null): Array<{ maker: string; target: string }> {
+  const found = new Map<string, string>();
+  for (const entry of values.tiers.flatMap((tier) => tier.entries.filter((item) => item.enabled))) {
+    const maker = makerOf(targetOf(entry), providers);
+    if (maker && !found.has(maker)) found.set(maker, targetOf(entry));
+  }
+  return [...found].map(([maker, target]) => ({ maker, target }));
+}
+
+/** Who reviews each maker's work, when the review tier is fixed. */
+function reviewSummary(values: RoutingValues, providers: ProviderMap | null, usage: UsageMap | null): string {
+  const makers = makersOf(values, providers);
+  if (makers.length < 2) return "A reviewer must come from another maker than the builder, such as Anthropic, OpenAI or Google. Your tiers have fewer than two.";
+  if (!findTier(values, values.reviewTierId)) return "The reviewer never comes from the builder's maker, even when another provider offers it.";
+  return makers
+    .map(({ maker, target }) => {
+      const { candidates } = planReview(values, { builder: target }, { hasImages: false, providers, usage });
+      return `${maker} work: ${candidates[0]?.target ?? "no reviewer"}.`;
+    })
+    .join(" ");
+}
+
 function tierSummary(tier: Tier, values: RoutingValues, providers: ProviderMap | null): string {
   const on = tier.entries.filter((entry) => entry.enabled);
   const main = on[0] ? describeEntry(on[0], providers) : `no models, so chats go to ${defaultTier(values).name}`;
   const keywords = tier.id === values.defaultTierId ? "catches everything else" : `${tier.keywords.length} keyword${tier.keywords.length === 1 ? "" : "s"}${tier.pattern ? " + pattern" : ""}`;
   const more = on.length > 1 ? ` + ${on.length - 1} more` : "";
-  return [`${on[0] ? "Main: " : ""}${main}${more}`, keywords, tier.pick === "headroom" ? "most usage headroom" : "in order"].join(" · ");
+  return [`${on[0] ? "Main: " : ""}${main}${more}`, keywords, tier.pick === "balance" ? "balances quotas" : "in order"].join(" · ");
 }
 
 interface TabSpec {

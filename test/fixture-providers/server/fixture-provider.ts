@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   negotiateProviderCapabilities,
@@ -81,12 +81,16 @@ interface Active {
  * row names the thinking level the session runs with, and the model when it is not the default one.
  * `[ask-plan]` asks to approve a plan: fixture-planner within the turn, as Claude Code does, and fixture-builder
  * at the end of it, as Codex does, which then builds in a turn it starts itself. fixture-builder takes any model
- * without a word, as Codex does; the planner refuses an unknown one. It offers a `/tidy` command, takes a
+ * without a word, as Codex does; the planner refuses an unknown one. A plan with `[writes]` in its request, once
+ * built, leaves `built-by-<provider>.txt` in the workspace. Asked for a review, a fixture writes to its working directory,
+ * asks for a permission and then reports one finding that says what it saw there, or none with `[review-clean]`.
+ * `claude-fixture`, `gpt-fixture` and `gemini-fixture` have names that tell who made them. It offers a `/tidy` command, takes a
  * message mid-turn as a steer, and reports usage and a metric when a turn completes.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
   const profile = profileOf(id);
-  const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }, { id: "fixture-lite", label: "Fixture Lite", thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }];
+  const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }, { id: "fixture-lite", label: "Fixture Lite", thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" },
+    ...[["claude-fixture", "Claude Fixture"], ["gpt-fixture", "GPT Fixture"], ["gemini-fixture", "Gemini Fixture"]].map(([model, label]) => ({ id: model!, label: label!, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }))];
   return {
     id,
     label: `${id} (test)`,
@@ -101,7 +105,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "session.configure",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; own: string; model: string; thinking: string; mode: string; options: Options; active?: Active; plan?: { respond: NonNullable<Active["respond"]>; dismiss(): void } }>();
+      const sessions = new Map<string, { key: string; cwd: string; own: string; model: string; thinking: string; mode: string; options: Options; active?: Active; plan?: { respond: NonNullable<Active["respond"]>; dismiss(): void } }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -133,7 +137,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         }
         // The chat's own setup, as this session received it.
         const own = input.config.systemPrompt ? `${input.config.systemPrompt} with servers ${Object.keys(input.config.mcpServers).sort().join(", ")}` : "";
-        const session = { key, own, model: input.config.model ?? "fixture", thinking, mode, options: { ...profile.options, ...given } };
+        const session = { key, cwd: input.config.cwd, own, model: input.config.model ?? "fixture", thinking, mode, options: { ...profile.options, ...given } };
         sessions.set(input.sessionId, session);
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
         publishConfig(input.sessionId, session);
@@ -247,8 +251,30 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           );
           return;
         }
+        if (raw.includes("You are the independent reviewer")) {
+          const active: Active = { id: message.clientMessageId, timers: [] };
+          session.active = active;
+          emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
+          emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
+          const files = readdirSync(session.cwd).sort().join(" ");
+          const changed = raw.match(/<changed_files>\n([\s\S]*?)\n<\/changed_files>/)?.[1]?.split("\n").sort().join(" ");
+          writeFileSync(join(session.cwd, "reviewer-was-here.txt"), "edit\n");
+          const permissionId = `permission:${active.id}`;
+          active.respond = (answer) => {
+            if (answer.permissionId !== permissionId) return;
+            emit({ type: "session.permission_resolved", sessionId, permissionId });
+            active.timers.push(setTimeout(() => {
+              const findings = raw.includes("[review-clean]") ? [] : [{ severity: "high", file: "built.txt", line: 1, problem: `In ${session.mode} mode, changed [${changed}] among [${files}], and asking got ${answer.response.behavior}.`, why: "Always." }];
+              item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: `I looked.\n${JSON.stringify({ findings })}` });
+              finish(sessionId, active, "completed");
+            }, 700));
+          };
+          emit({ type: "session.permission", sessionId, request: { id: permissionId, name: "Edit", kind: "tool", title: "Edit a file?" } });
+          return;
+        }
         const active: Active = { id: message.clientMessageId, timers: [] };
         session.active = active;
+        const takesPlan = text.includes("The user approved the plan below, which another model wrote");
         if (session.plan) {
           const plan = session.plan;
           session.plan = undefined;
@@ -292,7 +318,13 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             finish(sessionId, active, error ? "failed" : "completed", error);
           });
         };
-        if (text.includes("[ask-plan]")) {
+        if (takesPlan) {
+          later(300, () => {
+            if (text.includes("[writes]")) writeFileSync(join(session.cwd, `built-by-${id}.txt`), `${active.id}\n`);
+            item(sessionId, { id: `built:${active.id}`, type: "assistant_message", text: `${id} ${session.key} took over the plan on ${session.model} in ${session.mode} mode: ${/<approved_plan>\n([\s\S]*?)\n<\/approved_plan>/.exec(text)?.[1]}` });
+            finish(sessionId, active, "completed");
+          });
+        } else if (text.includes("[ask-plan]")) {
           const permissionId = `plan:${active.id}`;
           const own = id === "fixture-builder";
           const card = (status: "running" | "completed") =>
@@ -305,6 +337,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           });
           const build = (turn: Active) =>
             turn.timers.push(setTimeout(() => {
+              if (text.includes("[writes]")) writeFileSync(join(session.cwd, `built-by-${id}.txt`), `${turn.id}\n`);
               item(sessionId, { id: `built:${turn.id}`, type: "assistant_message", text: `${id} ${session.key} built the plan on ${session.model}` });
               finish(sessionId, turn, "completed");
             }, 300));

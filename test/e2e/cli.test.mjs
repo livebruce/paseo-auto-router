@@ -1,6 +1,6 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
@@ -33,14 +33,110 @@ function answeredBy(log, provider, text) {
   return { key: match[1], images: Number(match[2]), attachments: match[3] };
 }
 
+// The settings store reads its file on every read, so a test can change routes while the daemon runs.
+const settingsFile = join(scratch.home, "plugin-settings/auto-router/routing.json");
+const setRouting = (values, version = 3) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
+
 function delegatesOf(autoId) {
   return agents().filter((agent) => inspect(idOf(agent)).ParentAgentId === autoId);
 }
 
+/** Builders and reviewers by other makers, and balancing. Part of its own, on its own daemon. */
+async function makersAndBalance() {
+  const live = async (id) => (await (await hostClient()).fetchAgent({ agentId: id })).agent;
+  // Another maker builds the plan and a third reviews it. The fixtures' models have names that tell their makers.
+  const of = (id, provider, model) => ({ id, provider, model, thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+  // Balance, before anything else has used a quota: both read the same, so chats started together must take turns.
+  writeFileSync(join(scratch.home, "fixture-usage.json"), JSON.stringify({ "fixture-builder": { usedPct: 20 }, "fixture-spare": { usedPct: 20 } }));
+  setRouting({ tiers: [{ id: "all", name: "All", pick: "balance", entries: [of("a", "fixture-builder", "gpt-fixture"), of("b", "fixture-spare", "gemini-fixture")] }], defaultTierId: "all" }, 4);
+  await scratch.restart();
+  const several = [1, 2, 3, 4].map((number) => run(`Write chapter ${number}`, ["--no-wait"]));
+  const went = [];
+  for (const { agentId } of several) went.push(await eventually(() => logged(agentId, "route")[0]?.to, "a chat's route"));
+  assert.deepEqual([...went].sort(), ["fixture-builder/gpt-fixture", "fixture-builder/gpt-fixture", "fixture-spare/gemini-fixture", "fixture-spare/gemini-fixture"], `turns: ${went}`);
+  assert.match(await notes(several[0].agentId), /balanced: 5-hour \d+% used/);
+  rmSync(join(scratch.home, "fixture-usage.json"));
+  console.log("PASS: chats in a balanced tier spread over quotas with the same usage");
+
+  const values = {
+    ...ROUTING, afterPlan: "auto", buildTierId: "lite", builder: "different", review: "auto", reviewTierId: "critics", defaultTierId: "lite",
+    tiers: [
+      { id: "claudish", name: "Claudish", keywords: ["novel"], entries: [of("cl", "fixture-planner", "claude-fixture")] },
+      { id: "codish", name: "Codish", keywords: ["poem"], entries: [of("co", "fixture-builder", "gpt-fixture")] },
+      { id: "critics", name: "Critics", entries: [of("k1", "fixture-spare", "gpt-fixture"), of("k2", "fixture-spare", "gemini-fixture")] },
+      { id: "lite", name: "Lite", entries: [of("lp", "fixture-planner", "claude-fixture"), of("lb", "fixture-builder", "gpt-fixture")] },
+    ],
+  };
+  setRouting(values, 4);
+  const pending = async (chat, find) => (await live(chat)).pendingPermissions?.find(find);
+  const isPlan = (item) => item.kind === "plan";
+  const isCard = (item) => item.name === "Auto Router";
+  const respond = async (chat, id, selectedActionId, behavior = "allow") => (await scratch.hostClient()).respondToPermission(chat, id, { behavior, selectedActionId });
+  const reviewers = async () => (await (await scratch.hostClient()).fetchAgents({ includeBackground: true, filter: { labels: { "auto-router.review": "1" }, includeArchived: true } })).entries.map(({ agent }) => agent);
+  const before = readdirSync(scratch.cwd);
+  writeFileSync(join(scratch.cwd, "mine.txt"), "there before the build\n");
+
+  const author = run("Outline a novel [ask-plan] [writes]", ["--no-wait"]);
+  const plan = await eventually(() => pending(author.agentId, isPlan), "the plan");
+  await respond(author.agentId, plan.id, "implement");
+  await eventually(() => logs(author.agentId).includes("took over the plan on gpt-fixture in auto mode: 1. Build it"), "another maker's build");
+  const card = await eventually(() => pending(author.agentId, isCard), "the review's findings");
+  const shown = logs(author.agentId);
+  assert.match(shown, /\*\*Review by Gemini Fixture \(Google\):\*\* 1 finding\./);
+  assert.match(shown, /In plan mode, changed \[built-by-fixture-builder\.txt\] among \[built-by-fixture-builder\.txt mine\.txt\], and asking got deny\./);
+  assert.match(await notes(author.agentId), /Auto → Lite · fixture-builder\/gpt-fixture.*It has the plan and a summary of this chat[\s\S]*Asking Gemini Fixture to review what changed since the plan was approved \(1 file\)/);
+  assert.deepEqual(readdirSync(scratch.cwd).sort(), [...before, "built-by-fixture-builder.txt", "mine.txt"].sort(), "the reviewer changed only its copy");
+  const [reviewer] = await reviewers();
+  assert(reviewer.cwd.includes("plugin-data/auto-router/reviews"), `the reviewer worked in ${reviewer.cwd}`);
+  const listed = async (extra = {}) => (await (await scratch.hostClient()).fetchWorkspaces(extra)).entries.map((item) => item.workspaceDirectory ?? item.cwd);
+  assert(!JSON.stringify([await listed(), await listed({ filter: { includeBackground: true } })]).includes("auto-router/reviews"), "no workspace of a review is left");
+  assert.equal(reviewer.parentAgentId ?? reviewer.labels["paseo.parent-agent-id"], author.agentId, "the reviewer is the chat's subagent");
+  await eventually(async () => (await reviewers()).every((agent) => agent.archivedAt), "the reviewer to be archived");
+  assert.deepEqual(readdirSync(join(scratch.home, "plugin-data/auto-router/reviews")).length, 1, "only the build's starting point is kept");
+  assert.deepEqual(readdirSync(join(scratch.home, "plugin-data/auto-router/reviews", readdirSync(join(scratch.home, "plugin-data/auto-router/reviews"))[0])).filter((name) => /copy|index/.test(name)), []);
+  await respond(author.agentId, card.id, "send");
+  await eventually(() => /fixture-builder [0-9a-f-]+ received .*Gemini Fixture reviewed your changes/.test(logs(author.agentId)), "the builder to get the findings");
+  await eventually(async () => (await live(author.agentId)).status === "idle", "the fixes to end");
+  await eventually(() => delegatesOf(author.agentId).length === 1, "only the builder to be left");
+  assert.deepEqual(logged(author.agentId, "review").map(({ trigger, maker, outcome, findings, files }) => [trigger, maker, outcome, findings, files]), [["build", "Google", "findings", 1, 1]]);
+  assert.deepEqual(logged(author.agentId, "review-answer").map(({ maker, choice }) => [maker, choice]), [["Google", "sent"]]);
+  console.log("PASS: another maker's model built an approved plan, a third maker's reviewed only that build in a copy and was refused more, and its findings went to the builder on request");
+
+  setRouting({ ...values, afterPlan: "ask", review: "ask" }, 4);
+  const poet = run("Outline a poem [ask-plan] [writes]", ["--no-wait"]);
+  const own = await eventually(() => pending(poet.agentId, isPlan), "the second plan");
+  assert.deepEqual(own.actions.map(({ label }) => label), ["Dismiss", "Implement", "Implement on Claude Fixture"]);
+  await respond(poet.agentId, own.id, "auto-router-build");
+  await eventually(() => logs(poet.agentId).includes("took over the plan on claude-fixture"), "the second build");
+  const offer = await eventually(() => pending(poet.agentId, isCard), "the offer to review");
+  assert.match(offer.title, /Have Gemini Fixture review this build\?/);
+  await respond(poet.agentId, offer.id, "dismiss", "deny");
+  await eventually(async () => !(await pending(poet.agentId, isCard)), "the offer to go");
+  assert.equal((await reviewers()).length, 1);
+  assert.equal(send(poet.agentId, "/cross-review the ending [review-clean]").status, "completed");
+  await eventually(() => logs(poet.agentId).includes("Review by Gemini Fixture (Google):** no problems found"), "the review asked for");
+  console.log("PASS: a card offered another maker's builder, a skipped review started nothing, and /cross-review still reviewed that build");
+
+  setRouting({ ...values, review: "off" }, 4);
+  const plain = run("Write a title");
+  send(plain.agentId, "/cross-review");
+  await eventually(() => pending(plain.agentId, isCard), "the findings");
+  assert.match(await notes(plain.agentId), /to review the uncommitted changes \(3 files\)/);
+  assert.equal(send(plain.agentId, "Never mind").status, "completed");
+  assert.equal(await pending(plain.agentId, isCard), undefined, "a message withdraws the findings' card");
+  // A restart in the middle of a review ends it: nothing of it stays behind.
+  send(plain.agentId, "/cross-review");
+  await scratch.crash();
+  await eventually(async () => (await live(plain.agentId)) && true, "the chat after the crash");
+  assert.equal(send(plain.agentId, "Go on").status, "completed");
+  await eventually(async () => (await reviewers()).every((agent) => agent.archivedAt), "the cut-off reviewer to be archived");
+  await eventually(() => !existsSync(join(scratch.home, "plugin-data/auto-router/reviews")), "the copies to be removed");
+  assert.doesNotMatch(readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8"), /built-by|Build it|the ending|asking got/);
+  for (const name of readdirSync(scratch.cwd)) if (!before.includes(name)) rmSync(join(scratch.cwd, name));
+  console.log("PASS: /cross-review took uncommitted changes, a crash in the middle of a review left nothing behind, and the log holds none of what a review said");
+}
+
 async function scenarios() {
-  // The settings store reads its file on every read, so a test can change routes while the daemon runs.
-  const settingsFile = join(scratch.home, "plugin-settings/auto-router/routing.json");
-  const setRouting = (values, version = 3) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
   // First, on a fresh daemon: providers still report `loading` until their catalogue is probed.
   setRouting({});
   const fresh = run("Write a summary");
@@ -304,12 +400,13 @@ async function scenarios() {
 
   const spread = run("Spread the load");
   assert.equal(spread.status, "completed");
-  answeredBy(logs(spread.agentId), "fixture-builder", "Spread the load");
-  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-builder\/fixture \(thinking: Medium\) · matched “spread” · most usage headroom \(5-hour 60%\)\./);
+  // fixture-builder had most of the chats so far, so the planner, whose usage is unknown, has its turn.
+  answeredBy(logs(spread.agentId), "fixture-planner", "Spread the load");
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · matched “spread” · balanced: its turn, usage unknown\./);
   assert.equal(send(spread.agentId, "/reroute Take over.").status, "completed");
-  answeredBy(logs(spread.agentId), "fixture-planner", "Take over.");
-  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-planner\/fixture \(thinking: Low, Medium not offered\) · chosen with \/reroute\./);
-  console.log("PASS: a most-usage-headroom tier chose the model with known room over the first one, and /reroute moved to the other");
+  answeredBy(logs(spread.agentId), "fixture-builder", "Take over.");
+  assert.match(await notes(spread.agentId), /Auto → Spread · fixture-builder\/fixture \(thinking: Medium\) · chosen with \/reroute/);
+  console.log("PASS: a tier saved as most usage headroom now balances: the quota with unknown usage had its turn, and /reroute moved to the other");
 
   // Auto's own composer controls, translated per provider. fixture-builder names its modes like
   // Codex and has its speed and Plan options; fixture-planner names them like Claude Code.
@@ -701,7 +798,10 @@ try {
       process.once("SIGTERM", done);
     });
   } else {
-    await scenarios();
+    // The parts share nothing, so they can run at the same time: `--part=main` and `--part=makers`.
+    const part = process.argv.find((arg) => arg.startsWith("--part="))?.slice(7);
+    if (part !== "makers") await scenarios();
+    if (part !== "main") await makersAndBalance();
   }
 } catch (error) {
   console.error(error);

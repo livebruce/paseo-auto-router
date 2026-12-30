@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0
+
+- **Balance quotas: chats spread over every provider you have.** A tier can send each new chat to the quota with the most left per day until it resets, so a provider listed last gets its share and quota no longer goes unused. Models on one quota share one turn, and a quota whose usage is unknown takes turns by the chats of the last 7 days. The chat says why a model was chosen. New setups balance; tiers you already have keep their order, and the settings offer to switch them. Tiers set to **Most usage headroom** now balance.
+- **After planning can build with a different maker's model.** Set **Builder** to **Different maker**, and a plan by Claude can be built by GPT or Gemini, in a new session with your request, the plan and a summary of the chat. If no other maker's model can start, the plan's own provider builds, and the chat says so. This works on every supported Paseo version.
+- **Review after building: a second opinion from another maker.** After an approved plan is built, a model that was not made by the builder's maker checks what changed. Auto asks first or does it on its own, and the findings come back to the chat with **Send to builder** and **Dismiss**; nothing is fixed until you say so. `/cross-review [what to focus on]` asks for one at any time. The reviewer reads a temporary copy, so it cannot change your files. Off by default, because your code goes to another provider and each review uses its quota.
+- **Activity** counts chats per quota, and reviews with what you did with their findings. It never holds a finding's text.
+
 ## 1.5.0
 
 - **A move between two Claude models or two Codex models keeps the whole conversation** on Paseo 0.23 or later. The chat's own session changes model, instead of a new one starting from a summary. This covers `/reroute`, harder-tier and new-task switches, and switches for quota, and the chat says which of the two a move did. Other moves work as before.
