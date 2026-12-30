@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Text } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
-import { quotaLabel, type ProviderMap } from "../shared/catalog";
+import { providerLabel, quotaLabel, type ProviderMap } from "../shared/catalog";
 import { ACTIVITY_DAYS, CORRECTION_MESSAGES, type Activity } from "../shared/activity";
 import { clearActivity, readActivity } from "../shared/rpc";
 import { type Theme } from "./parts";
@@ -169,6 +169,21 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
         </SettingsSection>
       ) : null}
 
+      {data.outages.length ? (
+        <SettingsSection title="Outages" info="Messages a provider could not finish because it was overloaded or had a server error, and what came next.">
+          <SettingsCard>
+            {data.outages.map((item) => (
+              <SettingsRow
+                key={item.provider}
+                label={providerLabel(providers, item.provider)}
+                hint={`${item.total} outage${item.total === 1 ? "" : "s"} · Continued on another model ${item.moved} · Tried again ${item.retried} · Stopped ${item.stopped}`}
+                testID={`auto-router-activity-outage-${item.provider}`}
+              />
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title="How the tier was chosen">
         <SettingsCard>
           {data.methods.map((item) => (
@@ -229,6 +244,7 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
                 testID="auto-router-activity-classifier"
               />
               <SettingsRow label="Offers to move to a harder tier" hint={`Accepted ${classifier.accepted} · Declined ${classifier.declined}`} testID="auto-router-activity-offers" />
+              <SettingsRow label="Thinking raised for harder messages" hint={String(data.thinkingRaised)} testID="auto-router-activity-thinking" />
             </>
           ) : (
             <SettingsRow label="Off" hint="Choose A model under Classifier on Overview to use one." testID="auto-router-activity-classifier" />

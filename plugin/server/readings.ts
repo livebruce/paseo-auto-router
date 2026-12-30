@@ -2,7 +2,7 @@
  * Cached readings of the host's providers and usage. The provider list changes rarely and usage
  * slowly, while fetching usage can be slow, so turns reuse recent readings.
  */
-import { USAGE_TTL_MS, usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { hostUsage, USAGE_TTL_MS, usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import type { PaseoApi } from "./types";
 
 /** After a failed first lookup, or when a quota just ran out, usage is asked for again this soon. */
@@ -58,7 +58,7 @@ export class HostReadings {
 
   private loadUsage(api: PaseoApi): Promise<UsageMap | null> {
     this.usageLoad ??= Promise.race([
-      api.providers.listUsage().then((result) => usageMap(result.providers, this.usage?.value)),
+      hostUsage(api).then((entries) => usageMap(entries, this.usage?.value)),
       new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
     ])
       .catch(() => this.usage?.value ?? null)

@@ -53,6 +53,7 @@ const EntrySchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("choice"), at: z.string(), about: z.string(), choice: z.string() }),
   z.object({ type: z.literal("quota"), at: z.string() }),
+  z.object({ type: z.enum(["outage", "outage-retry"]), at: z.string(), model: z.string() }),
   z.object({ type: z.literal("review"), at: z.string(), outcome: z.enum(["findings", "clean", "unclear", "failed", "skipped"]), maker: z.string().optional(), model: z.string().optional(), ms: z.number().optional() }),
   z.object({ type: z.literal("review-answer"), at: z.string(), maker: z.string(), choice: z.enum(["sent", "dismissed"]) }),
 ]);
@@ -117,6 +118,10 @@ export const ActivitySchema = z.object({
   methods: z.array(z.object({ method: z.enum([...METHODS, "unrecorded"]), chosen: count, up: count, down: count })),
   /** Chats that began to use each quota, most first. */
   quotas: z.array(z.object({ quota: z.string(), chats: count })),
+  /** Overloads and server errors by provider, and what came next. Stopped means that nothing did. */
+  outages: z.array(z.object({ provider: z.string(), total: count, moved: count, retried: count, stopped: count })),
+  /** Times Auto made a chat's model think harder. */
+  thinkingRaised: count,
   /** Approved plans that a build tier's model took over. */
   builds: count,
   /** Reviews by the maker of the reviewing model. */
@@ -167,6 +172,14 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   const classifier: Activity["classifier"] = { on: values.classifier.mode === "model", answered: 0, failed: 0, skipped: 0, typicalMs: null, accepted: 0, declined: 0 };
   const answerTimes: number[] = [];
   let builds = 0;
+  let thinkingRaised = 0;
+  const outages = new Map<string, Omit<Activity["outages"][number], "provider" | "stopped">>();
+  const outagesOf = (model: string) => {
+    const provider = model.split("/", 1)[0]!;
+    const known = outages.get(provider) ?? { total: 0, moved: 0, retried: 0 };
+    outages.set(provider, known);
+    return known;
+  };
   let reviewsSkipped = 0;
   const quotas = new Map<string, number>();
   const reviews = new Map<string, Activity["reviews"][number] & { times: number[] }>();
@@ -180,6 +193,8 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   for (const entry of entries) {
     if (entry.type === "route") {
       if (entry.cause === "build") builds += 1;
+      if (entry.cause === "more-thinking") thinkingRaised += 1;
+      if (entry.cause === "outage" && entry.from) outagesOf(entry.from).moved += 1;
       const quota = arrivalOf(entry);
       if (quota) quotas.set(quota, (quotas.get(quota) ?? 0) + 1);
       // 1.3 did not say who chose; only these two causes were always Auto.
@@ -215,6 +230,10 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
       const row = reviewer(entry.maker);
       row[entry.outcome] += 1;
       if (entry.outcome !== "failed" && entry.ms !== undefined) row.times.push(entry.ms);
+    } else if (entry.type === "outage") {
+      outagesOf(entry.model).total += 1;
+    } else if (entry.type === "outage-retry") {
+      outagesOf(entry.model).retried += 1;
     } else if (entry.type === "review-answer") {
       reviewer(entry.maker)[entry.choice] += 1;
     } else if (entry.type === "choice" && entry.about === "harder-tier") {
@@ -230,6 +249,11 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
     tiers: [...tiers.values()].map(({ times, ...tier }) => ({ ...tier, typicalMs: median(times) })),
     methods: [...methods.values()].filter((item) => item.method !== "unrecorded" || item.chosen > 0),
     quotas: [...quotas].map(([quota, chats]) => ({ quota, chats })).sort((a, b) => b.chats - a.chats),
+    // A move or retry at the start of the period can answer an outage from before it.
+    outages: [...outages].filter(([, item]) => item.total > 0)
+      .map(([provider, item]) => ({ provider, ...item, stopped: Math.max(0, item.total - item.moved - item.retried) }))
+      .sort((a, b) => b.total - a.total),
+    thinkingRaised,
     builds,
     reviews: [...reviews.values()].map(({ times, ...item }) => ({ ...item, typicalMs: median(times) })),
     reviewsSkipped,

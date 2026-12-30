@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { closeClassifiers } from "./classifier";
+import { Outages } from "./outages";
 import { createPatternTester } from "./pattern";
 import { setPatternTester } from "../shared/routing";
 import type { RouteEvent } from "./route-log";
@@ -220,7 +221,8 @@ async function setup({
   modern = false,
   reviewer,
   reviewsDir,
-}: { reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+  outages,
+}: { outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -276,7 +278,7 @@ async function setup({
     },
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
-  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
+  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(outages ? { outages } : {}), ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
   const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
@@ -732,6 +734,7 @@ describe("tier escalation", () => {
 describe("automatic quota recovery", () => {
   const values = RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true });
   const healthy: UsageInfo = { providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] };
+  const thirdPartyLimit = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h48m20s.";
 
   async function begin({ usage = [healthy], enabled = true }: { usage?: UsageInfo[]; enabled?: boolean } = {}) {
     const t = await setup({ values: { ...values, resumeOnQuota: enabled }, usage });
@@ -865,19 +868,27 @@ describe("automatic quota recovery", () => {
   });
 
   it.each([
-    ["RESOURCE_EXHAUSTED: Model quota limit exceeded", "antigravity/claude-opus-5-5"],
-    ["Individual quota reached. Please upgrade your subscription.", null],
-  ])("uses a separate Antigravity pool only when the error is scoped to the model (%s)", async (error, target) => {
+    ["failed", "RESOURCE_EXHAUSTED: Model quota limit exceeded", false, true, "antigravity/claude-opus-5-5"],
+    ["failed", "Individual quota reached. Please upgrade your subscription.", false, true, null],
+    ["failed", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],
+    ["completed", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],
+    ["reconnected", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],
+    ["completed", thirdPartyLimit, true, false, null],
+  ] as const)("handles Antigravity quota after a %s turn (%s, third-party first: %s, resume: %s)", async (end, error, thirdPartyFirst, resumeOnQuota, target) => {
+    const thirdParty = [
+      { id: "opus", provider: "antigravity", model: "claude-opus-5-5" },
+      { id: "gpt", provider: "antigravity", model: "gpt-5-5" },
+    ];
+    const gemini = [
+      { id: "neon", provider: "antigravity", model: "gemini-4-neon" },
+      { id: "hydrogen", provider: "antigravity", model: "gemini-4-hydrogen" },
+    ];
     const picks = RoutingValuesSchema.parse({
-      resumeOnQuota: true,
+      resumeOnQuota,
       defaultTierId: "medium",
       tiers: [{
         id: "medium", name: "Medium",
-        entries: [
-          { id: "neon", provider: "antigravity", model: "gemini-4-neon" },
-          { id: "hydrogen", provider: "antigravity", model: "gemini-4-hydrogen" },
-          { id: "opus", provider: "antigravity", model: "claude-opus-5-5" },
-        ],
+        entries: thirdPartyFirst ? [...thirdParty, ...gemini] : [...gemini, ...thirdParty],
       }],
     });
     const usage = [{ providerId: "antigravity", windows: [
@@ -888,15 +899,419 @@ describe("automatic quota recovery", () => {
     await t.open();
     await t.prompt("task", "Transfer the first batch");
     await until(() => t.created[0]?.sent.length === 1);
-    t.created[0]!.emit({ type: "turn_started", turnId: "agy" });
-    t.created[0]!.emit({ type: "turn_failed", turnId: "agy", error });
+    const original = t.created[0]!;
+    expect(original.config.provider).toBe(`antigravity/${thirdPartyFirst ? thirdParty[0]!.model : gemini[0]!.model}`);
+    original.emit({ type: "turn_started", turnId: "agy" });
+    if (end === "failed") {
+      original.emit({ type: "turn_failed", turnId: "agy", error });
+    } else {
+      const warning = `⚠ ${error}`;
+      original.emit({ type: "timeline", turnId: "agy", item: { type: "assistant_message", text: "Updated the files.\n" } });
+      original.emit({ type: "timeline", turnId: "agy", item: { type: "assistant_message", text: warning.slice(0, 24) } });
+      original.emit({ type: "timeline", turnId: "agy", item: { type: "assistant_message", text: warning.slice(24) } });
+      expect(t.turnState("task")).toEqual(["started"]);
+      if (end === "reconnected") original.emit({ type: "subscription_restored" });
+      else original.emit({ type: "turn_completed", turnId: "agy", usage: { inputTokens: 10 } });
+      expect(t.events.some((event) => event.type === "session.usage")).toBe(false);
+    }
     if (target) {
       await until(() => t.created[1]?.sent.length === 1);
-      expect(t.created[1]!.config.provider).toBe(target);
+      const replacement = t.created[1]!;
+      expect(replacement.config.provider).toBe(target);
+      expect(replacement.sent[0]!.options).toMatchObject({
+        attachments: [expect.objectContaining({ title: "Auto handoff", text: expect.stringContaining("Interrupted request (context): Transfer the first batch") })],
+      });
+      replacement.emit({ type: "turn_started", turnId: "replacement" });
+      replacement.emit({ type: "turn_completed", turnId: "replacement" });
+      expect(t.turnState("task")).toEqual(["started", "completed"]);
     } else {
       await until(() => t.turnState("task").includes("failed"));
       expect(t.created).toHaveLength(1);
     }
+  });
+});
+
+describe("provider outages", () => {
+  const three = [{ id: "medium", name: "Medium", entries: [{ id: "m1", provider: "codex", model: "gpt" }, { id: "m2", provider: "claude", model: "opus" }, { id: "m3", provider: "antigravity", model: "gemini-4-neon" }] }];
+  const OVERLOAD = { error: "Codex turn failed", code: "serverOverloaded" };
+
+  async function begin(onOutage: "off" | "ask" | "auto" | undefined, tiers: unknown[] = three, text = "Add the second migration step") {
+    const values = RoutingValuesSchema.parse({ tiers, defaultTierId: "medium", ...(onOutage ? { onOutage } : {}) });
+    const t = await setup({ values });
+    await t.open();
+    await t.prompt("task", text);
+    await until(() => t.created[0]?.sent.length === 1);
+    const original = t.created[0]!;
+    original.emit({ type: "turn_started", turnId: "original" });
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    const answer = (selectedActionId: string | undefined, card = cards().at(-1)!) => t.send({
+      type: "session.permission", sessionId: "s1", permissionId: card.id,
+      response: selectedActionId ? { behavior: "allow", selectedActionId } : { behavior: "deny" },
+    });
+    const turns = () => t.events.flatMap((event) => (event.type === "session.turn" ? [[event.turnId.replace(/-.*/, ""), event.state, event.error?.message ?? ""]] : []));
+    const settle = () => new Promise((done) => setTimeout(done, 15));
+    const kinds = () => t.recorded.map((event) => event.type === "route" ? `route:${event.cause}` : event.type);
+    return { ...t, original, cards, answer, turns, settle, kinds };
+  }
+  const complete = (agent: FakeAgent, turnId = "done") => {
+    agent.emit({ type: "turn_started", turnId });
+    agent.emit({ type: "turn_completed", turnId });
+  };
+
+  it("continues on the next provider in the tier, within the same turn, when set to", async () => {
+    const t = await begin("auto");
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => t.created[1]?.sent.length === 1);
+    const next = t.created[1]!;
+    expect(next.config.provider).toBe("claude/opus");
+    expect(next.sent[0]).toMatchObject({
+      text: expect.stringContaining("provider had an outage"),
+      options: { attachments: [expect.objectContaining({ text: expect.stringContaining("Interrupted request (context): Add the second migration step") })] },
+    });
+    complete(next);
+    expect(t.turnState("task")).toEqual(["started", "completed"]);
+    expect(t.cards()).toEqual([]);
+    expect(t.notes()).toContain("codex/gpt was overloaded. Continuing on claude/opus with a chat summary.");
+    expect(t.recorded.find((event) => event.type === "outage")).toEqual({ type: "outage", model: "codex/gpt", kind: "overloaded", chat: "auto-1" });
+    expect(t.recorded.filter((event) => event.type === "route").at(-1)).toMatchObject({ cause: "outage", from: "codex/gpt", to: "claude/opus" });
+    expect(JSON.stringify(t.recorded)).not.toContain("Codex turn failed");
+    expect(t.persisted()?.persistence.data).toMatchObject({ binding: { target: "claude/opus", tierId: "medium" }, parked: [{ model: "codex/gpt" }], lastRequest: "Add the second migration step" });
+  });
+
+  it("moves a message once, and names both models when the second fails too", async () => {
+    const t = await begin("auto");
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => t.created[1]?.sent.length === 1);
+    t.created[1]!.emit({ type: "turn_started", turnId: "second" });
+    t.created[1]!.emit({ type: "turn_failed", turnId: "second", error: "API Error: Repeated 529 Overloaded errors" });
+    await t.settle();
+    expect(t.turns().at(-1)).toEqual(["task", "failed", "codex/gpt was overloaded, and claude/opus, which took over, failed too: API Error: Repeated 529 Overloaded errors"]);
+    expect(t.created).toHaveLength(2);
+    expect(t.cards()).toEqual([]);
+    expect(t.persisted()?.persistence.data.binding.target).toBe("claude/opus");
+  });
+
+  it("asks by default, once the turn has failed, and continues on request", async () => {
+    const t = await begin(undefined);
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    expect(t.turns().at(-1)).toEqual(["task", "failed", "Codex turn failed"]);
+    await until(() => t.cards().length === 1);
+    expect(t.cards()[0]).toMatchObject({ title: "codex/gpt is overloaded", actions: [{ id: "continue", label: "Continue on claude/opus" }, { id: "retry", label: "Try codex/gpt again" }, { id: "dismiss", label: "Stop" }] });
+    expect(t.created).toHaveLength(1);
+    await t.answer("continue");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+    complete(t.created[1]!);
+    expect(t.turns().slice(-2)).toEqual([["outage", "started", ""], ["outage", "completed", ""]]);
+    // The move is used up, so a failure then ends it without another question.
+    expect(t.kinds().filter((kind) => kind !== "turn")).toEqual(["route:first-message", "outage", "route:outage"]);
+  });
+
+  it("tries the same model again with its whole conversation, and asks again if that fails", async () => {
+    const t = await begin("ask");
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => t.cards().length === 1);
+    await t.answer("retry");
+    await until(() => t.original.sent.length === 2);
+    expect(t.original.sent[1]!.text).toMatch(/provider had an outage[\s\S]*Add the second migration step$/);
+    expect(t.original.sent[1]!.options.attachments).toBeUndefined();
+    expect(t.created).toHaveLength(1);
+    t.original.emit({ type: "turn_started", turnId: "again" });
+    t.original.emit({ type: "turn_failed", turnId: "again", ...OVERLOAD });
+    await until(() => t.cards().length === 2);
+    await t.answer("retry");
+    await until(() => t.original.sent.length === 3);
+    expect(t.original.sent[2]!.text).toBe(t.original.sent[1]!.text);
+    complete(t.original);
+    expect(t.turns().at(-1)).toEqual(["retry", "completed", ""]);
+    expect(t.kinds().filter((kind) => kind.startsWith("outage"))).toEqual(["outage", "outage-retry", "outage", "outage-retry"]);
+    expect(t.persisted()?.persistence.data).toMatchObject({ lastRequest: "Add the second migration step", choice: { messages: 1 } });
+  });
+
+  it("stops when the card is closed, or when another message is sent instead", async () => {
+    const t = await begin("ask");
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => t.cards().length === 1);
+    await t.answer(undefined);
+    await t.settle();
+    expect(t.turns()).toHaveLength(2);
+    await t.prompt("second", "Then do the third step");
+    await until(() => t.original.sent.length === 2);
+    t.original.emit({ type: "turn_started", turnId: "b" });
+    t.original.emit({ type: "turn_failed", turnId: "b", ...OVERLOAD });
+    await until(() => t.cards().length === 2);
+    await t.prompt("third", "Never mind, say hello");
+    await until(() => t.original.sent.length === 3);
+    expect(t.events.some((event) => event.type === "session.permission_resolved" && event.permissionId === t.cards()[1]!.id)).toBe(true);
+    await t.answer("continue", t.cards()[1]!);
+    await t.settle();
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("offers another model of the same provider only when there is no other provider", async () => {
+    const models = [{ id: "opus", isDefault: true }, { id: "sonnet" }];
+    const values = RoutingValuesSchema.parse({ onOutage: "auto", defaultTierId: "medium", tiers: [{ id: "medium", name: "Medium", entries: [{ id: "a", provider: "claude", model: "opus" }, { id: "b", provider: "claude", model: "opus", thinking: "high" }, { id: "c", provider: "claude", model: "sonnet" }] }] });
+    const t = await setup({ values, snapshot: () => PROVIDERS.map((entry) => (entry.provider === "claude" ? { ...entry, models } : entry)) });
+    await t.open();
+    await t.prompt("task", "Add the second migration step");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "a" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "a", error: "Claude run failed", code: "overloaded" });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/sonnet");
+  });
+
+  it("fails and says why when the tier has no other model, and still offers to try again", async () => {
+    const alone = [{ id: "medium", name: "Medium", entries: [{ id: "m1", provider: "codex", model: "gpt" }, { id: "m2", provider: "missing", model: "x" }] }, { id: "other", name: "Other", entries: [{ id: "o", provider: "claude", model: "opus" }] }];
+    const auto = await begin("auto", alone);
+    auto.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => auto.turnState("task").includes("failed"));
+    expect(auto.turns().at(-1)![2]).toBe("Codex turn failed Medium has no other model that can take over (missing/x: provider not found).");
+    expect(auto.created).toHaveLength(1);
+    const ask = await begin("ask", alone);
+    ask.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => ask.cards().length === 1);
+    expect(ask.cards()[0]!.actions!.map(({ id }) => id)).toEqual(["retry", "dismiss"]);
+    expect(ask.cards()[0]!.description).toContain("Medium has no other model");
+  });
+
+  it.each([
+    ["off", OVERLOAD.error, "serverOverloaded"],
+    ["ask", "Please log in again", "authentication_failed"],
+    ["auto", "stream disconnected before completion", "responseStreamDisconnected"],
+    ["auto", "HTTP 429: Server is temporarily limiting requests (not your usage limit)", undefined],
+    ["auto", "You've hit your 5-hour limit", undefined],
+  ] as const)("only fails (%s, %s)", async (mode, error, code) => {
+    const t = await begin(mode);
+    t.original.emit({ type: "turn_failed", turnId: "original", error, ...(code ? { code } : {}) });
+    await t.settle();
+    expect(t.turns()).toEqual([["task", "started", ""], ["task", "failed", error]]);
+    expect(t.cards()).toEqual([]);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("puts the provider last for new chats, until it completes a turn", async () => {
+    const outages = new Outages();
+    const values = RoutingValuesSchema.parse({ tiers: three, defaultTierId: "medium", onOutage: "auto" });
+    const t = await setup({ values, outages });
+    outages.add("codex");
+    await t.open();
+    await t.prompt("one", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.notes()[0]).toContain("Codex had an outage in the last 10 minutes, so its models go last.");
+    complete(t.created[0]!);
+    expect(outages.recent()).toEqual(["codex"]);
+    await t.prompt("two", "/", { input: { type: "command", name: "reroute", arguments: "codex/gpt Say hello" } });
+    await until(() => t.created[1]?.sent.length === 1);
+    complete(t.created[1]!);
+    expect(outages.recent()).toEqual([]);
+  });
+
+  it("has a plan that was approved before the outage built, not planned again", async () => {
+    const t = await begin("auto");
+    t.original.emit({ type: "permission_requested", request: { id: "plan", name: "ExitPlanMode", kind: "plan", input: { plan: "1. Build it" }, actions: [{ id: "implement", label: "Implement", behavior: "allow" }] } });
+    await until(() => t.cards().length === 1);
+    await t.answer("implement");
+    await until(() => t.original.answers.length === 1);
+    t.original.emit({ type: "turn_failed", turnId: "original", ...OVERLOAD });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(JSON.stringify(t.created[1]!.sent[0]!.options)).toContain("approved the plan for this, which is in the chat. Build it.");
+  });
+
+  it("shares the one move with a resume after quota exhaustion", async () => {
+    const values = RoutingValuesSchema.parse({ tiers: three, defaultTierId: "medium", onOutage: "auto", resumeOnQuota: true });
+    const t = await setup({ values, usage: [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }] });
+    await t.open();
+    await t.prompt("task", "Add the second migration step");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "a" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "a", error: "You've hit your usage limit" });
+    await until(() => t.created[1]?.sent.length === 1);
+    t.created[1]!.emit({ type: "turn_started", turnId: "b" });
+    t.created[1]!.emit({ type: "turn_failed", turnId: "b", error: "Claude run failed", code: "overloaded" });
+    await new Promise((done) => setTimeout(done, 15));
+    expect(t.turnState("task")).toEqual(["started", "failed"]);
+    expect(t.created).toHaveLength(2);
+    expect(t.events.filter((event) => event.type === "session.turn").at(-1)).toMatchObject({ error: { message: "codex/gpt ran out of quota, and claude/opus, which took over, failed too: Claude run failed" } });
+  });
+});
+
+describe("thinking before a harder tier", () => {
+  const LONG = "Design the multi-node storage migration and review every consumer of the old format";
+  const up = (tier: string) => JSON.stringify({ escalate: true, tier, why: "needs design" });
+  const deeper = '{"escalate":true,"why":"needs design"}';
+  const controls = { mode: "ask", thinking: "auto", speed: "normal" };
+
+  async function chat({ escalate = "auto", reply = up("Complex"), tier = "medium", thinking = "medium", modern = true, chosen = "auto", state = {}, idleRouteHours = 0 }: { escalate?: "ask" | "auto"; reply?: string; tier?: string; thinking?: string; modern?: boolean; chosen?: string; state?: Record<string, unknown>; idleRouteHours?: number } = {}) {
+    const values = RoutingValuesSchema.parse({
+      escalate, idleRouteHours, classifier: { mode: "model", provider: "claude", model: "opus" }, defaultTierId: "medium",
+      tiers: [
+        { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus" }] },
+        { id: "medium", name: "Medium", entries: [{ id: "m1", provider: "codex", model: "gpt" }] },
+        { id: "simple", name: "Simple", entries: [{ id: "s1", provider: "codex", model: "gpt" }] },
+      ],
+    });
+    const t = await setup({ values, classifierReply: reply, modern });
+    const target = tier === "complex" ? "claude/opus" : "codex/gpt";
+    const delegate = new FakeAgent("existing", { provider: target, modeId: "auto", thinkingOptionId: thinking });
+    delegate.modern = modern;
+    t.agents.set(delegate.id, delegate);
+    await t.open({
+      key: "chat", binding: { target, reason: "no keywords matched", delegateId: delegate.id, tierId: tier, entryId: `${tier[0]}1`, thinking },
+      controls: { ...controls, thinking: chosen }, lastActivityAt: Date.now(), firstRequest: "Add a filter", lastRequest: "Test it", ...state,
+    });
+    await new Promise((done) => setTimeout(done, 5));
+    let sent = 0;
+    const say = async (text: string) => {
+      await new Promise((done) => setTimeout(done, 5));
+      const id = `p${++sent}`;
+      await t.prompt(id, text);
+      return id;
+    };
+    const done = (agent: FakeAgent) => {
+      agent.emit({ type: "turn_started", turnId: `t${sent}` });
+      agent.emit({ type: "turn_completed", turnId: `t${sent}` });
+    };
+    const card = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : [])).at(-1);
+    const answer = (selectedActionId: string) => t.send({ type: "session.permission", sessionId: "s1", permissionId: card()!.id, response: { behavior: "allow", selectedActionId } });
+    return { ...t, delegate, say, done, card, answer, data: () => t.persisted()!.persistence.data };
+  }
+
+  it("raises thinking one level first, and changes tier only for a later message", async () => {
+    const t = await chat();
+    await t.say(LONG);
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.created).toEqual([]);
+    expect(t.delegate.config.thinkingOptionId).toBe("high");
+    expect(t.delegate.sent[0]).toMatchObject({ text: LONG });
+    expect(t.delegate.sent[0]!.options.attachments).toBeUndefined();
+    expect(t.notes().at(-1)).toMatch(/^Auto → Medium · codex\/gpt \(thinking: high\) · harder message · needs design\. Thinking stays there/);
+    expect(t.data()).toMatchObject({ binding: { target: "codex/gpt", thinking: "high", tierId: "medium", reason: "no keywords matched" }, raised: true });
+    expect(t.recorded.find((event) => event.type === "route")).toMatchObject({ cause: "more-thinking", kept: true });
+    expect(t.recorded.find((event) => event.type === "route")).not.toHaveProperty("chosenBy");
+    t.done(t.delegate);
+    await t.say(`${LONG} again`);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config).toMatchObject({ provider: "claude/opus", thinkingOptionId: "medium" });
+    expect(t.data().raised).toBeUndefined();
+    expect(t.data().parked).toMatchObject([{ model: "codex/gpt", thinking: "high", raised: true }]);
+  });
+
+  it("changes tier at once when the message needs more than one tier up, or thinking is at High", async () => {
+    const two = await chat({ tier: "simple" });
+    await two.say(LONG);
+    await until(() => two.created[0]?.sent.length === 1);
+    expect(two.created[0]!.config.provider).toBe("claude/opus");
+    const high = await chat({ thinking: "high" });
+    await high.say(LONG);
+    await until(() => high.created[0]?.sent.length === 1);
+    expect(high.delegate.configs).toEqual([]);
+  });
+
+  it("lets a chat on the top tier think harder up to High, and then stops checking", async () => {
+    const t = await chat({ tier: "complex", thinking: "low", reply: deeper });
+    const questions = () => t.helpers.flatMap((helper) => helper.asked).filter((prompt) => prompt.includes("strongest model tier"));
+    for (const [index, level] of ["medium", "high", "high"].entries()) {
+      await t.say(LONG);
+      await until(() => t.delegate.sent.length === index + 1);
+      expect(t.delegate.config.thinkingOptionId).toBe(level);
+      t.done(t.delegate);
+    }
+    expect(questions()).toHaveLength(2);
+    expect(t.created).toEqual([]);
+  });
+
+  it("asks first when set to, and does not ask again after a no", async () => {
+    const t = await chat({ escalate: "ask", tier: "complex", reply: deeper });
+    await t.say(LONG);
+    await until(() => Boolean(t.card()));
+    expect(t.card()).toMatchObject({ title: "This message may need more thinking", actions: [{ label: "Stay on medium" }, { label: "Use high" }, { label: "Cancel message" }] });
+    expect(t.delegate.configs).toEqual([]);
+    await t.answer("keep");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.delegate.configs).toEqual([]);
+    expect(t.recorded.find((event) => event.type === "choice")).toMatchObject({ about: "more-thinking", choice: "keep" });
+    t.done(t.delegate);
+    await t.say(LONG);
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.events.filter((event) => event.type === "session.permission")).toHaveLength(1);
+  });
+
+  it("raises after a yes", async () => {
+    const t = await chat({ escalate: "ask" });
+    await t.say(LONG);
+    await until(() => Boolean(t.card()));
+    await t.answer("switch");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.delegate.config.thinkingOptionId).toBe("high");
+  });
+
+  it.each([
+    ["the user picked a level", { chosen: "medium" }],
+    ["Paseo cannot change a running session", { modern: false }],
+  ])("skips the thinking step when %s", async (_why, options) => {
+    const middle = await chat(options);
+    await middle.say(LONG);
+    await until(() => middle.created[0]?.sent.length === 1);
+    expect(middle.delegate.configs).toEqual([]);
+    const top = await chat({ ...options, tier: "complex", reply: deeper });
+    await top.say(LONG);
+    await until(() => top.delegate.sent.length === 1);
+    expect(top.recorded.filter((event) => event.type === "classify")).toEqual([]);
+  });
+
+  it("puts thinking back, and sends the message, when the raise does not hold or the message is not taken", async () => {
+    const refused = await chat();
+    refused.delegate.configFails = 1;
+    await refused.say(LONG);
+    await until(() => refused.delegate.sent.length === 1);
+    expect(refused.delegate.config.thinkingOptionId).toBe("medium");
+    expect(refused.notes().join()).toContain("Thinking could not be raised to high");
+    const lost = await chat();
+    lost.delegate.sendError = new Error("gone");
+    const id = await lost.say(LONG);
+    await until(() => lost.turnState(id).includes("failed"));
+    await until(() => lost.delegate.config.thinkingOptionId === "medium");
+    expect(lost.recorded.filter((event) => event.type === "route")).toEqual([]);
+  });
+
+  it("goes back to the tier's level for a new task, and forgets the raise when the user picks a level", async () => {
+    const fresh = await chat({ thinking: "high", reply: '{"decision":"new-task","tier":"Medium"}', idleRouteHours: 1, state: { raised: true, lastActivityAt: Date.now() - 2 * 3_600_000 } });
+    await fresh.say("Write a short note");
+    await until(() => fresh.delegate.sent.length === 1);
+    expect(fresh.delegate.config.thinkingOptionId).toBe("medium");
+    expect(fresh.notes().join()).toContain("This is a new task, so thinking is back to medium.");
+    expect(fresh.data()).toMatchObject({ binding: { thinking: "medium" } });
+    expect(fresh.data().raised).toBeUndefined();
+    const picked = await chat({ thinking: "high", state: { raised: true } });
+    await picked.send({ type: "session.configure", sessionId: "s1", requestId: "c", changes: { thinkingOption: "low" } });
+    await until(() => picked.delegate.config.thinkingOptionId === "low");
+    await until(() => picked.data().binding.thinking === "low");
+    expect(picked.data().raised).toBeUndefined();
+  });
+
+  it("goes back to an earlier session that thought harder, at the tier's level", async () => {
+    const t = await chat({ tier: "complex" });
+    const earlier = new FakeAgent("earlier", { provider: "codex/gpt", modeId: "auto", thinkingOptionId: "high" });
+    earlier.modern = true;
+    earlier.archived = true;
+    t.agents.set(earlier.id, earlier);
+    await t.send({ type: "session.close", sessionId: "s1", requestId: "x" });
+    await t.open({ key: "chat", binding: { target: "claude/opus", reason: "x", delegateId: "existing", tierId: "complex", entryId: "c1", thinking: "medium" }, controls, parked: [{ model: "codex/gpt", thinking: "high", delegateId: "earlier", leftAt: Date.now() - 1_000, raised: true }] });
+    await t.command("back", "reroute", "medium Go on");
+    await until(() => earlier.sent.length === 1);
+    expect(earlier.config.thinkingOptionId).toBe("medium");
+    expect(t.created).toEqual([]);
+  });
+
+  it("replaces a lost model at the level it had", async () => {
+    const t = await chat({ thinking: "high", state: { raised: true } });
+    t.delegate.archived = true;
+    await t.say("Go on");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config).toMatchObject({ provider: "codex/gpt", thinkingOptionId: "high" });
+    expect(t.data().raised).toBe(true);
   });
 });
 

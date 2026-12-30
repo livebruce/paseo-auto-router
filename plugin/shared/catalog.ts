@@ -61,16 +61,58 @@ export const USAGE_TTL_MS = 5 * 60_000;
 /** How long a provider's last reading stands in while its usage cannot be read. */
 const KEEP_USAGE_MS = 24 * 60 * 60_000;
 
+/** One account's usage as Paseo 0.23 reports it, as far as Auto reads it. */
+export interface UsageReport {
+  sourceId: string;
+  /** When Paseo last asked, whether or not that worked. */
+  fetchedAt: string;
+  /** When the reading in `report` was taken, if a later try failed. */
+  successfulAt?: string;
+  /** The providers that run on this account. */
+  providerInstances?: ReadonlyArray<{ id: string }>;
+  report: { status: string; windows?: readonly UsageWindowInfo[] };
+  /** The last reading before the failure in `report`. */
+  lastSuccessful?: { fetchedAt: string; report: { windows: readonly UsageWindowInfo[] } };
+}
+
+/** Each source's usage with the time of its reading. A source with several accounts counts by the one its provider runs on. */
+export function usageFromReports(reports: readonly UsageReport[], now = Date.now()): UsageInfo[] {
+  const chosen = new Map<string, UsageReport>();
+  const isOwn = ({ sourceId, providerInstances }: UsageReport) => providerInstances?.some(({ id }) => id === sourceId) ?? false;
+  for (const report of reports) {
+    if (report.report.status === "not_fetched") continue;
+    const known = chosen.get(report.sourceId);
+    if (!known || (isOwn(report) && !isOwn(known))) chosen.set(report.sourceId, report);
+  }
+  return [...chosen.values()].map(({ sourceId: providerId, report, fetchedAt, successfulAt, lastSuccessful }) =>
+    report.status === "error" && lastSuccessful && now - Date.parse(lastSuccessful.fetchedAt) <= KEEP_USAGE_MS
+      ? { providerId, status: "available", windows: lastSuccessful.report.windows, fetchedAt: lastSuccessful.fetchedAt }
+      : { providerId, status: report.status, windows: report.windows ?? [], fetchedAt: successfulAt ?? fetchedAt });
+}
+
+interface UsageHost {
+  usage?: { list(): Promise<{ reports: readonly unknown[] }> };
+  providers: { listUsage(): Promise<{ providers: readonly unknown[] }> };
+}
+
+/** The host's usage: from Paseo 0.23's dated reports, or the older list, which has no dates. Never forces a new reading. */
+export async function hostUsage(host: unknown): Promise<UsageInfo[]> {
+  const { usage, providers } = host as UsageHost;
+  if (typeof usage?.list === "function") return usageFromReports((await usage.list()).reports as UsageReport[]);
+  return [...((await providers.listUsage()).providers as UsageInfo[])];
+}
+
 /**
  * Usage is reported per usage source; a source whose ID names a provider covers that provider. One
  * that could not be read, such as when the provider limits requests, keeps its reading in `previous`,
  * dated: usage only grows until a limit resets, so an old reading still says more than none.
  */
 export function usageMap(providers: readonly UsageInfo[], previous?: UsageMap | null, now = Date.now()): UsageMap {
+  const readAt = ({ fetchedAt, seenAt }: UsageInfo) => (fetchedAt ? Date.parse(fetchedAt) : NaN) || (seenAt ?? now);
   const map = new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [entry.providerId, { ...entry, seenAt: now }]));
   for (const { providerId, status } of providers) {
     const last = previous?.get(providerId);
-    if (status !== "error" || map.has(providerId) || last?.seenAt === undefined || now - last.seenAt > KEEP_USAGE_MS) continue;
+    if (status !== "error" || map.has(providerId) || last?.seenAt === undefined || now - readAt(last) > KEEP_USAGE_MS) continue;
     map.set(providerId, { ...last, seenAt: last.seenAt, fetchedAt: last.fetchedAt ?? new Date(last.seenAt).toISOString() });
   }
   return map;
@@ -169,7 +211,8 @@ function resetsIn(resetsAt: string | null | undefined, now: number): string | un
   return hours < 48 ? `resets in ${hours} h` : `resets in ${Math.round(hours / 24)} days`;
 }
 
-const STALE_MS = 15 * 60_000;
+/** Paseo reuses Claude's reading for 15 minutes, and Auto a reading for five, so this is as old as a current one gets. */
+const STALE_MS = 20 * 60_000;
 
 function ago(ms: number): string {
   const minutes = Math.round(ms / 60_000);

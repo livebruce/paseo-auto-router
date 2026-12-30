@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modeFromNative, nativeModeLabel, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
+import { modeFromNative, nativeModeLabel, raisedThinking, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
 
 const claude = { providerId: "claude", modes: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"], defaultModeId: "default" };
 const codex = { providerId: "codex", modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto" };
@@ -7,6 +7,21 @@ const opencode = { providerId: "opencode", modes: ["build", "plan"], defaultMode
 const other = { providerId: "other", modes: ["normal", "plan"], defaultModeId: "normal" };
 
 const antigravity = { providerId: "antigravity", modes: ["default", "accept-edits", "plan", "full-access"], defaultModeId: "full-access" };
+
+describe("raisedThinking", () => {
+  it.each([
+    ["low", ["low", "medium", "high", "xhigh", "max"], "medium"],
+    ["medium", ["low", "medium", "high", "xhigh", "max"], "high"],
+    ["high", ["low", "medium", "high", "xhigh", "max"], undefined],
+    ["xhigh", ["low", "high", "xhigh"], undefined],
+    ["low", ["high", "low"], "high"],
+    ["medium", ["medium", "xhigh"], undefined],
+    ["own-level", ["own-level", "high"], undefined],
+    [null, ["low", "high"], undefined],
+  ])("goes from %s, among %j, to %s", (current, offered, next) => {
+    expect(raisedThinking(current, offered)).toBe(next);
+  });
+});
 
 describe("Antigravity controls", () => {
   it.each([

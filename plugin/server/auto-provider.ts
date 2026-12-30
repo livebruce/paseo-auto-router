@@ -30,6 +30,7 @@ import {
   modeFromNative,
   modeLabel,
   nativeModeLabel,
+  raisedThinking,
   resolveThinking,
   SPEED_CONTROL,
   SPEED_KEY,
@@ -76,11 +77,13 @@ import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../
 import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
+  antigravityQuotaWarning,
   CHAT_ENV,
   controlsFrom,
   DELEGATE_ENV,
   DELEGATE_METADATA_KEY,
   describeError,
+  isAntigravityThirdPartyLimit,
   isQuotaExhaustion,
   mapPermission,
   metricsOf,
@@ -94,6 +97,7 @@ import {
 import { changesBetween, ChangesError, copyTo, openRepository, pendingChanges, snapshot, type Changes, type Repository } from "./changes";
 import { buildHandoff, handoffIsFull, type HandoffEntry } from "./handoff";
 import { QuotaLedger } from "./ledger";
+import { describeOutage, outageOf, Outages, type Outage } from "./outages";
 import { HostReadings } from "./readings";
 import { TimelineRelay } from "./relay";
 import { buildPrompt, describeFindings, fixPrompt, openReviewer, parseFindings, REVIEW_TIMEOUT_MS, reviewPrompt, runReview, type Finding } from "./review";
@@ -113,6 +117,10 @@ const PARKED_LIMIT = 5;
 const PARKED_FOR_MS = 24 * 60 * 60 * 1_000;
 const CONTINUE_PROMPT = "Continue the conversation from the handoff summary.";
 const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its quota. Read the chat summary and interrupted request. First inspect the current workspace and existing changes, then continue only the work that remains. Verify what already ran before repeating any action.";
+const OUTAGE_RESUME_PROMPT = "The previous delegate stopped because its provider had an outage. Read the chat summary and interrupted request. First inspect the current workspace and existing changes, then continue only the work that remains. Verify what already ran before repeating any action.";
+const RETRY_PROMPT = "Your last turn stopped early because the provider had an outage. Look at what you already did, then finish the request below. Do not repeat actions that already ran.";
+/** In the declined list with the tiers: the user did not want more thinking. */
+const MORE_THINKING = "+thinking";
 const THINKING_REASON = "thinking changed";
 const KEPT_NOTE = "It has this chat's whole conversation.";
 /** The share of a model's context window a conversation may fill and still move there: the rest is for its answer. */
@@ -166,6 +174,8 @@ const ParkedSchema = z.object({
   delegateId: z.string(),
   /** What happened in the chat from this time on is news to the delegate. */
   leftAt: z.number(),
+  /** Auto had raised its thinking, so it goes back to its tier's level. */
+  raised: z.boolean().optional(),
 });
 const PersistedSchema = z.object({
   key: z.string(),
@@ -187,6 +197,8 @@ const PersistedSchema = z.object({
   lastRequest: z.string().optional(),
   /** Tiers whose escalation the user declined, so Auto does not ask again for them. */
   escalationDeclined: z.array(z.string()).optional(),
+  /** Auto made the chat's model think harder than its tier says. */
+  raised: z.boolean().optional(),
   /** Harder-tier checks in a row that kept the model, and messages left to pass unchecked. */
   escalationPace: z.object({ stays: z.number(), skip: z.number() }).optional(),
   /** Archived delegates this chat ran on before, newest first, so a move back keeps their history. */
@@ -255,6 +267,7 @@ interface Turn {
   permissions: Set<string>;
   routeChoice?: { id: string; resolve(choice: RouteChoice): void };
   resumeOnQuota?: boolean;
+  quotaWarning?: string;
   afterPlan?: RoutingValues["afterPlan"];
   /** Set until a plan's card is shown; the turn does not end before that. */
   card?: Promise<void>;
@@ -262,6 +275,11 @@ interface Turn {
   /** What the log names for this turn, when a plan's approval changed the model during it. */
   tookMessage?: { binding: Binding; tierName?: string };
   recoveryAttempted?: boolean;
+  onOutage?: RoutingValues["onOutage"];
+  /** The model that could not finish this turn, once another one took it over. */
+  moved?: { target: string; why: string };
+  /** The user approved the plan that the message asked for. */
+  planApproved?: boolean;
   /** Builds an approved plan, so a review may follow. */
   builds?: boolean;
   /** Only asks for a review, which says nothing about any tier. */
@@ -384,6 +402,8 @@ export interface AutoProviderDependencies {
   record?: RecordEvent;
   /** Which quotas chats went to lately. */
   ledger?: QuotaLedger;
+  /** Which providers had an outage lately. */
+  outages?: Outages;
   /** Where workspaces are kept for reviews. Without it there are none. */
   reviewsDir?: string;
   reviewTimeoutMs?: number;
@@ -409,6 +429,28 @@ interface Running {
   handle: AgentHandle;
   agent: NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
   binding: Binding;
+}
+
+/** A move Auto suggests before a message is sent, or makes on its own. */
+interface Proposal {
+  plan: RoutePlan;
+  reason: string;
+  about: "new-task" | "harder-tier" | "more-thinking" | "over-quota";
+  /** Made without asking. */
+  automatic?: boolean;
+  /** The harder tier, for `harder-tier`. */
+  tier?: Tier;
+  /** For `more-thinking`. */
+  raise?: MoreThinking;
+}
+
+/** The next thinking level for the chat's own model, whose session keeps the conversation. */
+interface MoreThinking {
+  candidate: Candidate;
+  move: { run(): Promise<Started> };
+  /** The levels' names. */
+  from: string;
+  to: string;
 }
 
 interface Handoff {
@@ -446,6 +488,10 @@ function newTurn(id: string): Turn {
 export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegistration {
   const keepers = deps.keepsConversation ?? KEEPS_CONVERSATION;
   const ledger = deps.ledger ?? new QuotaLedger();
+  const outages = deps.outages ?? new Outages();
+  /** What a choice between models goes by. */
+  const planOptions = (values: RoutingValues, known: Pick<PlanOptions, "hasImages" | "providers" | "usage">): PlanOptions =>
+    ({ ...known, sentSince: ledger.sentSince, troubled: values.onOutage === "off" ? [] : outages.recent() });
   return {
     id: AUTO_PROVIDER_ID,
     label: "Auto",
@@ -653,6 +699,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           sent: true,
           sentAt: Date.now(),
           afterPlan: open.follow.turn.afterPlan,
+          onOutage: open.follow.turn.onOutage,
           follow: open.follow,
           unsubscribe: open.unsubscribe,
         };
@@ -701,7 +748,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           session.state = { ...session.state, lastActivityAt: Date.now() };
           persist(session);
         }
-        if (state === "completed") holdPlan(session, turn);
+        if (state === "completed") {
+          holdPlan(session, turn);
+          if (turn.binding) outages.clear(providerOf(turn.binding.target));
+        }
         releaseDelegateEvents(session, turn);
         if (!turn.closed && !turn.unlogged) void recordTurn(session, turn, state === "canceled" ? "stopped" : state);
         const footer = state === "completed" && has("session.metrics") && turn.binding ? [...routeMetrics(turn.binding, turn.tierName), ...metrics] : [];
@@ -938,7 +988,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const fits = (thinking: string) =>
           thinking === start.candidate.thinking || (thinking === "" && session.controls.thinking === DEFAULT_THINKING);
         const parked = session.state.parked?.find((item) =>
-          item.model === provider && fits(item.thinking) && Date.now() - item.leftAt < PARKED_FOR_MS);
+          item.model === provider && (item.raised || fits(item.thinking)) && Date.now() - item.leftAt < PARKED_FOR_MS);
         // Without a mode to ask for, the delegate could run with permissions the chat no longer has.
         const mode = start.config.modeId;
         if (!parked || !mode) return null;
@@ -958,7 +1008,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           const now = (agent.options ?? {}) as Record<string, unknown>;
           const patch = Object.fromEntries(Object.entries(options ?? {}).filter(([key, value]) => now[key] !== value));
           if (Object.keys(patch).length) await handle.setOptions(patch);
-          const candidate = parked.thinking === start.candidate.thinking
+          const level = start.candidate.thinking || null;
+          if (parked.raised && (agent.thinkingOptionId ?? null) !== level) {
+            if (!agent.model || !canConfigure(handle)) throw new Error("not usable");
+            await reconfigure(handle, start.candidate.provider, { model: agent.model, thinkingOptionId: level }, { model: agent.model, thinkingOptionId: agent.thinkingOptionId ?? null });
+          }
+          const candidate = parked.raised || parked.thinking === start.candidate.thinking
             ? start.candidate
             : { ...start.candidate, thinking: parked.thinking, label: start.candidate.target };
           return { handle, candidate, leftAt: parked.leftAt, ...(mode !== agent.currentModeId ? { sessionMode: mode } : {}) };
@@ -1290,11 +1345,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         work: Work,
         values: RoutingValues,
         options: PlanOptions,
-        binding: Binding,
+        running: Running,
         currentModel: string,
         quota: ReturnType<typeof quotaNote>,
         patch: Partial<Persisted>,
-      ): Promise<{ plan: RoutePlan; reason: string; about: "new-task" | "harder-tier" | "over-quota"; escalation?: { tier: Tier; why: string; automatic: boolean } } | undefined> {
+      ): Promise<Proposal | undefined> {
+        const { binding } = running;
         if (!work.text || work.command || work.quiet) return;
         const asks = has("permission");
         if (!asks && values.escalate !== "auto" ) return;
@@ -1324,7 +1380,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           }
         }
         const tier = findTier(values, binding.tierId);
-        const escalation = await proposeEscalation(api, session, turn, work, values, options, binding, tier, asks, patch);
+        const escalation = await proposeEscalation(api, session, turn, work, values, options, running, tier, asks, patch);
         if (escalation) return escalation;
         if (!current(session, turn)) return;
         // Within the hour the model has room again, and a move would cost the chat its context.
@@ -1335,11 +1391,35 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /**
+       * The chat's own model one thinking level up, or null when Auto may not or cannot raise it: the
+       * user picked a level, it is at High already, or the change would lose the conversation.
+       */
+      async function moreThinking(api: PaseoApi, session: Session, running: Running, tier: Tier, providers: ProviderMap | null, values: RoutingValues): Promise<MoreThinking | null> {
+        const { agent, binding } = running;
+        if (session.controls.thinking !== DEFAULT_THINKING || !session.controlsChosen) return null;
+        const provider = providerOf(binding.target);
+        const model = modelOf(providers?.get(provider), modelIdOf(binding.target));
+        if (!model || agent.model !== model.id) return null;
+        const offered = model.thinkingOptions ?? [];
+        const now = agent.thinkingOptionId ?? model.defaultThinkingOptionId ?? offered.find((option) => option.isDefault)?.id;
+        const next = raisedThinking(now, offered.map((option) => option.id));
+        if (!next) return null;
+        const candidate: Candidate = {
+          target: binding.target, provider, thinking: next, label: binding.target, tierId: tier.id, tierName: tier.name,
+          ...(binding.entryId ? { entryId: binding.entryId } : {}),
+        };
+        const move = await keptMove(api, session, running, candidate, providers, values).catch(() => null);
+        const label = (id: string | undefined) => offered.find((option) => option.id === id)?.label ?? id ?? "";
+        return move && { candidate, move, from: label(now), to: label(next) };
+      }
+
+      /**
        * A strict, per-message check: when the classifier is clearly sure the message needs a tier
-       * ranked above the chat's own, propose it. Short messages, chats already on the top tier and
-       * tiers the user declined skip the classifier call. So does a message that would have to wait
-       * for a helper to start, and, after several checks in a row that changed nothing, most messages
-       * unless they match a harder tier's own keywords.
+       * ranked above the chat's own, propose it. One tier up, the chat's model first thinks harder if
+       * it can, and only a later message moves the chat; a chat on the top tier can only think harder.
+       * Short messages, chats with nowhere to go and what the user declined skip the classifier call.
+       * So does a message that would have to wait for a helper to start, and, after several checks in
+       * a row that changed nothing, most messages unless they match a harder tier's own keywords.
        */
       async function proposeEscalation(
         api: PaseoApi,
@@ -1348,13 +1428,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         work: Work,
         values: RoutingValues,
         options: PlanOptions,
-        binding: Binding,
+        running: Running,
         tier: Tier | undefined,
         asks: boolean,
         patch: Partial<Persisted>,
-      ): Promise<{ plan: RoutePlan; reason: string; about: "harder-tier"; escalation: { tier: Tier; why: string; automatic: boolean } } | undefined> {
+      ): Promise<Proposal | undefined> {
         if (values.escalate === "off" || values.classifier.mode !== "model" || !tier) return;
         if (values.escalate === "ask" && !asks) return;
+        const { binding } = running;
         const text = work.text.trim();
         const size = messageSize(text);
         if (size.chars < ESCALATE_MIN_CHARS || size.words < ESCALATE_MIN_WORDS) return;
@@ -1362,10 +1443,16 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const usable = new Set(classifierTiers(values).map((candidate) => candidate.id));
         const declined = new Set(session.state.escalationDeclined ?? []);
         // Tiers are listed hardest first, so the ones above this chat's tier are the harder ones.
-        const harder = values.tiers.slice(0, rank).filter((candidate) => usable.has(candidate.id) && !declined.has(candidate.id));
-        if (harder.length === 0) return;
+        const above = values.tiers.slice(0, rank).filter((candidate) => usable.has(candidate.id));
+        const harder = above.filter((candidate) => !declined.has(candidate.id));
+        const top = above.length === 0;
+        if (!top && harder.length === 0) return;
+        // Below the top tier, thinking rises once; the next hard message moves the chat.
+        const more = declined.has(MORE_THINKING) || (!top && session.state.raised)
+          ? null : await moreThinking(api, session, running, tier, options.providers ?? null, values);
+        if (!current(session, turn) || (top && !more)) return;
         const pace = session.state.escalationPace ?? { stays: 0, skip: 0 };
-        if (pace.skip > 0 && !harder.some((candidate) => tierMatches(values, candidate, text))) {
+        if (pace.skip > 0 && !(top ? [tier] : harder).some((candidate) => tierMatches(values, candidate, text))) {
           patch.escalationPace = { ...pace, skip: pace.skip - 1 };
           record(session, { type: "classify", purpose: "harder-tier", outcome: "paused" });
           return;
@@ -1390,16 +1477,19 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         patch.escalationPace = undefined;
         const target = verdict.tier;
+        const automatic = values.escalate === "auto";
+        const why = verdict.why ? ` (${verdict.why})` : "";
+        if (more && (top || target === above.at(-1))) {
+          return {
+            plan: { tier, reason: `harder message · ${verdict.why || verdict.reason}`, candidates: [more.candidate], skipped: [], notes: [] },
+            about: "more-thinking", automatic, raise: more,
+            reason: top ? `This message looks hard${why}.` : `This message looks harder than ${tier.name} work${why}.`,
+          };
+        }
         const plan = planTier(values, target, `harder task · ${verdict.why || verdict.reason}`, staying(options, binding));
         const best = plan.candidates[0];
         if (!best || best.quota?.level === "over" || best.target === binding.target) return;
-        const why = verdict.why ? ` (${verdict.why})` : "";
-        return {
-          plan: { ...plan, candidates: [best] },
-          about: "harder-tier",
-          reason: `This message looks like ${target.name} work${why}.`,
-          escalation: { tier: target, why: verdict.why ?? "", automatic: values.escalate === "auto" },
-        };
+        return { plan: { ...plan, candidates: [best] }, about: "harder-tier", automatic, tier: target, reason: `This message looks like ${target.name} work${why}.` };
       }
 
       function record(session: Session, event: RouteEvent) {
@@ -1464,9 +1554,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const [values, providers, usageNow] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
         await ledger.ready;
         turn.resumeOnQuota = values.resumeOnQuota && !work.command && !work.reroute;
+        // Another model may not have the command, and this one would run it twice.
+        turn.onOutage = work.command ? "off" : values.onOutage;
         const previous = session.state.binding;
-        const options: PlanOptions = { hasImages: work.images.length > 0, providers, usage: usageNow, sentSince: ledger.sentSince };
-        let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: RouteCause; by?: "auto" | "user" } | undefined;
+        const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage: usageNow });
+        let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: Proposal["about"]; by?: "auto" | "user" } | undefined;
         /** The chat's current model, once its delegate is known to be there. */
         let previousModel: string | undefined;
         const modelNow = (binding: Binding, model: string | null | undefined) => (model ? `${providerOf(binding.target)}/${model}` : binding.target);
@@ -1508,37 +1600,46 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const quota = quotaNote(session, values, previous, currentModel, usageNow);
             previousModel = modelNow(previous, refreshed.agent.model);
             const staleTurnId = refreshed.agent.activeTurn?.turnId;
-            const proposal = staleTurnId ? undefined : await proposeRoute(api, session, turn, work, values, options, previous, currentModel, quota, patch);
+            const mine: Running = { handle, agent: refreshed.agent, binding: previous };
+            const proposal = staleTurnId ? undefined : await proposeRoute(api, session, turn, work, values, options, mine, currentModel, quota, patch);
             if (!current(session, turn)) return null;
             if (proposal) {
               const target = proposal.plan.candidates[0]!.target;
-              const esc = proposal.escalation;
-              const mine: Running = { handle, agent: refreshed.agent, binding: previous };
-              const keeps = await keptMove(api, session, mine, proposal.plan.candidates[0]!, providers, values).catch(() => null);
+              const { raise, tier: harder, automatic } = proposal;
+              const keeps = raise ? raise.move : await keptMove(api, session, mine, proposal.plan.candidates[0]!, providers, values).catch(() => null);
               if (!current(session, turn)) return null;
               const how = keeps ? "with the whole conversation" : "with a chat summary";
-              const choice: RouteChoice = esc?.automatic
+              const choice: RouteChoice = automatic
                 ? "switch"
                 : await askRouteChoice(
                     session, turn, previous.target, target, proposal.reason, how,
-                    esc && {
+                    raise ? {
+                      title: "This message may need more thinking",
+                      description: `${proposal.reason} Raise thinking on ${previous.target} from ${raise.from} to ${raise.to}, or send it as it is. Either way the chat keeps its whole conversation.`,
+                      keep: `Stay on ${raise.from}`,
+                      switchLabel: `Use ${raise.to}`,
+                    } : harder && {
                       title: `This task looks harder than ${findTier(values, previous.tierId)?.name ?? "this tier"}`,
-                      description: `${proposal.reason} Switch to ${esc.tier.name} (${target}) ${how}, or send it to ${previous.target}.`,
+                      description: `${proposal.reason} Switch to ${harder.name} (${target}) ${how}, or send it to ${previous.target}.`,
                       keep: `Stay on ${findTier(values, previous.tierId)?.name ?? previous.target}`,
-                      switchLabel: `Switch to ${esc.tier.name}`,
+                      switchLabel: `Switch to ${harder.name}`,
                     },
                   );
               if (!current(session, turn)) return null;
-              if (!esc?.automatic) record(session, { type: "choice", about: proposal.about, choice });
-              if (choice === "keep" && esc) patch.escalationDeclined = [...(session.state.escalationDeclined ?? []), esc.tier.id].slice(-10);
+              if (!automatic) record(session, { type: "choice", about: proposal.about, choice });
+              const refused = raise ? MORE_THINKING : harder?.id;
+              if (choice === "keep" && refused) patch.escalationDeclined = [...(session.state.escalationDeclined ?? []), refused].slice(-10);
               if (choice === "cancel") {
                 finish(session, turn, "canceled");
                 return null;
               }
               if (choice === "switch") {
                 // The current model still works, so a switch that cannot start keeps the chat there.
-                const started = await startDelegate(api, session, turn, proposal.plan, providers, { running: mine, values, optional: true }).catch((error: unknown) => {
-                  notes.push({ key: "switch", level: "warning", message: `The switch failed, so this message stays on ${previous.target}. ${describeError(error)}` });
+                const started = await (raise
+                  ? raise.move.run().then((done) => ({ ...done, notes: ["Thinking stays there until the chat changes model or starts a new task."] }))
+                  : startDelegate(api, session, turn, proposal.plan, providers, { running: mine, values, optional: true })
+                ).catch((error: unknown) => {
+                  notes.push({ key: "switch", level: "warning", message: `${raise ? `Thinking could not be raised to ${raise.to}` : "The switch failed"}, so this message stays on ${previous.target}. ${describeError(error)}` });
                   return null;
                 });
                 if (!current(session, turn)) {
@@ -1556,8 +1657,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                     return null;
                   }
                   approved = { plan: proposal.plan, started, handoff, cause: proposal.about,
-                    // A move away from a used-up limit says nothing about the tier, so nobody chose it.
-                    ...(proposal.about === "over-quota" ? {} : { by: esc && !esc.automatic ? "user" as const : "auto" as const }) };
+                    // More thinking and a move away from a used-up limit say nothing about the tier, so nobody chose it.
+                    ...(proposal.about === "over-quota" || raise ? {} : { by: harder && !automatic ? "user" as const : "auto" as const }) };
                 }
               }
             }
@@ -1588,9 +1689,21 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               // A permission change reaches the running model with the next message.
               const mode = session.controlsChosen ? translateMode(session.controls.mode, providerModesOf(provider, providers?.get(provider))).modeId : undefined;
               const sessionMode = mode && mode !== refreshed.agent.currentModeId ? mode : undefined;
+              let binding = previous;
+              if (session.state.raised && patch.taskRequest) {
+                // The harder work that thinking was raised for is over.
+                const model = modelOf(providers?.get(provider), currentModel);
+                const level = resolveThinking(DEFAULT_THINKING, boundEntry(values, previous)?.thinking ?? "", model ? (model.thinkingOptions ?? []).map((option) => option.id) : null).id;
+                if (await applyThinking(session, handle, previous, model, level)) {
+                  binding = { ...previous, thinking: level };
+                  Object.assign(patch, { binding, raised: undefined });
+                  notes.push({ key: "thinking", level: "info", message: `This is a new task, so thinking is back to ${model?.thinkingOptions?.find((option) => option.id === level)?.label ?? level ?? "the model's default"}.` });
+                }
+                if (!current(session, turn)) return null;
+              }
               return {
                 handle,
-                binding: previous,
+                binding,
                 tierName: findTier(values, previous.tierId)?.name,
                 created: false,
                 handoff: null,
@@ -1642,6 +1755,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             );
           }
         }
+        // A replacement for a lost delegate thinks as hard as that one did.
+        const keepsLevel = (candidate: Candidate) => Boolean(session.state.raised && previous?.entryId && !approved && !work.reroute && !restart && candidate.entryId === previous.entryId);
+        plan.candidates = plan.candidates.map((candidate) => (keepsLevel(candidate) ? { ...candidate, thinking: previous?.thinking ?? "" } : candidate));
         turn.planned = plan.tier;
         if (!approved && !restart) hold(turn, plan.candidates[0], providers);
         const started = approved?.started ?? await startDelegate(api, session, turn, plan, providers, running && { running, values, optional: false });
@@ -1650,7 +1766,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const binding: Binding = {
           target: candidate.target,
           // A restart keeps the chat's original reason, which decides how its entry is found.
-          reason: restart && previous ? previous.reason : plan.reason,
+          reason: (restart || approved?.cause === "more-thinking") && previous ? previous.reason : plan.reason,
           delegateId: started.handle.id,
           ...(candidate.tierId ? { tierId: candidate.tierId } : {}),
           ...(candidate.entryId ? { entryId: candidate.entryId } : {}),
@@ -1692,7 +1808,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ...(started.sessionMode ? { sessionMode: started.sessionMode } : {}),
           handoff,
           notes,
-          patch: { ...patch, binding, thinkingRestart: undefined, escalationPace: undefined },
+          patch: {
+            ...patch, binding, thinkingRestart: undefined, escalationPace: undefined,
+            raised: approved?.cause === "more-thinking" || keepsLevel(candidate) || undefined,
+          },
         };
       }
 
@@ -1742,7 +1861,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             // Late output of a turn that completed still belongs in the chat; that of a stopped one does not.
             if (stopped(event.turnId)) return;
             const item = relay.accept(event.item);
-            if (item) row(session, item, turn);
+            if (item) {
+              if (item.type === "assistant_message" && turn.sawStart && ours(event.turnId) && providerOf(turn.binding?.target ?? "") === "antigravity") {
+                turn.quotaWarning = antigravityQuotaWarning(item.text);
+              }
+              row(session, item, turn);
+            }
             return;
           }
           case "turn_started":
@@ -1766,6 +1890,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           // Without a turn ID, a completion before this turn started belongs to the delegate's previous turn.
           case "turn_completed": {
             if (!turn.sawStart || !ours(event.turnId)) return;
+            if (turn.quotaWarning) {
+              fail(session, turn, work, turn.quotaWarning);
+              return;
+            }
             const used = usageOf(event.usage);
             turn.usage = used;
             if (used) emit({ type: "session.usage", sessionId: session.id, turnId: turn.id, usage: used });
@@ -1780,7 +1908,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           case "turn_failed":
             if (!ours(event.turnId)) return;
             turn.sentAt ??= Date.now();
-            fail(session, turn, work, event.error);
+            fail(session, turn, work, event.error, event.code);
             return;
           case "subscription_restored":
             void recover(session, turn, delegate, work);
@@ -1834,7 +1962,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       async function buildersElsewhere(session: Session, binding: Binding, values: RoutingValues) {
         const api = deps.host();
         const [providers, usage] = await Promise.all([knownProviders(api), currentUsage(api), ledger.ready]);
-        return { providers, usage, candidates: planBuildElsewhere(values, binding.target, { hasImages: session.state.hasImages === true, providers, usage, sentSince: ledger.sentSince }) };
+        return { providers, usage, candidates: planBuildElsewhere(values, binding.target, planOptions(values, { hasImages: session.state.hasImages === true, providers, usage })) };
       }
 
       /** The model that would build a plan of this delegate, if the build tier has one that can take over. */
@@ -1860,6 +1988,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const turn = open ? startBuildTurn(session, open) : session.active;
         if (!turn) throw new Error("the plan's turn has ended");
         turn.permissions.add(permissionId);
+        turn.planApproved = true;
         const picked = input.response.selectedActionId === BUILD_ACTION;
         const response = picked ? { ...input.response, selectedActionId: card.approve } : input.response;
         const earlier = { state: session.state, binding: turn.binding!, tierName: turn.tierName, tookMessage: turn.tookMessage };
@@ -1887,9 +2016,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           await delegate.respondToPermission({ requestId: permissionId, response });
         } catch (error) {
           turn.builds = false;
+          turn.planApproved = false;
           if (started) {
             await started.undo?.();
-            session.state = { ...session.state, binding: earlier.state.binding, choice: earlier.state.choice };
+            session.state = { ...session.state, binding: earlier.state.binding, choice: earlier.state.choice, raised: earlier.state.raised };
             Object.assign(turn, { binding: earlier.binding, tierName: earlier.tierName, tookMessage: earlier.tookMessage });
             persist(session);
           }
@@ -2005,7 +2135,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             ...(planned && !planned.archivedAt ? { previousModel: planned.model ? `${providerOf(previous.target)}/${planned.model}` : previous.target, previousLeftAt: leftAt } : {}),
             ...(started.sessionMode ? { sessionMode: started.sessionMode } : {}),
             notes: [{ key: "build", level: "info", message }],
-            patch: { binding, thinkingRestart: undefined, escalationPace: undefined, ...(choice ? { choice: { ...choice, moved: true } } : {}) },
+            patch: { binding, thinkingRestart: undefined, escalationPace: undefined, raised: undefined, ...(choice ? { choice: { ...choice, moved: true } } : {}) },
           }, buildPrompt(request, card.text), false);
         } catch (error) {
           finish(session, turn, "failed", `${candidate.target} could not take the plan: ${describeError(error)} The plan is still in this chat; ask ${previous.target} to build it, or use /reroute.`);
@@ -2014,7 +2144,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /** Shows a card of Auto's own while the chat is idle. A new message withdraws it. */
-      function showCard(session: Session, title: string, description: string, actions: Array<{ id: string; label: string }>, dismiss: string, answer: OwnCard["answer"]) {
+      function showCard(session: Session, title: string, description: string, actions: Array<{ id: string; label: string; variant?: "primary" | "secondary" }>, dismiss: string, answer: OwnCard["answer"]) {
         if (!has("permission")) return;
         closeCard(session);
         const id = `card-${randomUUID()}`;
@@ -2023,7 +2153,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           type: "session.permission", sessionId: session.id,
           request: {
             id, name: "Auto Router", kind: "other", title, description,
-            actions: [...actions.map((action) => ({ ...action, behavior: "allow" as const, variant: "primary" as const })), { id: "dismiss", label: dismiss, behavior: "deny", variant: "secondary" }],
+            actions: [...actions.map((action) => ({ variant: "primary" as const, ...action, behavior: "allow" as const })), { id: "dismiss", label: dismiss, behavior: "deny", variant: "secondary" }],
           },
         });
       }
@@ -2056,7 +2186,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ...(builder ? { builder } : {}),
           ...(built ? { planner: built.planner } : {}),
           ...(built?.tierId ?? binding?.tierId ? { tierId: built?.tierId ?? binding?.tierId } : {}),
-        }, { hasImages: false, providers, usage, sentSince: ledger.sentSince });
+        }, planOptions(values, { hasImages: false, providers, usage }));
         if (problem) throw new ChangesError(problem);
         const store = built?.store ?? join(deps.reviewsDir, randomUUID());
         try {
@@ -2246,7 +2376,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.tierName = tier?.name;
         const { choice } = session.state;
         session.state = {
-          ...session.state, binding, thinkingRestart: undefined, escalationPace: undefined,
+          ...session.state, binding, thinkingRestart: undefined, escalationPace: undefined, raised: undefined,
           // The tier that planned did its work, so a later move by the user says nothing about it.
           ...(choice ? { choice: { ...choice, moved: true } } : {}),
         };
@@ -2275,18 +2405,114 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
-      /** Ends a turn the delegate failed, or continues it on another model when its quota ran out. */
-      function fail(session: Session, turn: Turn, work: Work, error: string | undefined) {
-        if (error && turn.resumeOnQuota && !turn.recoveryAttempted && turn.binding?.tierId &&
-            (turn.sawStart || turn.sent) && isQuotaExhaustion(error)) {
+      /**
+       * Ends a turn the delegate failed, or continues it on another model when its quota ran out or its
+       * provider had an outage. One message is moved once. After an outage Auto can also ask first.
+       */
+      function fail(session: Session, turn: Turn, work: Work, error: string, code?: string) {
+        if (!current(session, turn)) return;
+        const began = turn.sawStart || turn.sent;
+        const quota = isQuotaExhaustion(error);
+        const outage = quota ? undefined : outageOf(error, code);
+        const target = turn.binding?.target;
+        if (outage && target) {
+          outages.add(providerOf(target));
+          record(session, { type: "outage", model: target, kind: outage });
+        }
+        if (turn.moved && target) {
+          finish(session, turn, "failed", `${turn.moved.target} ${turn.moved.why}, and ${target}, which took over, failed too: ${error}`);
+          return;
+        }
+        const moves = quota ? turn.resumeOnQuota && turn.binding?.tierId : outage && turn.onOutage === "auto";
+        if (moves && target && began && !turn.recoveryAttempted) {
           turn.recoveryAttempted = true;
           turn.dispatched = false;
           releaseDelegateEvents(session, turn);
           // A failure can arrive before send() resolves. Wait for its binding to be persisted.
-          void serial(session, () => resumeAfterQuota(session, turn, work, error));
-        } else {
-          finish(session, turn, "failed", error);
+          void serial(session, () => moveTurn(session, turn, work, error, outage));
+          return;
         }
+        finish(session, turn, "failed", error);
+        if (outage && began && turn.onOutage === "ask") void serial(session, () => askAfterOutage(session, turn, work, error, outage)).catch(() => undefined);
+      }
+
+      function finishDelegateTurn(session: Session, turn: Turn, work: Work, error?: string | null) {
+        const failure = error || turn.quotaWarning;
+        if (failure) fail(session, turn, work, failure);
+        else finish(session, turn, "completed");
+      }
+
+      /** What the message was about, for a model that takes it over or tries again. */
+      function requestOf(turn: Turn, work: Work): string {
+        const text = work.interrupted ?? (work.reroute ? work.reroute.instructions || CONTINUE_PROMPT : work.text);
+        return turn.planApproved ? `${text}\n\nThe user has since approved the plan for this, which is in the chat. Build it.` : text;
+      }
+
+      /**
+       * The models that can take a message over after an outage: the rest of the chat's tier, other
+       * providers first. When there is none, the reason.
+       */
+      function planAfterOutage(values: RoutingValues, previous: Binding, options: PlanOptions): RoutePlan | string {
+        const tier = findTier(values, previous.tierId);
+        if (!tier) return `Auto looks for another model in a chat's tier, and ${previous.target} was not picked from one.`;
+        const plan = planTier(values, tier, "continuing after an outage", options);
+        const failed = providerOf(previous.target);
+        const modelIn = (target: string) => modelIdOf(target) || modelOf(options.providers?.get(providerOf(target)), "")?.id || "";
+        const able = plan.candidates.filter((candidate) => candidate.tierId === tier.id && candidate.quota?.level !== "over" &&
+          !(candidate.provider === failed && modelIn(candidate.target) === modelIn(previous.target)));
+        if (!able.length) {
+          const skipped = plan.skipped.map((item) => `${item.label}: ${item.reason}`).join("; ");
+          return `${tier.name} has no other model that can take over${skipped ? ` (${skipped})` : ""}.`;
+        }
+        return { ...plan, candidates: [...able.filter(({ provider }) => provider !== failed), ...able.filter(({ provider }) => provider === failed)] };
+      }
+
+      /** Offers what to do about a message that an outage ended. Its turn is over, so a new message withdraws the card. */
+      async function askAfterOutage(session: Session, turn: Turn, work: Work, error: string, outage: Outage) {
+        const { binding } = turn;
+        const idle = () => binding && sessions.get(session.id) === session && !session.active && session.state.binding?.delegateId === binding.delegateId;
+        if (!binding || !idle()) return;
+        const api = deps.host();
+        const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api), ledger.ready]);
+        const plan = planAfterOutage(values, binding, planOptions(values, { hasImages: work.images.length > 0, providers, usage }));
+        if (!idle()) return;
+        const next = typeof plan === "string" ? undefined : plan.candidates[0]!.target;
+        const name = modelLabel(providers, binding.target);
+        const again = (kind: string): Turn => {
+          const started: Turn = {
+            ...newTurn(`${kind}-${randomUUID()}`), binding, tierName: turn.tierName, onOutage: turn.onOutage, resumeOnQuota: turn.resumeOnQuota, builds: turn.builds, afterPlan: turn.afterPlan,
+          };
+          session.active = started;
+          emit({ type: "session.turn", sessionId: session.id, turnId: started.id, state: "started" });
+          return started;
+        };
+        showCard(
+          session, outage === "overloaded" ? `${name} is overloaded` : `${name} had a server error`,
+          next
+            ? `${next} can continue with a summary of this chat, or ${binding.target} can try again with the whole conversation. Either one first checks what was already done.`
+            : `${plan as string} ${binding.target} can try again with the whole conversation, and first checks what was already done.`,
+          [
+            ...(next ? [{ id: "continue", label: `Continue on ${modelLabel(providers, next)}` }] : []),
+            { id: "retry", label: `Try ${name} again`, ...(next ? { variant: "secondary" as const } : {}) },
+          ], "Stop",
+          (action) => {
+            if (!action) return;
+            if (session.active) return chatNote(session, "warning", "Nothing was sent, because the chat is working on something else.");
+            if (action === "continue") {
+              const moving = again("outage");
+              moving.recoveryAttempted = true;
+              moving.planApproved = turn.planApproved;
+              void serial(session, () => moveTurn(session, moving, work, error, outage, next));
+              return;
+            }
+            const interrupted = requestOf(turn, work);
+            const { reroute: _reroute, ...same } = work;
+            const retry = again("retry");
+            record(session, { type: "outage-retry", model: binding.target });
+            note(session, retry, "retry", "info", `Trying ${binding.target} again.`);
+            void serial(session, () => runTurn(session, retry, { ...same, quiet: true, interrupted, text: `${RETRY_PROMPT}\n\n${interrupted}` }));
+          },
+        );
       }
 
       /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
@@ -2295,8 +2521,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         const agent = refreshed?.agent as { activeTurn?: unknown; lastError?: string | null } | undefined;
         if (agent && turn.sent && !agent.activeTurn) {
-          if (agent.lastError) fail(session, turn, work, agent.lastError);
-          else finish(session, turn, "completed");
+          finishDelegateTurn(session, turn, work, agent.lastError);
           return;
         }
         note(session, turn, `restored:${randomUUID()}`, "warning", "Auto reconnected to the delegate. Some output may be missing here; the delegate chat has all of it.");
@@ -2338,50 +2563,65 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.idleChecks += 1;
         if (turn.idleChecks < IDLE_CHECKS) return;
         note(session, turn, "missed-end", "warning", "Auto missed the end of this turn from the delegate, so some output may be missing here. The delegate chat has all of it.");
-        if (agent.lastError) fail(session, turn, work, agent.lastError);
-        else finish(session, turn, "completed");
+        finishDelegateTurn(session, turn, work, agent.lastError);
       }
 
-      async function resumeAfterQuota(session: Session, turn: Turn, work: Work, error: string) {
+      /** The one model that can take over a turn whose quota ran out: its own must be known to have room. */
+      function planAfterQuota(values: RoutingValues, tier: Tier, previous: Binding, error: string, options: PlanOptions): RoutePlan | string {
+        const { providers } = options;
+        const plan = planTier(values, tier, "resuming after quota exhaustion", options);
+        const failedProvider = providerOf(previous.target);
+        const failedModel = modelIdOf(previous.target) || modelOf(providers?.get(failedProvider), "")?.id || "";
+        // Account-wide or unspecified quota failures may affect both Antigravity pools.
+        const failedPool = failedProvider !== "antigravity" ? undefined
+          : isAntigravityThirdPartyLimit(error) ? "3p"
+          : /\bmodel quota\b/i.test(error) ? antigravityQuotaPool(failedModel)
+          : undefined;
+        const candidate = plan.candidates.find((entry) => {
+          if (entry.tierId !== tier.id || entry.quota?.level !== "ok" || entry.quota.age) return false;
+          if (entry.provider !== failedProvider) return true;
+          // Another Antigravity model can resume only on a verified, different quota pool.
+          const model = modelIdOf(entry.target) || modelOf(providers?.get(entry.provider), "")?.id || "";
+          const pool = antigravityQuotaPool(model);
+          return failedPool && pool && pool !== failedPool && entry.quota.peak?.id.startsWith(`${pool}-`);
+        });
+        return candidate ? { ...plan, candidates: [candidate] } : `Auto found no other model in ${tier.name} with known quota available.`;
+      }
+
+      /**
+       * Continues a turn on another model of its tier, once its quota ran out or, when `outage` is set,
+       * its provider failed. `offered` is the model the user agreed to, which is tried first.
+       */
+      async function moveTurn(session: Session, turn: Turn, work: Work, error: string, outage?: Outage, offered?: string) {
         const previous = turn.binding;
         if (!current(session, turn) || !previous) return;
-        // The exhausted model saw this turn up to here.
+        // The model that failed saw this turn up to here.
         const leftAt = Date.now();
         try {
           const api = deps.host();
-          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), readings.usageFresh(api)]);
+          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api)]);
           if (!current(session, turn)) return;
           const tier = findTier(values, previous.tierId);
-          if (!values.resumeOnQuota || !tier) {
+          const wanted = outage ? offered !== undefined || values.onOutage === "auto" : values.resumeOnQuota && tier;
+          if (!wanted) {
             finish(session, turn, "failed", error);
             return;
           }
 
-          const options = { providers, usage, hasImages: work.images.length > 0, sentSince: ledger.sentSince };
-          const plan = planTier(values, tier, "resuming after quota exhaustion", options);
-          const failedProvider = providerOf(previous.target);
-          const failedModel = modelIdOf(previous.target) || modelOf(providers?.get(failedProvider), "")?.id || "";
-          // Account-wide or unspecified quota failures may affect both Antigravity pools.
-          const failedPool = failedProvider === "antigravity" && /\bmodel quota\b/i.test(error)
-            ? antigravityQuotaPool(failedModel) : undefined;
-          const candidate = plan.candidates.find((entry) => {
-            if (entry.tierId !== tier.id || entry.quota?.level !== "ok" || entry.quota.age) return false;
-            if (entry.provider !== failedProvider) return true;
-            // Another Antigravity model can resume only on a verified, different quota pool.
-            const model = modelIdOf(entry.target) || modelOf(providers?.get(entry.provider), "")?.id || "";
-            const pool = antigravityQuotaPool(model);
-            return failedPool && pool && pool !== failedPool && entry.quota.peak?.id.startsWith(`${pool}-`);
-          });
-          if (!candidate) {
-            finish(session, turn, "failed", `${error} Auto found no other model in ${tier.name} with known quota available.`);
+          const options = planOptions(values, { providers, usage, hasImages: work.images.length > 0 });
+          const plan = outage ? planAfterOutage(values, previous, options) : planAfterQuota(values, tier!, previous, error, options);
+          if (typeof plan === "string") {
+            finish(session, turn, "failed", `${error} ${plan}`);
             return;
           }
+          if (offered) plan.candidates.sort((a, b) => Number(b.target === offered) - Number(a.target === offered));
 
-          const exhausted = (await api.agents.ref(previous.delegateId).refresh().catch(() => null))?.agent;
+          const failedProvider = providerOf(previous.target);
+          const failed = (await api.agents.ref(previous.delegateId).refresh().catch(() => null))?.agent;
           if (!current(session, turn)) return;
-          const started = await startDelegate(api, session, turn, { ...plan, candidates: [candidate] }, providers);
+          const started = await startDelegate(api, session, turn, plan, providers);
           if (!started) return;
-          const handoff = await handoffFor(api, session, values, previous.target, candidate.target, "", { interruptedRequest: work.text, since: started.leftAt })
+          const handoff = await handoffFor(api, session, values, previous.target, started.candidate.target, "", { interruptedRequest: requestOf(turn, work), since: started.leftAt })
             .catch((failure: unknown) => {
               void discard(started);
               throw failure;
@@ -2400,29 +2640,34 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             entryId: started.candidate.entryId,
             thinking: started.candidate.thinking || undefined,
           };
+          const why = outage ? describeOutage(outage) : "ran out of quota";
+          turn.moved = { target: previous.target, why };
           await sendResolved(session, turn, work, {
-            handle: started.handle, binding, tierName: tier.name, created: true, previous, handoff,
-            started, cause: "quota-exhausted", chosen: { fromTier: tier.name, fromTierId: tier.id }, skipped: plan.skipped.length,
-            ...(exhausted && !exhausted.archivedAt
-              ? { previousModel: exhausted.model ? `${failedProvider}/${exhausted.model}` : previous.target, previousLeftAt: leftAt }
+            handle: started.handle, binding, tierName: tier!.name, created: true, previous, handoff,
+            started, cause: outage ? "outage" : "quota-exhausted", chosen: { fromTier: tier!.name, fromTierId: tier!.id }, skipped: plan.skipped.length + started.failed.length,
+            ...(failed && !failed.archivedAt
+              ? { previousModel: failed.model ? `${failedProvider}/${failed.model}` : previous.target, previousLeftAt: leftAt }
               : {}),
             ...(started.sessionMode ? { sessionMode: started.sessionMode } : {}),
-            notes: [{ key: "quota-resume", level: "warning", message: `${previous.target} exhausted its quota. Resuming on ${binding.target} with a chat summary.` },
+            notes: [
+              outage
+                ? { key: "outage-move", level: "warning", message: `${previous.target} ${why}. Continuing on ${binding.target} with a chat summary.` }
+                : { key: "quota-resume", level: "warning", message: `${previous.target} exhausted its quota. Resuming on ${binding.target} with a chat summary.` },
               ...started.notes.map((message, index) => ({ key: `resume-controls-${index}`, level: "info" as const, message }))],
-            patch: { binding, thinkingRestart: undefined, escalationPace: undefined },
-          }, QUOTA_RESUME_PROMPT, false);
+            patch: { binding, thinkingRestart: undefined, escalationPace: undefined, raised: undefined },
+          }, outage ? OUTAGE_RESUME_PROMPT : QUOTA_RESUME_PROMPT, false);
         } catch (failure) {
-          finish(session, turn, "failed", `${error} Automatic resume failed: ${describeError(failure)}`);
+          finish(session, turn, "failed", `${error} ${outage ? "Auto could not continue on another model" : "Automatic resume failed"}: ${describeError(failure)}`);
         }
       }
 
       /** The delegates the chat can go back to once it leaves the previous one for this one. */
-      function parkedAfter(parked: Parked[] = [], resolved: Resolved): Parked[] | undefined {
+      function parkedAfter(session: Session, resolved: Resolved): Parked[] | undefined {
         const { previous, previousModel, previousLeftAt, handle } = resolved;
         const left = previous && previousModel?.includes("/") && previousLeftAt !== undefined
-          ? [{ model: previousModel, thinking: previous.thinking ?? "", delegateId: previous.delegateId, leftAt: previousLeftAt }]
+          ? [{ model: previousModel, thinking: previous.thinking ?? "", delegateId: previous.delegateId, leftAt: previousLeftAt, ...(session.state.raised ? { raised: true } : {}) }]
           : [];
-        const rest = parked.filter((item) =>
+        const rest = (session.state.parked ?? []).filter((item) =>
           item.delegateId !== handle.id && !left.some((other) => other.delegateId === item.delegateId || (other.model === item.model && other.thinking === item.thinking)));
         const kept = [...left, ...rest].slice(0, PARKED_LIMIT);
         return kept.length ? kept : undefined;
@@ -2440,6 +2685,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           turn.delegateTurnId = undefined;
           turn.sawStart = false;
           turn.sent = false;
+          turn.quotaWarning = undefined;
           turn.idleChecks = 0;
           for (const item of resolved.notes) note(session, turn, item.key, item.level, item.message);
           const relay = new TimelineRelay(`delegate:${delegate.id}:${turn.id}`, session.carriedRows);
@@ -2472,7 +2718,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           session.state = {
             ...session.state,
             ...resolved.patch,
-            ...(resolved.created ? { parked: parkedAfter(session.state.parked, resolved) } : {}),
+            ...(resolved.created ? { parked: parkedAfter(session, resolved) } : {}),
             lastActivityAt: Date.now(),
             ...(recordRequest ? { lastRequest: instructions.slice(0, FIRST_REQUEST_LIMIT) } : {}),
           };
@@ -2722,7 +2968,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         session.controls = next;
         session.controlsChosen = true;
-        session.state = { ...session.state, controls: next, thinkingRestart: applied.thinkingRestart, ...(applied.binding ? { binding: applied.binding } : {}) };
+        session.state = { ...session.state, controls: next, thinkingRestart: applied.thinkingRestart, ...(applied.binding ? { binding: applied.binding } : {}), ...(next.thinking !== before.thinking ? { raised: undefined } : {}) };
         persist(session);
         publishConfig(session);
         for (const item of applied.notes) chatNote(session, item.level, item.message);

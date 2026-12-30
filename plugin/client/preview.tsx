@@ -67,20 +67,27 @@ function useTierChoice(values: RoutingValues, message: string): { choice: TierCh
   return remote.error ? { choice: { ...local, unchecked: [] }, error: remote.error } : { choice: remote.choice, error: null };
 }
 
-/** Which quotas recent chats went to, which decides turns in tiers that balance quotas. Read once, when first needed. */
-function useArrivals(values: RoutingValues, needed: boolean): readonly Arrival[] {
+interface Recent {
+  /** Which quotas recent chats went to, which decides turns in tiers that balance quotas. */
+  arrivals: readonly Arrival[];
+  /** Providers that had an outage lately, which go last. */
+  troubled: readonly string[];
+}
+
+/** What the daemon knows of the last while. Read once, when first needed. */
+function useRecent(values: RoutingValues, needed: boolean): Recent {
   const match = useRpc(matchRoute);
-  const [arrivals, setArrivals] = useState<readonly Arrival[]>([]);
+  const [recent, setRecent] = useState<Recent>({ arrivals: [], troubled: [] });
   useEffect(() => {
     if (!needed) return;
     let live = true;
-    // Without them the preview goes by usage alone.
-    match({ text: "arrivals", values }).then((answer) => live && setArrivals(answer.arrivals), () => undefined);
+    // Without it the preview goes by usage alone.
+    match({ text: "arrivals", values }).then((answer) => live && setRecent(answer), () => undefined);
     return () => {
       live = false;
     };
   }, [needed]);
-  return arrivals;
+  return recent;
 }
 
 export function Preview({ values, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
@@ -92,13 +99,13 @@ export function Preview({ values, providers, usage, theme }: { values: RoutingVa
   const classifierOn = values.classifier.mode === "model";
   const { choice, error: matchError } = useTierChoice(values, message);
   const undecided = choice !== null && isUndecided(choice);
-  const arrivals = useArrivals(values, message.trim() !== "");
+  const { arrivals, troubled } = useRecent(values, message.trim() !== "");
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
     if (!choice) return ["Checking patterns…"];
     const plan = describePlan(planMatched(values, choice, {
-      hasImages, providers, usage,
+      hasImages, providers, usage, troubled,
       sentSince: (quota, at) => arrivals.filter((item) => item.quota === quota && item.at >= at).length,
     }));
     if (matchError) plan.push(`Patterns were not checked: ${matchError}`);
@@ -107,7 +114,7 @@ export function Preview({ values, providers, usage, theme }: { values: RoutingVa
       plan.push(`${why}, so the classifier model decides this one. Press Ask to try it.`);
     }
     return plan;
-  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals]);
+  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals, troubled]);
   const runAsk = async () => {
     setAsking(true);
     const text = message.trim();

@@ -320,10 +320,26 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 testID="auto-router-resume-on-quota"
               />
               <SettingsSelect
+                label="When a provider is overloaded"
+                hint={
+                  values.onOutage === "off"
+                    ? "The message fails, as with any other error."
+                    : "Also after a server error. Another model in the same tier can continue from a summary, once per message. The provider then goes last for 10 minutes."
+                }
+                value={values.onOutage}
+                options={[
+                  { label: "Off", value: "off" },
+                  { label: "Ask first", value: "ask" },
+                  { label: "Switch automatically", value: "auto" },
+                ]}
+                onValueChange={(onOutage) => change((current) => ({ ...current, onOutage: onOutage as RoutingValues["onOutage"] }))}
+                testID="auto-router-on-outage"
+              />
+              <SettingsSelect
                 label="Move to a harder tier when a message needs it"
                 hint={
                   values.classifier.mode === "model"
-                    ? "The classifier checks longer messages in chats below the top tier and acts only when it is clearly sure. Tiers higher in the list count as harder."
+                    ? "The classifier checks longer messages and acts only when it is clearly sure. Claude and Codex chats first think harder, up to High, when Thinking is on Auto. Tiers higher in the list count as harder."
                     : "Needs a model classifier. Choose A model under Classifier to use this."
                 }
                 value={values.escalate}

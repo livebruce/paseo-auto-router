@@ -507,6 +507,31 @@ describe("settings", () => {
   });
 });
 
+describe("a provider with a recent outage", () => {
+  const tiers = RoutingValuesSchema.parse({
+    defaultTierId: "medium",
+    tiers: [{ id: "medium", name: "Medium", entries: [entry("claude", "opus"), entry("claude", "sonnet"), entry("codex", "gpt")] }],
+  });
+  const order = (options: Partial<Parameters<typeof planMatched>[2]>) => {
+    const plan = planMatched(tiers, matchTier(tiers, "Hello"), { hasImages: false, ...options });
+    return [plan.candidates.map(({ target }) => target), plan.notes];
+  };
+
+  it("goes last, and is still there when nothing else can start", () => {
+    expect(order({ troubled: ["claude"] })).toEqual([["codex/gpt", "claude/opus", "claude/sonnet"], ["claude had an outage in the last 10 minutes, so its models go last."]]);
+    expect(order({ troubled: ["codex"] })).toEqual([["claude/opus", "claude/sonnet", "codex/gpt"], []]);
+    expect(order({ troubled: ["claude", "codex"] })[0]).toEqual(["claude/opus", "claude/sonnet", "codex/gpt"]);
+    const usage = usageMap([{ providerId: "codex", windows: [{ id: "w", label: "Weekly", usedPct: 99 }] }]);
+    expect(order({ troubled: ["claude"], usage })[0]).toEqual(["claude/opus", "claude/sonnet"]);
+  });
+
+  it("goes last when a chat moves on too", () => {
+    const [opus] = tiers.tiers[0]!.entries;
+    expect(planNext(tiers, { target: "claude/opus", tierId: "medium", entryId: opus!.id }, { hasImages: false, troubled: ["claude"] }).candidates.map(({ target }) => target))
+      .toEqual(["codex/gpt", "claude/sonnet", "claude/opus"]);
+  });
+});
+
 describe("first run", () => {
   it("treats settings with no model turned on as unconfigured", () => {
     expect(isUnconfigured(RoutingValuesSchema.parse({}))).toBe(true);

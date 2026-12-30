@@ -1,7 +1,7 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder.",
+  "description": "Routes each chat to a fast or strong model by its first message, balances your quotas across providers, and can have another maker's model review the work.",
   "icon": "icon.png",
   "media": [
     "media/01-hero.png",

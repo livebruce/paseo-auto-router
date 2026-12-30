@@ -101,6 +101,7 @@ try {
   await page.getByTestId("auto-router-activity-period").getByText("Nothing recorded yet").waitFor();
   assert.equal(await page.getByTestId("auto-router-activity-clear").count(), 0, "nothing to clear");
   await page.getByTestId("auto-router-tab-overview").click();
+  await page.getByTestId("auto-router-on-outage").getByText("Ask first").waitFor();
   await page.getByTestId("auto-router-overview-tier-2").getByText(/Main: fixture-planner\/fixture \(thinking: High\) \+ 1 more · 2 keywords · in order/).waitFor();
   await (await field("auto-router-preview-input")).fill("Please review this");
   await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();

@@ -352,6 +352,43 @@ async function scenarios() {
   setRouting(ROUTING);
   console.log("PASS: an explicit quota failure resumed once on a model with headroom without resending the original message");
 
+  // An overload asks first by default. Trying again keeps the whole conversation, and a completed turn clears the outage.
+  setRouting(withSpare);
+  const overloadedText = "Draft the outline [overload-once]";
+  const overloaded = run(overloadedText, ["--no-wait"]);
+  const outageClient = await hostClient();
+  const outageCard = await eventually(async () => (await outageClient.fetchAgent({ agentId: overloaded.agentId })).agent?.pendingPermissions?.[0], "the outage card");
+  assert.match(outageCard.title, /is overloaded/);
+  assert.match(outageCard.description, /fixture-spare\/fixture can continue with a summary of this chat, or fixture-builder\/fixture can try again/);
+  assert.deepEqual(outageCard.actions.map((action) => action.id), ["continue", "retry", "dismiss"]);
+  const overloadedKey = answeredBy(logs(overloaded.agentId), "fixture-builder", overloadedText).key;
+  await outageClient.respondToPermission(overloaded.agentId, outageCard.id, { behavior: "allow", selectedActionId: "retry" });
+  const retried = await eventually(() => {
+    const line = logs(overloaded.agentId).includes("]: Your last turn stopped early because the provider had an outage");
+    return line && /idle/i.test(inspect(overloaded.agentId).Status) && answeredBy(logs(overloaded.agentId), "fixture-builder", "Your last turn stopped early");
+  }, "the retry on the same model");
+  assert.equal(retried.key, overloadedKey, "trying again keeps the same session");
+  assert.equal(retried.attachments, "");
+  assert.doesNotMatch(logs(overloaded.agentId), /fixture-spare .* received /);
+  console.log("PASS: an overload asked first, and trying again kept the same model and conversation");
+
+  // Switch automatically: the message moves once to another provider, which then goes first for new chats.
+  setRouting({ ...withSpare, onOutage: "auto" });
+  const outageText = "Continue the outage work [overload-after-send]";
+  const outageMoved = run(outageText);
+  assert.equal(outageMoved.status, "completed");
+  const outageLog = logs(outageMoved.agentId);
+  answeredBy(outageLog, "fixture-builder", outageText);
+  assert.match(outageLog, /fixture-spare .*attachments \[[^\]]*handoff-summary[^\]]*\]: The previous delegate stopped because its provider had an outage/);
+  assert.doesNotMatch(outageLog, /fixture-spare .*\]: Continue the outage work/);
+  assert.match(await notes(outageMoved.agentId), /fixture-builder\/fixture was overloaded\. Continuing on fixture-spare\/fixture with a chat summary/);
+  const afterOutage = run("Write the follow-up notes");
+  assert.equal(afterOutage.status, "completed");
+  answeredBy(logs(afterOutage.agentId), "fixture-spare", "Write the follow-up notes");
+  assert.match(await notes(afterOutage.agentId), /had an outage in the last 10 minutes, so its models go last/);
+  setRouting(ROUTING);
+  console.log("PASS: an overload moved the message once to another provider, which then went first for new chats");
+
   // A long run of tool calls does not push the user's requests out of the summary.
   const busy = run("Only use the paper account");
   assert.equal(send(busy.agentId, "Sort the shelves [many-tools]").status, "completed");
@@ -780,6 +817,9 @@ async function scenarios() {
   has({ type: "route", cause: "reroute", chat: busy.agentId, returned: true, to: "fixture-builder/fixture" });
   has({ type: "route", cause: "lost", chat: autoId, returned: true });
   has({ type: "route", cause: "quota-exhausted", chat: resumed.agentId });
+  has({ type: "outage", kind: "overloaded", chat: overloaded.agentId, model: "fixture-builder/fixture" });
+  has({ type: "outage-retry", chat: overloaded.agentId });
+  has({ type: "route", cause: "outage", chat: outageMoved.agentId, to: "fixture-spare/fixture" });
   has({ type: "route", cause: "harder-tier", chat: rising.agentId, tier: "Planning" });
   has({ type: "classify", purpose: "harder-tier", outcome: "stay", chat: rising.agentId });
   has({ type: "classify", purpose: "first-message", outcome: "answered", chat: classified.agentId, tier: "Planning" });
@@ -788,7 +828,7 @@ async function scenarios() {
   has({ type: "quota", outcome: "stay-reset-soon", chat: patient.agentId });
   const quotaMove = events.find((event) => event.chat === review.agentId && event.cause === "over-quota");
   assert(quotaMove && !("chosenBy" in quotaMove) && !("method" in quotaMove), `a move off a used-up limit is nobody's choice of tier: ${JSON.stringify(quotaMove)}`);
-  assert.doesNotMatch(readFileSync(logFile, "utf8"), /verification task|paper account|glossary|footnotes|needs planning/);
+  assert.doesNotMatch(readFileSync(logFile, "utf8"), /verification task|paper account|glossary|footnotes|needs planning|at capacity|Overloaded errors/);
   assert.equal(statSync(logFile).mode & 0o777, 0o600);
   console.log("PASS: the routing log held every decision, no message text, and is private to the user");
 

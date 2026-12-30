@@ -1,6 +1,7 @@
 import {
   describeEntry,
   modelIdOf,
+  providerLabel,
   providerProblem,
   modelOf,
   quotaKey,
@@ -55,6 +56,8 @@ export interface PlanOptions {
   sentSince?: (quota: string, at: number) => number;
   /** A provider whose session would keep the chat's conversation, so a balanced tier tries it first. */
   stayOn?: string;
+  /** Providers that had an outage lately, which go last. */
+  troubled?: readonly string[];
 }
 
 export function providerOf(target: string): string {
@@ -260,7 +263,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
-    plan.candidates = byBalance(fine, entries, options);
+    plan.candidates = troubledLast(byBalance(fine, entries, options), options, plan.notes);
     for (const candidate of over) {
       const peak = candidate.quota!.peak!;
       plan.skipped.push({ label: candidate.label, reason: `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
@@ -276,6 +279,16 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     plan.error = `No model in ${tier.name} can read images. Turn on “Can read images” for one in Settings → Plugins → Auto router, remove the image, or use /reroute with a provider that reads images.`;
   }
   return plan;
+}
+
+/** Moves the models of providers with a recent outage behind the others, and says so when that changes the first one. */
+function troubledLast(candidates: Candidate[], { troubled = [], providers }: PlanOptions, notes: string[]): Candidate[] {
+  const isTroubled = (candidate: Candidate) => troubled.includes(candidate.provider);
+  const [first] = candidates;
+  const steady = candidates.filter((candidate) => !isTroubled(candidate));
+  if (!first || !steady.length || steady.length === candidates.length) return candidates;
+  if (isTroubled(first)) notes.push(`${providerLabel(providers, first.provider)} had an outage in the last 10 minutes, so its models go last.`);
+  return [...steady, ...candidates.filter(isTroubled)];
 }
 
 /** How far back chats count towards a quota's turn. */

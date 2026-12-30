@@ -10,6 +10,7 @@ import { clearActivity, matchRoute, readActivity, tryClassifier } from "./shared
 import { KEEPS_CONVERSATION, matchTier, setPatternTester, TURNS_FOR_MS, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
 import { QuotaLedger } from "./server/ledger";
+import { Outages } from "./server/outages";
 import { sweepReviewers } from "./server/review";
 import { createRouteLog, routeLogPath } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
@@ -22,6 +23,7 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(routingSettings);
   const log = createRouteLog();
   const ledger = new QuotaLedger(async () => arrivals(await log.read(), Date.now() - TURNS_FOR_MS));
+  const outages = new Outages();
   // Copies of workspaces for reviews. Any left there are from reviews that a restart ended.
   const reviewsDir = join(dirname(routeLogPath()), "reviews");
   void rm(reviewsDir, { recursive: true, force: true }).catch(() => undefined);
@@ -81,7 +83,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(matchRoute, async ({ text, values }) => {
     const matched = matchTier(values, text);
-    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list() };
+    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list(), troubled: values.onOutage === "off" ? [] : outages.recent() };
   });
   server.handle(readActivity, async () => {
     const state = await settings.read();
@@ -97,6 +99,7 @@ export default function contribute(server: PluginServerContext) {
     createAutoProvider({
       record: log.record,
       ledger,
+      outages,
       reviewsDir,
       // The end-to-end tests name their fixture providers here.
       keepsConversation: new Set([...KEEPS_CONVERSATION, ...(process.env.AUTO_ROUTER_KEEPS_CONVERSATION?.split(",") ?? [])]),

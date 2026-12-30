@@ -77,6 +77,7 @@ interface Active {
  * While `fixture-slow-open` is in the daemon's home, sessions take 3 s to open.
  * `[ignore-stop]` acknowledges Stop but works on for 6 s, then adds a line to `fixture-worked.log`.
  * `[fail-now]` fails the turn at once, `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
+ * `[overload-after-send]` fails the turn as an overloaded provider, `[overload-once]` does so only the first time in a session,
  * `[two-messages]` answers with two assistant messages, `[many-tools]` runs 450 tool calls first. `fixture-broken` never opens. The reasoning
  * row names the thinking level the session runs with, and the model when it is not the default one.
  * `[ask-plan]` asks to approve a plan: fixture-planner within the turn, as Claude Code does, and fixture-builder
@@ -105,7 +106,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "session.configure",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; cwd: string; own: string; model: string; thinking: string; mode: string; options: Options; active?: Active; plan?: { respond: NonNullable<Active["respond"]>; dismiss(): void } }>();
+      const sessions = new Map<string, { key: string; cwd: string; own: string; model: string; thinking: string; mode: string; options: Options; overloaded?: boolean; active?: Active; plan?: { respond: NonNullable<Active["respond"]>; dismiss(): void } }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -313,7 +314,11 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             if (text.includes("[two-messages]")) {
               item(sessionId, { id: `reply2:${active.id}`, type: "assistant_message", text: `Second message from ${id}.` });
             }
+            const overloadOnce = text.includes("[overload-once]") && !session.overloaded;
+            if (overloadOnce) session.overloaded = true;
             const error = text.includes("[exhaust-after-send]") ? "You've hit your 5-hour limit · resets 1:20pm (America/Los_Angeles)"
+              : text.includes("[overload-after-send]") ? "API Error: Repeated 529 Overloaded errors"
+              : overloadOnce ? "Selected model is at capacity. Please try a different model."
               : text.includes("[fail-after-send]") ? "Fixture failed after receiving the prompt" : undefined;
             finish(sessionId, active, error ? "failed" : "completed", error);
           });
