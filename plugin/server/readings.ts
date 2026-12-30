@@ -2,10 +2,11 @@
  * Cached readings of the host's providers and usage. The provider list changes rarely and usage
  * slowly, while fetching usage can be slow, so turns reuse recent readings.
  */
-import { usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { USAGE_TTL_MS, usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import type { PaseoApi } from "./types";
 
-const USAGE_TTL_MS = 60_000;
+/** After a failed first lookup, or when a quota just ran out, usage is asked for again this soon. */
+const USAGE_RETRY_MS = 60_000;
 const USAGE_WAIT_MS = 3_000;
 /** A usage lookup that has not answered by then counts as failed, so a later one can try again. */
 const USAGE_GIVE_UP_MS = 20_000;
@@ -33,13 +34,13 @@ export class HostReadings {
   }
 
   /**
-   * Usage by provider. A reading is reused for a minute, and an older one is used while a new one
+   * Usage by provider. A reading is reused for five minutes, and an older one is used while a new one
    * loads, so only the first lookup waits, for at most a few seconds. No reading means usage is
    * unknown, which never blocks a route.
    */
   usageNow(api: PaseoApi): Promise<UsageMap | null> {
     const usage = this.usage;
-    if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
+    if (usage && Date.now() - usage.at < (usage.value ? USAGE_TTL_MS : USAGE_RETRY_MS)) return Promise.resolve(usage.value);
     const load = this.loadUsage(api);
     if (usage) return Promise.resolve(usage.value);
     return Promise.race([load, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
@@ -51,13 +52,13 @@ export class HostReadings {
    */
   usageFresh(api: PaseoApi): Promise<UsageMap | null> {
     const usage = this.usage;
-    if (usage && Date.now() - usage.at < USAGE_TTL_MS) return Promise.resolve(usage.value);
+    if (usage && Date.now() - usage.at < USAGE_RETRY_MS) return Promise.resolve(usage.value);
     return this.loadUsage(api);
   }
 
   private loadUsage(api: PaseoApi): Promise<UsageMap | null> {
     this.usageLoad ??= Promise.race([
-      api.providers.listUsage().then((result) => usageMap(result.providers)),
+      api.providers.listUsage().then((result) => usageMap(result.providers, this.usage?.value)),
       new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
     ])
       .catch(() => this.usage?.value ?? null)

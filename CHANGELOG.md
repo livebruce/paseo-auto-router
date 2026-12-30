@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- **Auto asks for usage less often.** It asked Paseo every minute while chats were active or its settings were open, and now asks at most every five minutes. Paseo answers most of these from its own readings, but on Paseo 0.19, or after a failed reading, they could reach the provider, and Claude refuses logins that ask too often.
+- **A failed usage reading no longer erases the last one.** When a provider refuses, Auto keeps the reading it had for up to a day and shows its age, so a model close to its limit is still skipped and quotas still balance. Before, that usage counted as unknown.
+
 ## 1.6.0
 
 - **Balance quotas: chats spread over every provider you have.** A tier can send each new chat to the quota with the most left per day until it resets, so a provider listed last gets its share and quota no longer goes unused. Models on one quota share one turn, and a quota whose usage is unknown takes turns by the chats of the last 7 days. The chat says why a model was chosen. New setups balance; tiers you already have keep their order, and the settings offer to switch them. Tiers set to **Most usage headroom** now balance.

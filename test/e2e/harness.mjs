@@ -123,7 +123,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     const log = openSync(join(root, "daemon-console.log"), "a");
     daemon = spawn(cli, ["daemon", "run", "--home", home], {
       cwd,
-      env: { ...env, PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false", AUTO_ROUTER_KEEPS_CONVERSATION: keepsConversation.join(",") },
+      env: { ...env, NODE_OPTIONS: `${env.NODE_OPTIONS ?? ""} --import=${new URL("no-provider-usage.mjs", import.meta.url).href}`.trim(), AUTO_ROUTER_BLOCKED_USAGE: join(root, "blocked-usage.log"), PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false", AUTO_ROUTER_KEEPS_CONVERSATION: keepsConversation.join(",") },
       stdio: ["ignore", log, log],
       // Its own process group, so crash() can kill the daemon and its plugin processes together.
       detached: true,
