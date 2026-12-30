@@ -42,7 +42,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [cli, ui]
+        # The two parts of the cli suite need a daemon each.
+        suite: [cli-main, cli-makers, ui]
         # The oldest version Auto supports, and one that can cancel turns and delete agents.
         paseo: ["0.19.0", "0.23.2"]
     steps:
@@ -58,7 +59,13 @@ jobs:
           npm install --prefix "$prefix" --no-audit --no-fund $packages
           echo "PASEO_PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Run the ${{ matrix.suite }} suite
-        run: node test/e2e/${{ matrix.suite }}.test.mjs "$PASEO_PREFIX"
+        run: |
+          case "$SUITE" in
+            cli-*) node test/e2e/cli.test.mjs "$PASEO_PREFIX" "--part=${SUITE#cli-}" ;;
+            *) node test/e2e/ui.test.mjs "$PASEO_PREFIX" ;;
+          esac
+        env:
+          SUITE: ${{ matrix.suite }}
         timeout-minutes: 15
       - name: Keep logs and screenshots
         if: failure()

@@ -1,12 +1,22 @@
-// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
+// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers] [--serve-ui]
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const serveUi = process.argv.includes("--serve-ui");
+const PARTS = ["main", "makers"];
+const part = process.argv.find((arg) => arg.startsWith("--part="))?.slice(7);
+assert(!part || PARTS.includes(part), `--part is one of ${PARTS.join(", ")}`);
+if (!part && !serveUi) {
+  // Each part gets a daemon of its own: balancing counts the chats that another part would leave behind.
+  const failed = PARTS.filter((name) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), prefix, `--part=${name}`], { stdio: "inherit" }).status !== 0);
+  process.exit(failed.length ? 1 : 0);
+}
 const scratch = await createScratch({ prefix, web: serveUi });
 const { json, command, eventually, workspace, image, notes, switchProvider, hostClient } = scratch;
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
@@ -798,10 +808,7 @@ try {
       process.once("SIGTERM", done);
     });
   } else {
-    // The parts share nothing, so they can run at the same time: `--part=main` and `--part=makers`.
-    const part = process.argv.find((arg) => arg.startsWith("--part="))?.slice(7);
-    if (part !== "makers") await scenarios();
-    if (part !== "main") await makersAndBalance();
+    await (part === "makers" ? makersAndBalance() : scenarios());
   }
 } catch (error) {
   console.error(error);
