@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
-import { AGENT_ID_ENV, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./server/convert";
+import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
 import { matchRoute, tryClassifier } from "./shared/rpc";
 import { matchTier, setPatternTester } from "./shared/routing";
@@ -33,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
     }
   };
   const removeSubscription = settings.subscribe((state) => warm(state).catch(() => undefined));
+  const removeCreateHook = server.addHook("agent.create.before", async ({ request }) => markChat(request));
   const removeHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (!api) {
       api = context.paseo;
@@ -47,7 +48,7 @@ export default function contribute(server: PluginServerContext) {
       api = context.paseo;
       // Another plugin can change a delegate's provider to Auto after Auto asked for a real one.
       // Only this hook sets the flag, so a value the launch already carried is dropped.
-      const { [DELEGATE_ENV]: _carried, ...env } = request.env;
+      const { [DELEGATE_ENV]: _carried, ...env } = chatEnv(request.env, request.metadata);
       const delegated: Record<string, string> = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], null) ? { [DELEGATE_ENV]: "1" } : {};
       return { ...request, env: { ...env, ...delegated, [AGENT_ID_ENV]: request.agentId } };
     }
@@ -89,6 +90,7 @@ export default function contribute(server: PluginServerContext) {
   );
   return () => {
     stopped = true;
+    removeCreateHook();
     removeHook();
     removeSubscription();
     closeClassifiers();

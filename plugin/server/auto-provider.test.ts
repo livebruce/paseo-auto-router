@@ -6,6 +6,7 @@ import type { UsageInfo } from "../shared/catalog";
 import { RoutingValuesSchema, type RoutingValues } from "../shared/settings";
 import { AGENT_ID_ENV, createAutoProvider, DELEGATE_METADATA_KEY, delegateRoute } from "./auto-provider";
 import type { PaseoApi } from "./types";
+import contribute from "../index.server";
 
 // The classifier keeps a warm helper between calls; each test starts without one.
 beforeEach(() => closeClassifiers());
@@ -194,12 +195,12 @@ async function setup({
   connection.onEvent((event) => events.push(event));
   const send = (input: Record<string, unknown>) => connection.send(input as unknown as ProviderInput);
   let requests = 0;
-  const open = async (persistence?: unknown, config: Record<string, unknown> = {}) => {
+  const open = async (persistence?: unknown, { env = {}, ...config }: { env?: Record<string, string>; [key: string]: unknown } = {}) => {
     await send({
       type: "session.open",
       requestId: `open-${++requests}`,
       sessionId: "s1",
-      config: { cwd: "/tmp/x", env: { [AGENT_ID_ENV]: "auto-1" }, persist: true, ...config },
+      config: { cwd: "/tmp/x", env: { [AGENT_ID_ENV]: "auto-1", ...env }, persist: true, ...config },
       ...(persistence ? { persistence: { version: 1, data: persistence } } : {}),
     });
     await until(() => events.some((event) => event.type === "session.ready"));
@@ -1282,5 +1283,266 @@ describe("a provider that has not reported its modes yet", () => {
   it("still steps down to a stricter mode the provider has", async () => {
     const t = await attempt("accept-edits", { snapshot: only({ modes: [{ id: "default" }], defaultModeId: "default" }) });
     expect(t.created[0]!.config).toMatchObject({ modeId: "default" });
+  });
+});
+
+/** What the plugin's hooks hand the provider for a chat created with `config`, opened as `opened`. */
+async function launchEnv(created: Record<string, unknown> | null, opened: { env?: Record<string, string> } = {}) {
+  type Hook = (input: { request: Record<string, unknown> }, context: { paseo: unknown }) => Promise<Record<string, any> | undefined>;
+  const hooks = new Map<string, Hook>();
+  const dispose = contribute({
+    registerSettings: () => ({ read: async () => ({ status: "invalid", error: "unused" }), subscribe: () => () => undefined }),
+    addHook: (name: string, handler: Hook) => {
+      hooks.set(name, handler);
+      return () => undefined;
+    },
+    handle: () => undefined,
+    registerProvider: () => undefined,
+  } as never);
+  const paseo = { agents: { list: async () => ({ entries: [] }) } };
+  let metadata: unknown = {};
+  if (created) {
+    const request = { config: { provider: "auto-router", cwd: "/tmp/x", ...created }, metadata: {} };
+    metadata = (await hooks.get("agent.create.before")?.({ request }, { paseo }))?.metadata ?? {};
+  }
+  const request = { agentId: "auto-1", provider: "auto-router", purpose: "interactive", title: null, env: opened.env ?? {}, metadata };
+  const launched = await hooks.get("agent.open.before")!({ request }, { paseo });
+  dispose();
+  return launched!.env as Record<string, string>;
+}
+
+describe("the chat's own instructions and tools", () => {
+  const NOTES = { type: "stdio", command: "notes-mcp", args: [] };
+  const OWN = { systemPrompt: "You are the release bot.", mcpServers: { notes: NOTES } };
+  type T = Awaited<ReturnType<typeof setup>>;
+  /** Opens a chat created with `created`, to which the host adds its own prompt and server. */
+  const openChat = async (t: T, created: typeof OWN | null, extra: { systemPrompt?: string; mcpServers?: Record<string, unknown> } = {}) => {
+    const env = await launchEnv(created);
+    await t.open(undefined, {
+      env,
+      systemPrompt: [created?.systemPrompt, extra.systemPrompt].filter(Boolean).join("\n\n") || undefined,
+      mcpServers: { ...created?.mcpServers, ...extra.mcpServers },
+    });
+  };
+  const firstDelegate = async (t: T) => {
+    await t.prompt("m1", "Hello");
+    await until(() => t.created.at(-1)?.sent.length === 1 || t.turnState("m1").includes("failed"), "the first turn");
+    return t.created.at(-1)!;
+  };
+  const PASEO = { type: "http", url: "http://127.0.0.1:6767/mcp/agents", headers: {} };
+
+  it("gives the delegate what the chat was created with, and nothing the host added", async () => {
+    const t = await setup();
+    await openChat(t, OWN, { systemPrompt: "Daemon rules.", mcpServers: { paseo: PASEO } });
+    expect((await firstDelegate(t)).config).toMatchObject(OWN);
+    expect(Object.keys(t.created[0]!.config.mcpServers as object)).toEqual(["notes"]);
+  });
+
+  it("passes on a server of the chat's own whatever its name and address", async () => {
+    const t = await setup();
+    const mine = { type: "http", url: "https://example.invalid/mcp/agents", headers: {} };
+    await openChat(t, { systemPrompt: "Mine.", mcpServers: { paseo: mine } } as never);
+    expect((await firstDelegate(t)).config.mcpServers).toEqual({ paseo: mine });
+  });
+
+  it("passes nothing on for a chat that was not created on Auto", async () => {
+    const t = await setup();
+    await openChat(t, null, { systemPrompt: "Instructions\n\nDaemon rules.", mcpServers: { notes: NOTES } });
+    const delegate = await firstDelegate(t);
+    expect(delegate.config).not.toHaveProperty("systemPrompt");
+    expect(delegate.config).not.toHaveProperty("mcpServers");
+  });
+
+  it("passes nothing on when the text or a server is no longer what the chat was created with", async () => {
+    const t = await setup();
+    const env = await launchEnv(OWN);
+    await t.open(undefined, { env, systemPrompt: "Another plugin's text.\n\nDaemon rules.", mcpServers: { notes: { ...NOTES, command: "other" } } });
+    const delegate = await firstDelegate(t);
+    expect(delegate.config).not.toHaveProperty("systemPrompt");
+    expect(delegate.config).not.toHaveProperty("mcpServers");
+  });
+
+  it.each(['{"promptChars":3}', '{"servers":[]}', '{"servers":{},"prompt":{"chars":"3"}}', "null", "{not json"])(
+    "opens a chat whose stored record is %s, and takes it as no record",
+    async (recorded) => {
+      const t = await setup();
+      const env = { ...(await launchEnv(OWN)), AUTO_ROUTER_CHAT: recorded };
+      await t.open(undefined, { env, systemPrompt: OWN.systemPrompt, mcpServers: OWN.mcpServers });
+      const delegate = await firstDelegate(t);
+      expect(delegate.config).not.toHaveProperty("systemPrompt");
+      expect(delegate.config).not.toHaveProperty("mcpServers");
+    },
+  );
+
+  it("does not take the record from an environment the chat already carried", async () => {
+    const forged = (await launchEnv(OWN))!;
+    delete forged.AUTO_ROUTER_AGENT_ID;
+    const env = await launchEnv(null, { env: forged });
+    expect(Object.keys(env)).toEqual(["AUTO_ROUTER_AGENT_ID"]);
+  });
+
+  it("never repeats the host's message when a delegate with the chat's configuration cannot be created", async () => {
+    const secrets = ["SENTINEL_HEADER", "SENTINEL_URL", "SENTINEL_ENV"];
+    const t = await setup({
+      create: async (agent) => {
+        throw new Error(`boom ${JSON.stringify(agent.config)}`);
+      },
+    });
+    await openChat(t, {
+      systemPrompt: "Hi.",
+      mcpServers: {
+        web: { type: "http", url: `https://example.invalid/${secrets[1]}`, headers: { Authorization: secrets[0]! } },
+        local: { type: "stdio", command: "x", env: { TOKEN: secrets[2]! } },
+      },
+    } as never);
+    await firstDelegate(t);
+    await until(() => t.turnState("m1").includes("failed"));
+    const seen = JSON.stringify([t.events, t.recorded]);
+    for (const secret of secrets) expect(seen).not.toContain(secret);
+    expect(seen).toContain("details are withheld");
+  });
+
+  for (const [reason, message] of [
+    ["the provider takes no MCP servers", "Provider 'codex' does not support MCP servers"],
+    ["a plugin adds a server of the same name", "MCP server 'constructor' from plugin keys collides with agent saved configuration"],
+  ] as const) {
+    it(`starts the delegate without them, and says so, when ${reason}`, async () => {
+      const t = await setup({
+        create: async (agent) => {
+          if (agent.config.mcpServers) throw new Error(message);
+        },
+      });
+      await openChat(t, OWN);
+      const delegate = await firstDelegate(t);
+      expect(t.created).toHaveLength(2);
+      expect(delegate.sent).toHaveLength(1);
+      expect(delegate.config).not.toHaveProperty("mcpServers");
+      expect(delegate.config).not.toHaveProperty("systemPrompt");
+      expect(t.notes().join(" ")).toContain("without the chat's system prompt and MCP servers");
+    });
+  }
+
+  it("retries no more than once", async () => {
+    const t = await setup({
+      create: async () => {
+        throw new Error("MCP server 'constructor' from plugin keys collides with agent saved configuration");
+      },
+    });
+    await openChat(t, OWN);
+    await firstDelegate(t);
+    await until(() => t.turnState("m1").includes("failed"));
+    // Two candidates in the tier, each tried with the configuration and once without it.
+    expect(t.created.length).toBeLessThanOrEqual(4);
+  });
+
+  it("gives a delegate started after a restart the same instructions and tools", async () => {
+    const first = await setup();
+    await openChat(first, OWN);
+    await firstDelegate(first);
+    const t = await setup();
+    await t.open(first.persisted()!.persistence.data, { env: await launchEnv(OWN), ...OWN });
+    await t.command("m2", "reroute", "complex");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config).toMatchObject(OWN);
+  });
+});
+
+describe("where the summary goes", () => {
+  const rows = (items: Record<string, unknown>[]) => items.map((item) => ({ item, timestamp: new Date(0).toISOString() }));
+
+  it("is marked as history and does not repeat the message", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    // The host's row holds only the typed text; a text attachment reaches Auto as part of the message.
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", messageId: "m1" },
+      { type: "assistant_message", text: "Hi." },
+      { type: "user_message", text: "/reroute complex Ship it", messageId: "m2" },
+    ]);
+    await t.command("m2", "reroute", "complex Ship it");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string; contextKind?: string }>;
+    expect(summary).toMatchObject({ contextKind: "chat_history" });
+    expect(summary!.text).toContain("User: Hello");
+    expect(summary!.text).not.toContain("Ship it");
+  });
+
+  it("puts the summary first among the attachments of a message a lost delegate's replacement gets", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", messageId: "m1" },
+      { type: "user_message", text: "Read this", clientMessageId: "m2" },
+    ]);
+    const note = { type: "text", mimeType: "text/plain", title: "Note", text: "Sent by the on-call person." };
+    await t.send({ type: "session.prompt", sessionId: "s1", prompt: { clientMessageId: "m2", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Read this" }, note] } } });
+    await until(() => t.created[1]?.sent.length === 1);
+    const attachments = t.created[1]!.sent[0]!.options.attachments as Array<{ title?: string; text: string }>;
+    expect(attachments.map((item) => item.title)).toEqual(["Auto handoff", "Note"]);
+    expect(attachments[0]!.text).not.toContain("Read this");
+  });
+
+  it("keeps an earlier message that reads the same as the current one", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Continue");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Continue", clientMessageId: "m1" },
+      { type: "user_message", text: "Continue", clientMessageId: "m2" },
+    ]);
+    await t.prompt("m2", "Continue");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text.match(/User: Continue/g)).toHaveLength(1);
+  });
+
+  it("leaves out the current message when its row has only an ID of the provider's", async () => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "t1" });
+    t.created[0]!.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.turnState("m1").includes("completed"));
+    t.created[0]!.deleted = true;
+    t.agents.get("auto-1")!.rows = rows([
+      { type: "user_message", text: "Hello", clientMessageId: "m1" },
+      { type: "user_message", text: "Read this", messageId: "provider-7" },
+    ]);
+    await t.prompt("m2", "Read this");
+    await until(() => t.created[1]?.sent.length === 1);
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text).not.toContain("Read this");
+  });
+
+  it("keeps the end of a long first request when resuming after a quota failure", async () => {
+    const usage: UsageInfo[] = [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }];
+    const t = await setup({ values: RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true, handoffBudgetChars: 24000 }), usage });
+    const request = `First request. ${"Some detail. ".repeat(540)}END-MARKER`;
+    await t.open();
+    t.agents.get("auto-1")!.rows = rows([{ type: "user_message", text: request, clientMessageId: "task" }]);
+    await t.prompt("task", request);
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "original" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "original", error: "You've hit your 5-hour limit" });
+    await until(() => t.created[1]?.sent.length === 1 || t.turnState("task").includes("failed"), "the resume");
+    const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
+    expect(summary!.text).toContain("END-MARKER");
   });
 });

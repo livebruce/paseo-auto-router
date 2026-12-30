@@ -2,8 +2,10 @@
  * Conversions between Auto's provider protocol and its delegates: content, usage, metrics,
  * permissions and composer controls. Pure functions, unit tested on their own.
  */
+import { createHash } from "node:crypto";
 import { ProviderEventSchema, type ProviderContent, type ProviderMetric, type ProviderPermissionRequest, type ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { ProviderInfo } from "../shared/catalog";
+import { AUTO_PROVIDER_ID } from "../shared/settings";
 import { DEFAULT_MODE, DEFAULT_SPEED, DEFAULT_THINKING, isMode, isSpeed, isThinking, type Controls, type ProviderModes } from "../shared/controls";
 import type { DelegatePermission, SendAttachment } from "./types";
 
@@ -27,6 +29,82 @@ export function delegateRoute(metadata: unknown, title: string | null): { target
   const match = title ? DELEGATE_TITLE.exec(title) : null;
   return match ? { target: match[1]! } : null;
 }
+/** Chat metadata set when it is created on Auto: digests of its own instructions and MCP servers. */
+export const CHAT_METADATA_KEY = "auto-router.chat";
+/** Carries that record to the provider session, which gets no metadata. */
+export const CHAT_ENV = "AUTO_ROUTER_CHAT";
+
+interface ChatRecord {
+  prompt?: { chars: number; hash: string };
+  servers: Record<string, string>;
+}
+
+interface ChatConfig<S> {
+  systemPrompt?: string;
+  mcpServers?: Readonly<Record<string, S>>;
+}
+
+/** Digest of a value whose object keys may arrive in any order. */
+function digest(value: unknown): string {
+  const sorted = (_key: string, item: unknown) =>
+    item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort()) : item;
+  return createHash("sha256").update(JSON.stringify(value, sorted)).digest("hex");
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** The stored record, or undefined when it is missing or malformed: metadata may hold anything. */
+function chatRecord(recorded: string | undefined): ChatRecord | undefined {
+  if (!recorded) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(recorded);
+  } catch {
+    return undefined;
+  }
+  if (!isObject(value) || !isObject(value.servers)) return undefined;
+  const { prompt } = value;
+  const validPrompt = prompt === undefined || (isObject(prompt) && typeof prompt.chars === "number" && typeof prompt.hash === "string");
+  return validPrompt ? (value as unknown as ChatRecord) : undefined;
+}
+
+export function markChat<R extends { config: ChatConfig<unknown> & { provider: string }; metadata?: Record<string, unknown> }>(request: R) {
+  if (request.config.provider !== AUTO_PROVIDER_ID) return undefined;
+  const { systemPrompt, mcpServers } = request.config;
+  const record: ChatRecord = {
+    ...(systemPrompt?.trim() ? { prompt: { chars: systemPrompt.length, hash: digest(systemPrompt) } } : {}),
+    servers: Object.fromEntries(Object.entries(mcpServers ?? {}).map(([name, server]) => [name, digest(server)])),
+  };
+  return { ...request, metadata: { ...request.metadata, [CHAT_METADATA_KEY]: record } };
+}
+
+/** The launch environment with the chat's record, and no other value under its name. */
+export function chatEnv(env: Record<string, string>, metadata: Record<string, unknown>): Record<string, string> {
+  const { [CHAT_ENV]: _replaced, ...rest } = env;
+  const record = metadata[CHAT_METADATA_KEY];
+  return record ? { ...rest, [CHAT_ENV]: JSON.stringify(record) } : rest;
+}
+
+/**
+ * The part of an opened chat's configuration that it was created with. Paseo adds the daemon's and
+ * plugins' text and servers to it, and gives a delegate those itself. Only what still matches the
+ * record is returned, so a chat with no record, such as one switched to Auto, gets nothing.
+ */
+export function ownConfig<S>(opened: ChatConfig<S>, recorded: string | undefined): { systemPrompt?: string; mcpServers?: Record<string, S> } {
+  const record = chatRecord(recorded);
+  if (!record) return {};
+  const { prompt, servers } = record;
+  const text = prompt && opened.systemPrompt?.slice(0, prompt.chars);
+  const ends = prompt && (opened.systemPrompt?.length === prompt.chars || opened.systemPrompt?.startsWith("\n\n", prompt.chars));
+  const own = Object.entries(opened.mcpServers ?? {}).filter(([name, server]) => Object.hasOwn(servers, name) && servers[name] === digest(server));
+  return {
+    ...(text && ends && digest(text) === prompt.hash ? { systemPrompt: text } : {}),
+    ...(own.length ? { mcpServers: Object.fromEntries(own) } : {}),
+  };
+}
+
 export interface Work {
   text: string;
   images: Array<{ data: string; mimeType: string }>;
