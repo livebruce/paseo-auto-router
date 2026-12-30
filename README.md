@@ -159,7 +159,7 @@ A tier set to **Balance quotas** picks a model for a new chat, a new task after 
 2. Models are grouped by quota. Models on one quota share one turn, in list order. Antigravity has two quotas: Gemini, and Claude with GPT.
 3. The quota with the most left per day goes first: the percentage left on its longest limit, divided by the days until that limit resets, counting at least one day. Ties keep list order.
 4. A chat Auto sent to a quota since its last usage reading, or in the minute before it, counts as 2% used, so chats started together spread out. The 2% is an estimate; the next reading replaces it.
-5. A quota with unknown usage goes first when it had less than an equal share of the tier's chats in the last 7 days, and last otherwise. The chats come from the routing log, so **Clear** on Activity starts this count again.
+5. A quota with unknown usage goes first when it had less than an equal share of the tier's chats in the last 7 days, and last otherwise. The chats come from the routing log, so **Clear** on Activity starts this count again. When a provider's usage cannot be read, for example because it limits requests, its last reading counts for up to a day.
 
 The chat's note gives the reason, such as `balanced: Weekly 29% used, resets in 3 days`. A reading counts until its limit resets; after that the quota counts as unused. Chats that are running are never moved to balance quotas. A move to a harder tier, or `/reroute <tier>`, in a Claude or Codex chat stays with that provider while it has room, because the conversation can then go along. Builds of a plan and subagents do not change either.
 
@@ -259,6 +259,8 @@ node test/e2e/settings-check.mjs "$prefix"            # your saved tiers on your
 node test/e2e/settings-check.mjs "$prefix" --scratch  # the same on a scratch daemon with this checkout's plugin
 node test/e2e/cli.test.mjs "$prefix" --serve-ui   # starts the scratch daemon for manual testing
 ```
+
+Scratch daemons ask no provider for usage (`test/e2e/no-provider-usage.mjs`). Paseo's built-in usage sources read the logins on this machine even in tests with fixture providers, and enough runs make a provider refuse your own Paseo too.
 
 Each run uses a new scratch directory and stops its own daemon. The UI test saves screenshots there.
 

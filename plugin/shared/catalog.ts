@@ -42,6 +42,8 @@ export interface UsageInfo {
   status?: string;
   fetchedAt?: string | null;
   windows: readonly UsageWindowInfo[];
+  /** When Auto got this reading, in case the host does not date it. */
+  seenAt?: number;
 }
 
 export type ProviderMap = ReadonlyMap<string, ProviderInfo>;
@@ -51,9 +53,27 @@ export function providerMap(entries: readonly ProviderInfo[]): ProviderMap {
   return new Map(entries.filter((entry) => entry.provider !== AUTO_PROVIDER_ID).map((entry) => [entry.provider, entry]));
 }
 
-/** Usage is reported per usage source; a source whose ID names a provider covers that provider. */
-export function usageMap(providers: readonly UsageInfo[]): UsageMap {
-  return new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [entry.providerId, entry]));
+/**
+ * How often Auto asks the host for usage. Paseo asks the providers itself, about this often, and some
+ * limit how often that may be done, so asking more brings nothing new and can get a login refused.
+ */
+export const USAGE_TTL_MS = 5 * 60_000;
+/** How long a provider's last reading stands in while its usage cannot be read. */
+const KEEP_USAGE_MS = 24 * 60 * 60_000;
+
+/**
+ * Usage is reported per usage source; a source whose ID names a provider covers that provider. One
+ * that could not be read, such as when the provider limits requests, keeps its reading in `previous`,
+ * dated: usage only grows until a limit resets, so an old reading still says more than none.
+ */
+export function usageMap(providers: readonly UsageInfo[], previous?: UsageMap | null, now = Date.now()): UsageMap {
+  const map = new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [entry.providerId, { ...entry, seenAt: now }]));
+  for (const { providerId, status } of providers) {
+    const last = previous?.get(providerId);
+    if (status !== "error" || map.has(providerId) || last?.seenAt === undefined || now - last.seenAt > KEEP_USAGE_MS) continue;
+    map.set(providerId, { ...last, seenAt: last.seenAt, fetchedAt: last.fetchedAt ?? new Date(last.seenAt).toISOString() });
+  }
+  return map;
 }
 
 export function providerLabel(providers: ProviderMap | null | undefined, id: string): string {
@@ -198,8 +218,8 @@ const USUAL_DAYS = 7;
 const MIN_DAYS = 1;
 /** What one chat is assumed to use of a quota until a reading shows it. */
 export const CHAT_COST_PCT = 2;
-/** Chats sent this recently count when a reading does not say when it was taken. */
-const UNDATED_READING_MS = 5 * 60_000;
+/** Chats sent this recently count when a reading does not say when it was taken. Paseo reuses Claude's for this long. */
+const UNDATED_READING_MS = 15 * 60_000;
 /** A chat that started this soon before a reading has hardly used anything yet, so it still counts. */
 const JUST_STARTED_MS = 60_000;
 

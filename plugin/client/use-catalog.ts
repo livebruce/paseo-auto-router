@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { usePaseo } from "@getpaseo/plugin/client";
-import { providerMap, usageMap, type ProviderInfo, type ProviderMap, type UsageInfo, type UsageMap } from "../shared/catalog";
+import { providerMap, USAGE_TTL_MS, usageMap, type ProviderInfo, type ProviderMap, type UsageInfo, type UsageMap } from "../shared/catalog";
 
 /** The host's providers and usage, kept current while the screen is open. */
 export function useCatalog() {
@@ -24,10 +24,11 @@ export function useCatalog() {
     const readUsage = () =>
       paseo.providers
         .listUsage()
-        .then((result) => live && setUsage(usageMap(result.providers as unknown as UsageInfo[])))
-        .catch(() => live && setUsage(null));
+        .then((result) => live && setUsage((last) => usageMap(result.providers as unknown as UsageInfo[], last)))
+        // The last reading stays, with its age, until a later one succeeds.
+        .catch(() => undefined);
     void readUsage();
-    const timer = setInterval(readUsage, 60_000);
+    const timer = setInterval(readUsage, USAGE_TTL_MS);
     return () => {
       live = false;
       unsubscribe();
