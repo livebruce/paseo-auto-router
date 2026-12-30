@@ -1,12 +1,11 @@
 {
   "name": "paseo-auto-router",
-  "private": true,
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/livebruce/paseo-auto-router.git",
+    "url": "git+https://github.com/livebruce/paseo-auto-router.git",
     "directory": "plugin"
   },
   "type": "module",
@@ -20,7 +19,9 @@
     "server/",
     "shared/",
     "icon.png",
-    "media/"
+    "media/",
+    "!**/*.test.ts",
+    "!**/*.test.tsx"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

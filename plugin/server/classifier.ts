@@ -18,7 +18,7 @@ import { homedir } from "node:os";
 import { modelOf, providerMap, providerProblem, type ProviderInfo, type ProviderMap } from "../shared/catalog";
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
-import { describeError, providerModesOf } from "./convert";
+import { antigravityQuotaWarning, describeError, providerModesOf } from "./convert";
 import { canDelete, removeHelper } from "./sdk";
 import type { PaseoApi } from "./types";
 
@@ -488,6 +488,8 @@ export async function classify(input: {
     if (input.purpose !== "try" && result.status === "idle") slow = { model: "", timeouts: 0, until: 0 };
     if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`);
     const reply = result.lastMessage ?? "";
+    const quota = values.classifier.provider === "antigravity" ? antigravityQuotaWarning(reply) : undefined;
+    if (quota) return fail(`${target.target} failed: ${quota.replace(/\.$/, "")}`);
     if (input.escalate) {
       const found = escalationVerdict(reply, input.escalate);
       const ms = Date.now() - started;

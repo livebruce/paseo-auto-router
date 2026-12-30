@@ -46,6 +46,11 @@ describe("isQuotaExhaustion", () => {
 });
 
 describe("antigravityQuotaWarning", () => {
+  it("recognizes an individual quota warning returned as the reply", () => {
+    const limit = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h30m30s.";
+    expect(antigravityQuotaWarning(`⚠ ${limit}`)).toBe(limit);
+  });
+
   it.each([
     `⚠ ${thirdPartyLimit}`,
     `Updated the routing settings.\r\n⚠️ ${thirdPartyLimit}\r\n`,

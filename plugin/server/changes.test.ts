@@ -67,6 +67,33 @@ describe("workspace changes", () => {
     expect(readFileSync(join(cwd, "kept.txt"), "utf8")).toBe("one\n");
   });
 
+  it("keeps staged and committed secret files out of the review diff and copy", async () => {
+    const { cwd, store, git, write } = repository();
+    mkdirSync(join(cwd, "config"));
+    write("config/deploy.key", "committed secret\n");
+    git("add", "config/deploy.key");
+    git("commit", "-qm", "add private key");
+    const head = git("rev-parse", "HEAD^{tree}").trim();
+    write("config/deploy.key", "updated private key\n");
+    write(".env", "staged secret\n");
+    write("new.txt", "public change\n");
+    git("add", ".env");
+    const before = inside(cwd);
+    const repo = await openRepository(cwd, store);
+    const changes = await pendingChanges(repo);
+    expect(changes.files).toEqual(["new.txt"]);
+    expect(changes.diff).toContain("+public change");
+    expect(changes.diff).not.toMatch(/secret|private key/);
+
+    for (const [name, tree] of [["snapshot", changes.to], ["original", head]]) {
+      const copy = join(store, name);
+      await copyTo(repo, tree, copy);
+      expect(existsSync(join(copy, ".env"))).toBe(false);
+      expect(existsSync(join(copy, "config/deploy.key"))).toBe(false);
+    }
+    expect(inside(cwd)).toEqual(before);
+  });
+
   it("falls back to the branch's changes when nothing is uncommitted", async () => {
     const { cwd, store, git, write } = repository();
     git("switch", "-qc", "topic");

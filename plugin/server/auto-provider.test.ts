@@ -870,6 +870,7 @@ describe("automatic quota recovery", () => {
   it.each([
     ["failed", "RESOURCE_EXHAUSTED: Model quota limit exceeded", false, true, "antigravity/claude-opus-5-5"],
     ["failed", "Individual quota reached. Please upgrade your subscription.", false, true, null],
+    ["completed", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h30m30s.", false, true, null],
     ["failed", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],
     ["completed", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],
     ["reconnected", thirdPartyLimit, true, true, "antigravity/gemini-4-neon"],

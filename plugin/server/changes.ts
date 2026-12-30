@@ -14,8 +14,13 @@ const GIT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT = 64 * 1024 * 1024;
 /** Characters of diff a review message holds; the reviewer reads the rest from its copy. */
 export const DIFF_LIMIT = 150_000;
-/** Files that often hold secrets and are not worth reviewing. Untracked ones never leave the workspace. */
-const PRIVATE = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/id_rsa*", "**/id_ed25519*"].map((glob) => `:(top,exclude,glob)${glob}`);
+/** Files that often hold secrets. Leave them out of both the review diff and the copy. */
+const PRIVATE = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/id_rsa*", "**/id_ed25519*"];
+const PUBLIC_PATHS = ["--", ":/", ...PRIVATE.map((glob) => `:(top,exclude,glob)${glob}`)];
+
+async function removePrivateFiles(top: string, env: NodeJS.ProcessEnv): Promise<void> {
+  await git(top, ["rm", "--cached", "-rf", "--ignore-unmatch", "--", ...PRIVATE.map((glob) => `:(top,glob)${glob}`)], env);
+}
 
 /** Why a workspace's changes cannot be read, in words for the chat. */
 export class ChangesError extends Error {}
@@ -61,7 +66,8 @@ export async function snapshot({ top, store, env }: Repository): Promise<string>
     const real = (await git(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"], env)).replace(/\n$/, "");
     await copyFile(real, index).catch(() => undefined);
     const own = { ...env, GIT_INDEX_FILE: index };
-    await git(top, ["add", "-A", "--", ":/", ...PRIVATE], own);
+    await removePrivateFiles(top, own);
+    await git(top, ["add", "-A", ...PUBLIC_PATHS], own);
     return (await git(top, ["write-tree"], own)).trim();
   } catch (error) {
     if (error instanceof ChangesError) throw error;
@@ -84,8 +90,8 @@ export interface Changes {
 export async function changesBetween({ top, env }: Repository, from: string, to: string): Promise<Changes> {
   const plain = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
   try {
-    const files = (await git(top, ["diff", ...plain, "--name-only", "-z", from, to], env)).split("\0").filter(Boolean);
-    const whole = files.length ? await git(top, ["diff", ...plain, from, to], env) : "";
+    const files = (await git(top, ["diff", ...plain, "--name-only", "-z", from, to, ...PUBLIC_PATHS], env)).split("\0").filter(Boolean);
+    const whole = files.length ? await git(top, ["diff", ...plain, from, to, ...PUBLIC_PATHS], env) : "";
     const parts = whole.split(/^(?=diff --git )/m).filter(Boolean);
     let diff = "";
     const left: string[] = [];
@@ -124,6 +130,7 @@ export async function copyTo({ top, store, env }: Repository, tree: string, dir:
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const own = { ...env, GIT_INDEX_FILE: index };
     await git(top, ["read-tree", tree], own);
+    await removePrivateFiles(top, own);
     await git(top, ["checkout-index", "--all", "--quiet", `--prefix=${dir}/`], own);
   } catch {
     throw new ChangesError("Git could not copy the workspace for the reviewer");

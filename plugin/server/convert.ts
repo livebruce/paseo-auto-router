@@ -184,7 +184,7 @@ export function isAntigravityThirdPartyLimit(error: string): boolean {
 
 /** Antigravity can end the turn successfully with this CLI warning as its last line. */
 export function antigravityQuotaWarning(text: string): string | undefined {
-  return /(?:^|\n)⚠\ufe0f?[ \t]*((?:\d+-hour|weekly) third-party usage limit reached\. Switch to Gemini models or wait for your limit to reset\.(?: Resets in [^\r\n]+)?)\s*$/i.exec(text)?.[1];
+  return /(?:^|\n)⚠\ufe0f?[ \t]*((?:(?:\d+-hour|weekly) third-party usage limit reached\. Switch to Gemini models or wait for your limit to reset\.|Individual quota reached\. Please upgrade your subscription to increase your limits\.)(?: Resets in [^\r\n]+)?)\s*$/i.exec(text)?.[1];
 }
 
 /**
