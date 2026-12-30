@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A new delegate waits while its provider is still loading.** Right after the daemon starts, providers have not reported their permission modes, so a Full access chat could start in the provider's default mode. Unless the chat is on Ask, Auto now waits for them for up to 30 s, and skips a model found unavailable after the wait. If the modes do not arrive, Full access and Plan skip that model and say why. A provider that has already loaded is treated as before.
+- **Auto is never its own delegate.** Auto does not route to itself, but another plugin could change a delegate's provider to Auto, and each one then made another. Such a delegate now fails to open, so switching an existing delegate with route metadata to Auto fails too.
 
 ## 1.3.1
 

@@ -61,6 +61,7 @@ import { classifierReady, classifierTiers, classify, warmClassifier, type Verdic
 import {
   AGENT_ID_ENV,
   controlsFrom,
+  DELEGATE_ENV,
   DELEGATE_METADATA_KEY,
   describeError,
   isQuotaExhaustion,
@@ -430,6 +431,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       function open(input: Input<"session.open">) {
+        // Each such delegate would make another, without end.
+        if (input.config.env?.[DELEGATE_ENV] === "1") throw new Error("Auto cannot be the delegate of an Auto chat. Pick a real model for this route.");
         // Paseo also opens sessions with no agent, such as to list a draft's composer controls.
         const agentId = input.config.env?.[AGENT_ID_ENV];
         const stored = PersistedSchema.safeParse(input.persistence?.data);

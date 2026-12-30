@@ -802,6 +802,18 @@ describe("automatic quota recovery", () => {
 });
 
 describe("Auto provider", () => {
+  it("tries the next candidate when a delegate will not open as Auto", async () => {
+    const t = await setup({
+      create: async (agent) => {
+        if (agent.config.provider === "codex/gpt") throw new Error("Auto cannot be the delegate of an Auto chat.");
+      },
+    });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+  });
+
   it("routes, relays the reply, and ends the turn with the delegate's usage and Auto's metrics", async () => {
     const t = await setup();
     await t.open();

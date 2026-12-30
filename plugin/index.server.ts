@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
-import { AGENT_ID_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./server/convert";
+import { AGENT_ID_ENV, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
 import { matchRoute, tryClassifier } from "./shared/rpc";
 import { matchTier, setPatternTester } from "./shared/routing";
@@ -45,7 +45,11 @@ export default function contribute(server: PluginServerContext) {
     }
     if (request.provider === AUTO_PROVIDER_ID) {
       api = context.paseo;
-      return { ...request, env: { ...request.env, [AGENT_ID_ENV]: request.agentId } };
+      // Another plugin can change a delegate's provider to Auto after Auto asked for a real one.
+      // Only this hook sets the flag, so a value the launch already carried is dropped.
+      const { [DELEGATE_ENV]: _carried, ...env } = request.env;
+      const delegated: Record<string, string> = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], null) ? { [DELEGATE_ENV]: "1" } : {};
+      return { ...request, env: { ...env, ...delegated, [AGENT_ID_ENV]: request.agentId } };
     }
     // An Auto delegate learns how to pick its subagents' models.
     if (request.purpose !== "interactive") return;
