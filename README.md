@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml/badge.svg)](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml)
 
-A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
+A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. It can spread new chats over the quotas of every provider you have, and have another maker's model build a plan or review the work. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
 
-Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the end-to-end suite on the newest Paseo beta, so a Paseo change that breaks Auto shows up there first.
+Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the CLI end-to-end suite on Paseo's latest and nightly releases, so a Paseo change that breaks Auto shows up there first.
 
 ![Auto router: every chat on the right model](plugin/media/01-hero.png)
 
@@ -47,10 +47,14 @@ The media come from a scratch daemon with real Claude Code and Codex logins and 
 ## Install
 
 ```sh
-paseo plugin install /absolute/path/to/paseo-auto-router/plugin
-# or, from a Git remote:
-paseo plugin install git:livebruce/paseo-auto-router:plugin
+paseo plugin add livebruce/auto-router
+# or the newest commit, from GitHub:
+paseo plugin add git:livebruce/paseo-auto-router:plugin
+# or a local checkout:
+paseo plugin add /absolute/path/to/paseo-auto-router/plugin
 ```
+
+The first installs from the [Paseo registry](https://paseo.sh/plugins/livebruce/auto-router), which reviews each version. `paseo plugin update auto-router` then moves only to a version the registry has approved, so a new release here can take a while to reach it.
 
 Auto works right away: until any tier has a model, it sends each new chat to the first ready provider and says so in the chat. Opening **Settings → Plugins → Auto router** changes nothing on its own; it offers **Use <provider>**, which puts that provider on the default tier.
 
@@ -60,6 +64,7 @@ Auto works right away: until any tier has a model, it sends each new chat to the
 2. In **Settings → Plugins → Auto router**, press **Use <provider>**, or open a tier and **Add models**. Put a fast model on Simple and your strongest on Complex.
 3. Type a message in **Try it** to see where it would go and why.
 4. In a chat, the first line of each new delegate says where it went. `/reroute` moves a chat.
+5. With several providers, let tiers [balance their quotas](#balancing-quotas). New setups do. A tier set to **In order** stays that way until you press **Balance quotas** on Overview or change its **Pick**.
 
 The rest of this page is reference.
 
@@ -71,13 +76,13 @@ Settings save as you change them. Dropdowns, switches, ticks and reordering save
 
 | Setting | Meaning |
 | --- | --- |
-| Tiers | Up to 5, checked top to bottom on Overview (left to right in the tabs); reorder with ↑/↓ there or **Move left / right** on a tier's tab. A tier matches when one of its keywords appears in the first message as a whole word or phrase, in any case. Chinese, Japanese, Korean and Thai keywords match anywhere in a sentence, since those words are not set apart by spaces. An optional regular expression (under **Pattern**) is checked after the keywords. Both read the typed text only: fenced code blocks and `inline code` are ignored, so a pasted log does not pick the tier. The first match wins. A pattern runs on the daemon with a 50 ms limit per message; one that takes longer counts as no match, and the route note says so. |
+| Tiers | Up to 5, checked top to bottom on Overview (left to right in the tabs); reorder with ↑/↓ there or **Move left / right** on a tier's tab. A tier matches when one of its keywords appears in the first message as a whole word or phrase, in any case. Chinese, Japanese, Korean and Thai keywords match anywhere in a sentence, since those words are not set apart by spaces. An optional regular expression (under **Pattern**) is checked after the keywords. Both read the typed text only: fenced code blocks and `inline code` are ignored, so a pasted log does not pick the tier. The first match wins, unless the classifier is a model: then it decides when several tiers match. A pattern runs on the daemon with a 50 ms limit per message; one that takes longer counts as no match, and the route note says so. |
 | Chats that match no keywords go to | The default tier. It catches everything else, so it has no keywords. |
 | Models in a tier | Up to 10. **Add models** opens a checklist grouped by provider: each provider's default model, then the models you ticked in Settings → Providers (or every current model when you ticked none). Tick several at once; new ones go to the end, unticking removes. Unavailable providers are greyed out with the reason; disabled ones are hidden unless the tier already uses them. Each model is one row: its position, name, provider and thinking level, its usage, an on/off switch, **Edit** and ↑/↓. **Edit** shows its Model, **Thinking** (when the model has levels), Can read images, usage limit and **Remove**. In a narrow window or on a phone, ↑/↓ are under **Edit** too. |
 | Pick | **Balance quotas** (default for new setups): a new chat goes to the quota with the most left per day until it resets. See [Balancing quotas](#balancing-quotas). **In order**: it goes to the first model that can start. Either way the rest are fallbacks. |
 | Can read images | When off, the model is skipped for messages with images. If no model in the tier can read images, the message fails before anything is sent, with guidance. |
 | Use this model | Turn a model off without removing it. A tier with no model turned on sends its chats to the default tier. |
-| Skip a model when its usage is above | The usage limit, 90% by default, with an optional per-model override. Auto reads the usage windows Paseo shows in Settings → Usage and skips a model whose quota is over the limit while another model in the tier has room. For Antigravity, Gemini and Claude/GPT models use separate quota windows. When every model is over, Auto uses the one with the most room and says so. Unknown usage never blocks a model. Balances are not counted. |
+| Skip a model when its usage is above | The usage limit, 90% by default, with an optional per-model override. Auto reads the usage windows Paseo shows in Settings → Usage and skips a model whose quota is over the limit while another model in the tier has room. For Antigravity, Gemini and Claude/GPT models use separate quota windows. When every model is over, Auto uses the one with the most room and says so. Unknown usage never blocks a model. Balances are not counted. Auto asks Paseo for usage at most every five minutes, or a minute after a quota ran out or when it has no reading, because some providers refuse logins that ask often. |
 | Classifier | **Keywords only** (the default) or **A model**. With a model, a first message that matches no keywords, or those of several tiers, is sorted into a tier by the provider and model you pick, which starts out as your first fast model (Haiku, a mini, Flash or Fast). Keywords of a single tier still decide at once. See [Classifier](#classifier). |
 | Description | Shown on a tier's tab when the classifier is a model. One or two lines, up to 300 characters, telling the classifier what belongs in the tier. Simple, Medium and Complex have defaults. |
 | Level of work | Shown on a tier's tab while **Route subagents by task** is on. Which subagent work the tier's Codex and Muse models are offered for: from the tier's name (the default), Simple, Medium or Complex. |
@@ -128,9 +133,11 @@ Auto keeps the selected model by default. The options under [Existing chats](#ex
 
 ## Existing chats
 
-These options are all off by default. **Suggest switching when over quota** asks before sending the next message if another candidate in the same tier has known room, unless the current model's limit resets within the hour. Keep using the current model, switch with a history summary, or cancel the message.
+These options are all off by default. A switch keeps the whole conversation between two Claude or two Codex models on Paseo 0.23 or later, and otherwise sends a history summary ([details](#how-it-behaves)).
 
-**Move to a harder tier when a message needs it** (Off, Ask first, or Switch automatically) lets the classifier check each longer message in a chat that is below the top tier. Tiers are ranked top to bottom, so the tiers above the chat's own are the harder ones. The classifier is strict: it names a harder tier only when the request clearly needs it, and any doubt, error or timeout (4 s) keeps the model. It sees the previous request too, so it can tell what "go ahead with that" means. A message never waits for a classifier helper to start: with none ready, the check is skipped and a helper starts for the next message. After three checks in a row that changed nothing, the next five messages are not checked, unless one matches a harder tier's keywords. Messages under 40 characters or 6 words (about 20 Chinese or Japanese characters), commands and chats already on the top tier skip the check. With **Ask first**, a declined tier is not suggested again for that chat. A move sends the new model a history summary. It needs **Classifier: A model**; `/reroute <tier>` always works.
+**Suggest switching when over quota** asks before sending the next message if another candidate in the same tier has known room, unless the current model's limit resets within the hour. Keep using the current model, switch, or cancel the message.
+
+**Move to a harder tier when a message needs it** (Off, Ask first, or Switch automatically) lets the classifier check each longer message in a chat that is below the top tier. Tiers are ranked top to bottom, so the tiers above the chat's own are the harder ones. The classifier is strict: it names a harder tier only when the request clearly needs it, and any doubt, error or timeout (4 s) keeps the model. It sees the previous request too, so it can tell what "go ahead with that" means. A message never waits for a classifier helper to start: with none ready, the check is skipped and a helper starts for the next message. After three checks in a row that changed nothing, the next five messages are not checked, unless one matches a harder tier's keywords. Messages under 40 characters or 6 words (about 20 Chinese or Japanese characters), commands and chats already on the top tier skip the check. With **Ask first**, a declined tier is not suggested again for that chat. It needs **Classifier: A model**; `/reroute <tier>` always works.
 
 **After planning** (Off, Ask on the plan, or Switch automatically) builds an approved plan on a model from a **Build tier**, such as a cheaper one. With **Builder: Same provider**, the default, empty tiers and models of other providers do not count, because the plan's own session goes on with the new model. Auto uses the first model of the plan's provider in that tier that is turned on, under its usage limit, and able to read the chat's images. Settings show which model that is for Claude and for Codex. With **Ask on the plan**, the plan's card gets one more button, such as **Implement on Sonnet**; the provider's own **Implement** keeps the model. If no model qualifies, the card is unchanged. If the change fails, the model that planned builds, and the chat says so. The chat stays on the build model afterwards; `/reroute` moves it. Needs Paseo 0.23 or later.
 
@@ -264,7 +271,7 @@ Scratch daemons ask no provider for usage (`test/e2e/no-provider-usage.mjs`). Pa
 
 Each run uses a new scratch directory and stops its own daemon. The UI test saves screenshots there.
 
-CI runs the typecheck, unit tests, and the CLI and UI suites on Paseo 0.19.0 and 0.23.2 for every push to `main` and pull request, and the CLI suite weekly on the latest and nightly Paseo. The live test stays manual because it needs logins.
+CI runs the typecheck, unit tests, and the CLI and UI suites on Paseo 0.19.0 and 0.23.2 for every push to `main` and pull request, and the CLI suite weekly on the latest and nightly Paseo. The live tests stay manual because they need logins.
 
 ## License
 
