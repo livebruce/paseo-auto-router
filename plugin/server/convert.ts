@@ -15,13 +15,22 @@ export const AGENT_ID_ENV = "AUTO_ROUTER_AGENT_ID";
 export const DELEGATE_METADATA_KEY = "auto-router.delegate";
 /** Set by the open hook when Paseo opens Auto for an agent that Auto made as a delegate. */
 export const DELEGATE_ENV = "AUTO_ROUTER_IS_DELEGATE";
+/** Labels naming where a delegate runs now. Metadata cannot change after creation; these can. */
+export const DELEGATE_MODEL_LABEL = "auto-router.model";
+export const DELEGATE_TIER_LABEL = "auto-router.tier";
 const DELEGATE_TITLE = /^Auto · (\S+)$/;
 
+/** The labels for a delegate moved to `target`. An empty tier says that it left the tiers. */
+export const routeLabels = (target: string, tierId: string | undefined): Record<string, string> =>
+  ({ [DELEGATE_MODEL_LABEL]: target, [DELEGATE_TIER_LABEL]: tierId ?? "" });
+
 /**
- * The route of an Auto delegate from its metadata, or from its `Auto · provider/model` title for
+ * The route of an Auto delegate: from its labels once it has changed model, else from its metadata, or from its `Auto · provider/model` title for
  * delegates made before v0.6. Null for any other agent.
  */
-export function delegateRoute(metadata: unknown, title: string | null): { target: string; tierId?: string } | null {
+export function delegateRoute(metadata: unknown, title: string | null, labels: Readonly<Record<string, string>> = {}): { target: string; tierId?: string } | null {
+  const moved = labels[DELEGATE_MODEL_LABEL];
+  if (moved) return { target: moved, ...(labels[DELEGATE_TIER_LABEL] ? { tierId: labels[DELEGATE_TIER_LABEL] } : {}) };
   if (metadata && typeof metadata === "object") {
     const { target, tierId } = metadata as Record<string, unknown>;
     if (typeof target === "string" && target) return { target, ...(typeof tierId === "string" && tierId ? { tierId } : {}) };

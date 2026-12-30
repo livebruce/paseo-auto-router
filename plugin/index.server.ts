@@ -5,7 +5,7 @@ import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRou
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
 import { summarize } from "./shared/activity";
 import { clearActivity, matchRoute, readActivity, tryClassifier } from "./shared/rpc";
-import { matchTier, setPatternTester, undecidedFallback } from "./shared/routing";
+import { KEEPS_CONVERSATION, matchTier, setPatternTester, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
 import { createRouteLog } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
@@ -55,7 +55,7 @@ export default function contribute(server: PluginServerContext) {
     }
     // An Auto delegate learns how to pick its subagents' models.
     if (request.purpose !== "interactive") return;
-    const route = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], request.title);
+    const route = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], request.title, request.labels);
     if (!route) return;
     const state = await settings.read().catch(() => null);
     if (!state || state.status === "invalid") return;
@@ -86,6 +86,8 @@ export default function contribute(server: PluginServerContext) {
   server.registerProvider(
     createAutoProvider({
       record: log.record,
+      // The end-to-end tests name their fixture providers here.
+      keepsConversation: new Set([...KEEPS_CONVERSATION, ...(process.env.AUTO_ROUTER_KEEPS_CONVERSATION?.split(",") ?? [])]),
       host() {
         if (!api) throw new Error("Auto has not opened a Paseo agent yet");
         return api;

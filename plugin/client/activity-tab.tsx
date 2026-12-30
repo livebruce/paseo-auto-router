@@ -165,6 +165,14 @@ function Figures({ data, theme }: { data: Activity; theme: Theme }) {
         </SettingsCard>
       </SettingsSection>
 
+      {data.builds > 0 ? (
+        <SettingsSection title="After planning">
+          <SettingsCard>
+            <SettingsRow label="Plans built on the build tier" hint={String(data.builds)} testID="auto-router-activity-builds" />
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title="Classifier">
         <SettingsCard>
           {classifier.on || classifier.answered + classifier.failed + classifier.skipped > 0 ? (

@@ -323,6 +323,25 @@ export function planTier(values: RoutingValues, tier: Tier, reason: string, opti
   return rank(values, tier, enabledEntries(tier).map((entry) => ({ entry, tier })), options, reason);
 }
 
+/** The tier that builds approved plans: the chosen one, or the default tier. */
+export function buildTier(values: RoutingValues): Tier {
+  return findTier(values, values.buildTierId) ?? defaultTier(values);
+}
+
+/**
+ * The first model in the build tier that can take over a plan from `provider`: the plan's session
+ * goes on with it, so another provider cannot. Undefined when there is none.
+ */
+export function planBuild(values: RoutingValues, provider: string, options: PlanOptions): Candidate | undefined {
+  const tier = buildTier(values);
+  return planTier(values, tier, "plan approved", options).candidates.find(
+    (candidate) => candidate.tierId === tier.id && candidate.provider === provider && candidate.quota?.level !== "over",
+  );
+}
+
+/** Providers whose sessions can change model and keep the conversation. Each was tested live. */
+export const KEEPS_CONVERSATION: ReadonlySet<string> = new Set(["claude", "codex"]);
+
 export interface CurrentRoute {
   target: string;
   tierId?: string;

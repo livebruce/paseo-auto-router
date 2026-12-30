@@ -161,6 +161,14 @@ describe("Activity from the log", () => {
     expect((await activity("", undefined, RoutingValuesSchema.parse({ ...values, classifier: { mode: "keywords" } }))).classifier.on).toBe(false);
   });
 
+  it("counts a build move on its own, as neither a choice nor a correction", async () => {
+    const log = lines({ at: before(1), type: "route", cause: "build", fromTier: "Complex", fromTierId: "complex", tier: "Medium", tierId: "medium", to: "claude/sonnet", kept: true });
+    const seen = await activity(log);
+    expect(seen.builds).toBe(1);
+    expect(seen.tiers.every((tier) => tier.chosen + tier.up + tier.down + tier.grew === 0)).toBe(true);
+    expect(seen.corrections).toEqual([]);
+  });
+
   it("clears both files, after writes already asked for and before later ones", async () => {
     const path = file();
     const log = createRouteLog(path, 500);

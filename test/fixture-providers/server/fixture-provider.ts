@@ -78,12 +78,15 @@ interface Active {
  * `[ignore-stop]` acknowledges Stop but works on for 6 s, then adds a line to `fixture-worked.log`.
  * `[fail-now]` fails the turn at once, `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
  * `[two-messages]` answers with two assistant messages, `[many-tools]` runs 450 tool calls first. `fixture-broken` never opens. The reasoning
- * row names the thinking level the session opened with. It offers a `/tidy` command, takes a
+ * row names the thinking level the session runs with, and the model when it is not the default one.
+ * `[ask-plan]` asks to approve a plan: fixture-planner within the turn, as Claude Code does, and fixture-builder
+ * at the end of it, as Codex does, which then builds in a turn it starts itself. fixture-builder takes any model
+ * without a word, as Codex does; the planner refuses an unknown one. It offers a `/tidy` command, takes a
  * message mid-turn as a steer, and reports usage and a metric when a turn completes.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
   const profile = profileOf(id);
-  const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }];
+  const MODELS = [{ id: "fixture", label: "Fixture", isDefault: true, thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }, { id: "fixture-lite", label: "Fixture Lite", thinkingOptions: profile.thinking, defaultThinkingOptionId: "low" }];
   return {
     id,
     label: `${id} (test)`,
@@ -98,7 +101,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "session.configure",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; own: string; thinking: string; mode: string; options: Options; active?: Active }>();
+      const sessions = new Map<string, { key: string; own: string; model: string; thinking: string; mode: string; options: Options; active?: Active; plan?: { respond: NonNullable<Active["respond"]>; dismiss(): void } }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -130,7 +133,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         }
         // The chat's own setup, as this session received it.
         const own = input.config.systemPrompt ? `${input.config.systemPrompt} with servers ${Object.keys(input.config.mcpServers).sort().join(", ")}` : "";
-        const session = { key, own, thinking, mode, options: { ...profile.options, ...given } };
+        const session = { key, own, model: input.config.model ?? "fixture", thinking, mode, options: { ...profile.options, ...given } };
         sessions.set(input.sessionId, session);
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
         publishConfig(input.sessionId, session);
@@ -140,12 +143,12 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
       }
 
-      function publishConfig(sessionId: string, session: { thinking: string; mode: string; options: Options }) {
+      function publishConfig(sessionId: string, session: { model: string; thinking: string; mode: string; options: Options }) {
         emit({
           type: "session.config",
           sessionId,
           config: {
-            model: "fixture",
+            model: session.model,
             models: MODELS,
             modes: profile.modes,
             mode: session.mode,
@@ -165,6 +168,8 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         if (changes.mode && !profile.modes.some((item) => item.id === changes.mode)) return fail(`${id} has no mode ${changes.mode}`);
         const problem = checkOptions(id, profile.options, (changes.providerOptions ?? {}) as Options);
         if (problem) return fail(problem);
+        if (changes.model && id !== "fixture-builder" && !MODELS.some((item) => item.id === changes.model)) return fail(`${id} has no model ${changes.model}`);
+        if (changes.model !== undefined) session.model = changes.model ?? "fixture";
         if (changes.mode !== undefined) session.mode = changes.mode ?? profile.defaultMode;
         if (changes.thinkingOption !== undefined) session.thinking = changes.thinkingOption ?? "low";
         session.options = { ...session.options, ...(changes.providerOptions ?? {}) };
@@ -244,6 +249,11 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         }
         const active: Active = { id: message.clientMessageId, timers: [] };
         session.active = active;
+        if (session.plan) {
+          const plan = session.plan;
+          session.plan = undefined;
+          plan.dismiss();
+        }
         item(sessionId, { id: `user:${active.id}`, type: "user_message", text, clientMessageId: active.id });
         emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
         emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
@@ -253,6 +263,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         const later = (ms: number, step: () => void) => active.timers.push(setTimeout(step, ms));
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
         item(sessionId, { id: `config:${active.id}`, type: "reasoning", text: `Running in ${session.mode} mode with options ${JSON.stringify(session.options)}.` });
+        if (session.model !== "fixture") item(sessionId, { id: `model:${active.id}`, type: "reasoning", text: `Running on ${session.model}.` });
         item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "shell", command: "ls fixtures" } });
         if (session.own) item(sessionId, { id: `own:${active.id}`, type: "reasoning", text: `Own setup: ${session.own}.` });
         const envelope = raw.match(summary)?.[0];
@@ -281,7 +292,41 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             finish(sessionId, active, error ? "failed" : "completed", error);
           });
         };
-        if (text.includes("[approve]")) {
+        if (text.includes("[ask-plan]")) {
+          const permissionId = `plan:${active.id}`;
+          const own = id === "fixture-builder";
+          const card = (status: "running" | "completed") =>
+            item(sessionId, { id: `plan:${active.id}`, type: "tool_call", callId: `plan-${active.id}`, name: "plan_approval", status, error: null, detail: { type: "plain_text", text: "The plan" } });
+          card("running");
+          emit({
+            type: "session.permission", sessionId,
+            request: { id: permissionId, name: own ? "CodexPlanApproval" : "ExitPlanMode", kind: "plan", title: "Plan", input: { plan: "1. Build it" },
+              actions: [{ id: own ? "dismiss" : "reject", label: own ? "Dismiss" : "Reject", behavior: "deny", variant: "danger" }, { id: "implement", label: "Implement", behavior: "allow", variant: "primary" }] },
+          });
+          const build = (turn: Active) =>
+            turn.timers.push(setTimeout(() => {
+              item(sessionId, { id: `built:${turn.id}`, type: "assistant_message", text: `${id} ${session.key} built the plan on ${session.model}` });
+              finish(sessionId, turn, "completed");
+            }, 300));
+          const respond = (input: Input<"session.permission">) => {
+            if (input.permissionId !== permissionId) return;
+            const { behavior, selectedActionId } = input.response;
+            if (behavior === "allow" && selectedActionId !== "implement") throw new Error(`Unknown action ${selectedActionId}`);
+            card("completed");
+            emit({ type: "session.permission_resolved", sessionId, permissionId });
+            if (!own) return behavior === "allow" ? build(active) : finish(sessionId, active, "completed");
+            session.plan = undefined;
+            if (behavior !== "allow") return;
+            const turn: Active = { id: `build-${active.id}`, timers: [] };
+            session.active = turn;
+            emit({ type: "session.turn", sessionId, turnId: turn.id, state: "started" });
+            build(turn);
+          };
+          if (own) {
+            session.plan = { respond, dismiss: () => { card("completed"); emit({ type: "session.permission_resolved", sessionId, permissionId }); } };
+            finish(sessionId, active, "completed");
+          } else active.respond = respond;
+        } else if (text.includes("[approve]")) {
           const permissionId = `permission:${active.id}`;
           emit({ type: "session.permission", sessionId, request: { id: permissionId, name: "fixture_action", kind: "tool", title: "Allow the fixture to finish?" } });
           active.respond = (response) => {
@@ -315,7 +360,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           case "session.prompt":
             return prompt(input);
           case "session.permission":
-            return sessions.get(input.sessionId)?.active?.respond?.(input);
+            return (sessions.get(input.sessionId)?.plan?.respond ?? sessions.get(input.sessionId)?.active?.respond)?.(input);
           case "session.configure":
             return configure(input);
           case "session.interrupt": {

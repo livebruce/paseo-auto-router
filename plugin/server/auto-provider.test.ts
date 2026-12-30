@@ -28,6 +28,14 @@ class FakeAgent {
   modern = false;
   cancels = 0;
   cancelError?: Error;
+  /** Changes made with `applyConfig`, and what `update` set. */
+  configs: Array<Record<string, any>> = [];
+  /** Rejects this many changes, after the model has changed, as Claude does for a bad thinking level. */
+  configFails = 0;
+  configGate?: Promise<void>;
+  answerError?: Error;
+  labels: Record<string, string> = {};
+  title = "";
   deleteError?: Error;
   /** Prompts given to `run`, for the classifier helper. */
   asked: string[] = [];
@@ -65,6 +73,24 @@ class FakeAgent {
               if (agent.deleteError) throw agent.deleteError;
               agent.deleted = true;
             },
+            async applyConfig(patch: Record<string, any>) {
+              agent.configs.push(patch);
+              if (agent.configGate) await agent.configGate;
+              const provider = String(agent.config.provider).split("/")[0];
+              if (patch.model) agent.config.provider = `${provider}/${patch.model}`;
+              if (agent.configFails > 0) {
+                agent.configFails--;
+                throw new Error("Invalid thinking level");
+              }
+              if (patch.thinkingOptionId !== undefined) agent.config.thinkingOptionId = patch.thinkingOptionId;
+              if (patch.modeId) agent.config.modeId = patch.modeId;
+              Object.assign(agent.options, patch.options);
+              return { notice: null };
+            },
+            async update(patch: { title?: string; labels?: Record<string, string> }) {
+              agent.title = patch.title ?? agent.title;
+              Object.assign(agent.labels, patch.labels);
+            },
           }
         : {}),
       id: agent.id,
@@ -77,6 +103,7 @@ class FakeAgent {
             activeTurn: agent.activeTurn,
             lastError: agent.lastError,
             lastUsage: agent.lastUsage,
+            model: String(agent.config.provider ?? "").split("/")[1] ?? null,
             currentModeId: agent.config.modeId ?? null,
             thinkingOptionId: agent.config.thinkingOptionId ?? null,
             options: agent.options,
@@ -99,6 +126,7 @@ class FakeAgent {
         Object.assign(agent.options, patch);
       },
       async respondToPermission(answer: unknown) {
+        if (agent.answerError) throw agent.answerError;
         agent.answers.push(answer);
       },
       async commands() {
@@ -2037,5 +2065,345 @@ describe("what the log records", () => {
     await say(t, "/reroute complex");
     await until(() => t.created[0]!.archived);
     expect(t.created.map((agent) => agent.deleted)).toEqual([false, false]);
+  });
+});
+
+describe("moves that keep the conversation, and building a plan", () => {
+  const levels = [{ id: "low" }, { id: "medium" }, { id: "high" }];
+  const MODELS = PROVIDERS.map((provider) =>
+    provider.provider === "claude"
+      ? { ...provider, models: [{ id: "opus", isDefault: true, thinkingOptions: levels }, { id: "sonnet", label: "Sonnet", thinkingOptions: levels, contextWindowMaxTokens: 100_000 }, { id: "haiku", thinkingOptions: [] }] }
+      : provider.provider === "codex"
+        ? { ...provider, models: [{ id: "gpt", isDefault: true, thinkingOptions: levels }, { id: "mini", label: "Mini", thinkingOptions: levels }] }
+        : provider);
+  const base = {
+    tiers: [
+      { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus", thinking: "high" }] },
+      { id: "deep", name: "Deep", keywords: ["deep"], entries: [{ id: "g1", provider: "codex", model: "gpt" }] },
+      { id: "medium", name: "Medium", entries: [{ id: "m1", provider: "claude", model: "sonnet" }, { id: "m2", provider: "codex", model: "mini" }] },
+    ],
+    defaultTierId: "medium",
+  };
+  const valuesOf = (extra: object = {}) => RoutingValuesSchema.parse({ ...base, ...extra });
+  type Kit = Awaited<ReturnType<typeof setup>>;
+  const saved = (t: Kit) => t.persisted()!.persistence.data;
+
+  async function chat(first: string, extra: object = {}, modern = true) {
+    const t = await setup({ values: valuesOf(extra), snapshot: () => MODELS, modern });
+    await t.open();
+    await t.prompt("first", first);
+    await until(() => t.created[0]?.sent.length === 1 && saved(t)?.binding);
+    const d = t.created[0]!;
+    d.emit({ type: "turn_started", turnId: "d-first" });
+    return { ...t, d };
+  }
+  async function idle(first: string, extra: object = {}, modern = true) {
+    const t = await chat(first, extra, modern);
+    t.d.emit({ type: "turn_completed", turnId: "d-first" });
+    return t;
+  }
+
+  it("changes the model in the chat's own session, with its permissions, and sends no summary", async () => {
+    const t = await idle("plan it");
+    await t.send({ type: "session.configure", requestId: "mode", sessionId: "s1", changes: { mode: "full-access" } });
+    await until(() => saved(t).controls?.mode === "full-access");
+    await t.command("move", "reroute", "medium go on");
+    await until(() => t.d.sent.length === 2 && saved(t).binding.target === "claude/sonnet");
+    expect(t.created).toHaveLength(1);
+    expect(t.d.archived).toBe(false);
+    expect(t.d.configs).toEqual([{ model: "sonnet", thinkingOptionId: "medium", modeId: "bypassPermissions" }]);
+    expect(t.d.sent[1]).toEqual({ text: "go on", options: { messageId: "move" } });
+    expect(saved(t).binding).toMatchObject({ delegateId: t.d.id, tierId: "medium", entryId: "m1", thinking: "medium" });
+    expect(saved(t).parked).toBeUndefined();
+    expect(t.notes().at(-1)).toContain("It has this chat's whole conversation.");
+    expect(t.recorded.filter((event) => event.type === "route").at(-1)).toMatchObject({ cause: "reroute", kept: true, returned: false, from: "claude/opus", to: "claude/sonnet", tierId: "medium" });
+    expect(t.d.title).toBe("Auto · claude/sonnet");
+    expect(delegateRoute(t.d.metadata[DELEGATE_METADATA_KEY], t.d.title, t.d.labels)).toEqual({ target: "claude/sonnet", tierId: "medium" });
+  });
+
+  it("removes the thinking level for a model that has none", async () => {
+    const t = await idle("plan it");
+    await t.command("move", "reroute", "claude/haiku");
+    await until(() => t.d.sent.length === 2);
+    expect(t.d.configs[0]).toMatchObject({ model: "haiku", thinkingOptionId: null });
+  });
+
+  it.each([
+    ["an older host", (_: FakeAgent) => {}, "medium", false],
+    ["another provider", (_: FakeAgent) => {}, "deep", true],
+    ["a conversation too long for the new model", (d: FakeAgent) => { d.lastUsage = { contextWindowUsedTokens: 90_000 }; }, "medium", true],
+    ["a delegate that is busy", (d: FakeAgent) => { d.activeTurn = { turnId: "other" }; }, "medium", true],
+    ["a model the provider does not list", (_: FakeAgent) => {}, "claude/nope", true],
+    ["the same model again", (_: FakeAgent) => {}, "claude/opus", true],
+  ])("starts a new session with a summary for %s", async (_name, arrange, to, modern) => {
+    const t = await idle("plan it", {}, modern);
+    if (to === "claude/opus") t.d.config.thinkingOptionId = "medium";
+    arrange(t.d);
+    await t.command("move", "reroute", to);
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.d.configs).toEqual([]);
+    expect(t.created[1]!.sent[0]!.options.attachments).toEqual([expect.objectContaining({ title: "Auto handoff" })]);
+    expect(t.notes().at(-1)).toContain("It has a summary of this chat, not the whole conversation.");
+  });
+
+  it("does not hand images to a model that cannot read them", async () => {
+    const t = await idle("plan it", { tiers: base.tiers.map((tier) => (tier.id === "medium" ? { ...tier, entries: [{ ...tier.entries[0], readsImages: false }] } : tier)) });
+    await t.prompt("pic", "", { input: { type: "message", content: [{ type: "text", text: "look" }, { type: "image", data: "aa", mimeType: "image/png" }] } });
+    await until(() => t.d.sent.length === 2);
+    t.d.emit({ type: "turn_started", turnId: "pic" });
+    t.d.emit({ type: "turn_completed", turnId: "pic" });
+    await t.command("move", "reroute", "medium");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.d.configs).toEqual([]);
+  });
+
+  it("puts the old model back after a half-applied change, then moves with a summary", async () => {
+    const t = await idle("plan it");
+    t.d.configFails = 1;
+    await t.command("move", "reroute", "medium");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.d.config).toMatchObject({ provider: "claude/opus", thinkingOptionId: "high" });
+    expect(t.notes().at(-1)).toMatch(/could not change model \(Invalid thinking level\).*summary of this chat/);
+  });
+
+  it("stays on its model when an automatic move is refused", async () => {
+    const t = await setup({
+      values: valuesOf({ escalate: "auto", classifier: { mode: "model", provider: "claude", model: "opus" } }),
+      snapshot: () => MODELS, modern: true, classifierReply: '{"escalate":true,"tier":"Complex","why":"hard"}',
+    });
+    const d = new FakeAgent("d0", { provider: "claude/sonnet", modeId: "default", thinkingOptionId: "medium" });
+    d.modern = true;
+    d.configFails = 1;
+    t.agents.set(d.id, d);
+    await t.open({ key: "k", binding: { target: "claude/sonnet", reason: "r", delegateId: d.id, tierId: "medium", entryId: "m1", thinking: "medium" }, controls: { mode: "ask", thinking: "auto", speed: "default" } });
+    await new Promise((done) => setTimeout(done, 20));
+    const text = "Please redesign the storage layer so that it works across nodes";
+    await t.prompt("hard", text);
+    await until(() => d.sent.length === 1);
+    expect(t.created).toEqual([]);
+    expect(d.config).toMatchObject({ provider: "claude/sonnet", thinkingOptionId: "medium" });
+    expect(t.notes().join("\n")).toContain("this message stays on claude/sonnet");
+    d.emit({ type: "turn_started", turnId: "a" });
+    d.emit({ type: "turn_completed", turnId: "a" });
+    // The next one is accepted and keeps the session.
+    await t.prompt("hard2", text);
+    await until(() => d.sent.length === 2);
+    expect(d.config.provider).toBe("claude/opus");
+    expect(t.recorded.at(-1)).toMatchObject({ cause: "harder-tier", kept: true, chosenBy: "auto" });
+  });
+
+  it("puts the model back when the user stops during the change", async () => {
+    const t = await idle("plan it");
+    const held = gate();
+    t.d.configGate = held.promise;
+    await t.command("move", "reroute", "medium");
+    await until(() => t.d.configs.length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    held.release();
+    await until(() => t.d.configs.length === 2);
+    await new Promise((done) => setTimeout(done, 5));
+    expect(t.d.config).toMatchObject({ provider: "claude/opus", thinkingOptionId: "high" });
+    expect(t.d.archived).toBe(false);
+    expect(t.d.sent).toHaveLength(1);
+    expect(saved(t).binding.target).toBe("claude/opus");
+  });
+
+  it("changes thinking in the running session", async () => {
+    const t = await idle("plan it");
+    await t.send({ type: "session.configure", requestId: "think", sessionId: "s1", changes: { thinkingOption: "low" } });
+    await until(() => saved(t).binding.thinking === "low");
+    expect(t.d.configs).toEqual([{ model: "opus", thinkingOptionId: "low" }]);
+    expect(saved(t).thinkingRestart).toBeUndefined();
+    expect(t.notes().at(-1)).toMatch(/uses it from your next message and keeps the whole conversation/);
+    await t.prompt("next", "go on");
+    await until(() => t.d.sent.length === 2);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("falls back to a restart when thinking cannot change", async () => {
+    const t = await idle("plan it");
+    t.d.configFails = 1;
+    await t.send({ type: "session.configure", requestId: "think", sessionId: "s1", changes: { thinkingOption: "low" } });
+    await until(() => saved(t).thinkingRestart === true);
+    expect(t.notes().at(-1)).toContain("starts a new claude/opus chat");
+  });
+
+  const CLAUDE_PLAN = { id: "p1", name: "ExitPlanMode", kind: "plan", title: "Plan", actions: [{ id: "reject", label: "Reject", behavior: "deny" }, { id: "implement", label: "Implement", behavior: "allow" }] };
+  const CODEX_PLAN = { ...CLAUDE_PLAN, name: "CodexPlanApproval", actions: [{ id: "dismiss", label: "Dismiss", behavior: "deny" }, { id: "implement", label: "Implement", behavior: "allow" }] };
+  const card = (t: Kit) => t.events.filter((event) => event.type === "session.permission").at(-1) as { request: { actions: Array<{ id: string; label: string }> } } | undefined;
+  const resolved = (t: Kit) => t.events.filter((event) => event.type === "session.permission_resolved").length;
+  const answer = (t: Kit, id: string, behavior = "allow") =>
+    t.send({ type: "session.permission", sessionId: "s1", permissionId: "p1", response: { behavior, selectedActionId: id } });
+  /** Codex's order: the row, the question and the end of the turn, all at once. */
+  function planEnds(d: FakeAgent) {
+    d.emit({ type: "timeline", turnId: "d-first", item: { type: "tool_call", callId: "plan", name: "plan_approval", status: "running", error: null, detail: { type: "plain_text", text: "plan" } } });
+    d.emit({ type: "permission_requested", request: CODEX_PLAN });
+    d.emit({ type: "turn_completed", turnId: "d-first" });
+  }
+  const started = (t: Kit) => t.events.filter((event) => event.type === "session.turn" && event.state === "started").at(-1) as { turnId: string };
+  const status = (t: Kit) => {
+    const rows = t.events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "tool_call" ? [event.item] : []));
+    return { ids: new Set(rows.map((item) => item.id)).size, last: rows.at(-1)?.status };
+  };
+
+  it.each([true, false])("keeps a Codex plan answerable after its turn, and shows the turn that builds it (new host: %s)", async (modern) => {
+    const t = await chat("deep work", {}, modern);
+    planEnds(t.d);
+    expect(t.turnState("first")).toEqual(["started", "completed"]);
+    expect(resolved(t)).toBe(0);
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1);
+    expect(t.d.answers).toEqual([{ requestId: "p1", response: { behavior: "allow", selectedActionId: "implement" } }]);
+    const build = started(t).turnId;
+    expect(build).not.toBe("first");
+    t.d.emit({ type: "timeline", turnId: "d-first", item: { type: "tool_call", callId: "plan", name: "plan_approval", status: "completed", error: null, detail: { type: "plain_text", text: "plan" } } });
+    expect(status(t)).toEqual({ ids: 1, last: "completed" });
+    t.d.emit({ type: "permission_resolved", requestId: "p1", resolution: { behavior: "allow" } });
+    t.d.emit({ type: "turn_started", turnId: "d-build" });
+    t.d.emit({ type: "timeline", turnId: "d-build", item: { type: "assistant_message", text: "Built" } });
+    t.d.emit({ type: "turn_completed", turnId: "d-build" });
+    expect(t.turnState(build)).toEqual(["started", "completed"]);
+    expect(t.events.some((event) => event.type === "timeline.item" && event.item.type === "assistant_message" && event.item.text === "Built")).toBe(true);
+    expect(t.d.listeners.size).toBe(0);
+    await t.prompt("next", "thanks");
+    await until(() => t.d.sent.length === 2);
+  });
+
+  it("stops a build, also before its turn has begun", async () => {
+    const t = await chat("deep work");
+    planEnds(t.d);
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => t.turnState(started(t).turnId).includes("canceled"));
+    expect(t.d.cancels).toBe(1);
+  });
+
+  it("follows a plan approved or dismissed in the delegate's own chat", async () => {
+    const t = await chat("deep work");
+    planEnds(t.d);
+    t.d.emit({ type: "permission_resolved", requestId: "p1", resolution: { behavior: "allow" } });
+    expect(started(t).turnId).not.toBe("first");
+    t.d.emit({ type: "turn_started", turnId: "d-build" });
+    t.d.emit({ type: "permission_requested", request: CODEX_PLAN });
+    t.d.emit({ type: "turn_completed", turnId: "d-build" });
+    const turns = t.events.filter((event) => event.type === "session.turn").length;
+    t.d.emit({ type: "permission_resolved", requestId: "p1", resolution: { behavior: "deny" } });
+    expect(t.events.filter((event) => event.type === "session.turn")).toHaveLength(turns);
+    expect(t.d.listeners.size).toBe(0);
+  });
+
+  it("withdraws the plan when a message comes instead, and updates its one row", async () => {
+    const t = await chat("deep work");
+    planEnds(t.d);
+    await t.prompt("other", "never mind");
+    expect(resolved(t)).toBe(1);
+    expect(status(t)).toEqual({ ids: 1, last: "canceled" });
+    await until(() => t.d.sent.length === 2);
+    t.d.emit({ type: "timeline", turnId: "x", item: { type: "tool_call", callId: "plan", name: "plan_approval", status: "completed", error: null, detail: { type: "plain_text", text: "plan" } } });
+    expect(status(t)).toEqual({ ids: 1, last: "completed" });
+    await answer(t, "implement");
+    expect(t.d.answers).toEqual([]);
+    expect(t.notes().at(-1)).toContain("no longer pending");
+  });
+
+  it("offers the build tier's model on the card and builds on it in the same session", async () => {
+    const t = await chat("deep work", { afterPlan: "ask" });
+    planEnds(t.d);
+    await until(() => Boolean(card(t)) && t.turnState("first").includes("completed"));
+    expect(card(t)!.request.actions.map(({ id, label }) => [id, label])).toEqual([["dismiss", "Dismiss"], ["implement", "Implement"], ["auto-router-build", "Implement on Mini"]]);
+    await answer(t, "auto-router-build");
+    await until(() => t.recorded.some((event) => event.type === "route" && event.cause === "build"));
+    expect(t.d.configs).toEqual([{ model: "mini", thinkingOptionId: "medium" }]);
+    expect(t.d.answers).toEqual([{ requestId: "p1", response: { behavior: "allow", selectedActionId: "implement" } }]);
+    expect(saved(t)).toMatchObject({ binding: { target: "codex/mini", tierId: "medium", delegateId: t.d.id }, choice: { moved: true } });
+    expect(t.notes().at(-1)).toMatch(/^Auto → Medium · codex\/mini.* · plan approved\./);
+    const route = t.recorded.find((event) => event.type === "route" && event.cause === "build")!;
+    expect(route).toMatchObject({ kept: true, fromTier: "Deep", tier: "Medium", from: "codex/gpt", to: "codex/mini" });
+    expect(route).not.toHaveProperty("chosenBy");
+    t.d.emit({ type: "turn_started", turnId: "d-build" });
+    t.d.emit({ type: "turn_completed", turnId: "d-build" });
+    await until(() => t.recorded.filter((event) => event.type === "turn").length === 2);
+    expect(t.recorded.at(-1)).toMatchObject({ outcome: "completed", tierId: "medium" });
+    // The planning tier was no mistake, so the user's next move is not judged against it.
+    await t.command("back", "reroute", "complex");
+    await until(() => t.created.length === 2 && t.created[1]!.sent.length === 1);
+    expect(t.recorded.filter((event) => event.type === "route").at(-1)).not.toHaveProperty("move");
+  });
+
+  it("switches without asking when set to, in the middle of Claude's turn", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    t.d.activeTurn = { turnId: "d-first" };
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    expect(card(t)!.request.actions).toHaveLength(2);
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1 && t.recorded.length > 1);
+    expect(t.d.config.provider).toBe("claude/sonnet");
+    t.d.emit({ type: "turn_completed", turnId: "d-first" });
+    await until(() => t.recorded.some((event) => event.type === "turn"));
+    // The message went to the tier that planned.
+    expect(t.recorded.find((event) => event.type === "turn")).toMatchObject({ tierId: "complex", model: "claude/opus" });
+    expect(saved(t).binding.target).toBe("claude/sonnet");
+  });
+
+  it("leaves the model alone when a plan is rejected", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    await answer(t, "reject", "deny");
+    await until(() => t.d.answers.length === 1);
+    expect(t.d.configs).toEqual([]);
+  });
+
+  it("lets the planning model build when the change fails", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    t.d.configFails = 1;
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1);
+    expect(t.d.config).toMatchObject({ provider: "claude/opus", thinkingOptionId: "high" });
+    expect(saved(t).binding.target).toBe("claude/opus");
+    expect(t.notes().at(-1)).toContain("claude/opus builds this plan itself");
+  });
+
+  it("puts the model back when the approval cannot be passed on", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    t.d.answerError = new Error("gone");
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    await answer(t, "implement");
+    await until(() => t.notes().some((note) => note.includes("could not pass your answer")));
+    expect(t.d.config.provider).toBe("claude/opus");
+    expect(saved(t).binding.target).toBe("claude/opus");
+    expect(t.recorded.some((event) => event.type === "route" && event.cause === "build")).toBe(false);
+  });
+
+  it("approves nothing when stopped while the model changes", async () => {
+    const t = await chat("deep work", { afterPlan: "auto" });
+    planEnds(t.d);
+    const held = gate();
+    t.d.configGate = held.promise;
+    await answer(t, "implement");
+    await until(() => t.d.configs.length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    held.release();
+    await until(() => t.d.configs.length === 2);
+    await new Promise((done) => setTimeout(done, 5));
+    expect(t.d.answers).toEqual([]);
+    expect(t.d.config.provider).toBe("codex/gpt");
+    expect(saved(t).binding.target).toBe("codex/gpt");
+  });
+
+  it.each([
+    ["the build tier has no model of the provider", { buildTierId: "complex" }, true],
+    ["that model is over its limit", { usage: true }, true],
+    ["the host cannot change models", {}, false],
+  ])("shows the plain card when %s", async (_name, { usage: over, ...extra }: { usage?: boolean; buildTierId?: string }, modern) => {
+    const t = await setup({ values: valuesOf({ afterPlan: "ask", ...extra }), snapshot: () => MODELS, modern, ...(over ? { usage: [{ providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 99 }] }] } : {}) });
+    await t.open();
+    await t.prompt("first", "deep work");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "d-first" });
+    planEnds(t.created[0]!);
+    await until(() => Boolean(card(t)));
+    expect(card(t)!.request.actions).toHaveLength(2);
   });
 });

@@ -1,6 +1,7 @@
 /**
  * What newer Paseo hosts can do. Auto supports 0.19, whose SDK its types come from; `cancel` and
- * `delete` came in 0.23. The host is asked each time, so no version number is compared.
+ * `delete`, `applyConfig` and `update` came in 0.23. The host is asked each time, so no version
+ * number is compared.
  */
 import type { AgentHandle } from "./types";
 
@@ -9,7 +10,45 @@ type NewerHandle = AgentHandle & {
   cancel?(): Promise<void>;
   /** Removes the agent and its history for good. */
   delete?(): Promise<void>;
+  /** Changes a session's model and settings in place. */
+  applyConfig?(patch: ConfigPatch, options?: { expectedProvider?: string }): Promise<unknown>;
+  update?(patch: { title?: string; labels?: Record<string, string> }): Promise<unknown>;
 };
+
+/** Model and thinking are always named together: null means the provider's default. */
+export interface ConfigPatch {
+  model: string | null;
+  thinkingOptionId: string | null;
+  modeId?: string;
+  options?: Record<string, unknown>;
+}
+
+/** True when the host can change an open session's model. */
+export const canConfigure = (handle: AgentHandle) => typeof (handle as NewerHandle).applyConfig === "function";
+
+/**
+ * Changes a session's model and settings and keeps its conversation. Claude rejects an unknown
+ * thinking level after it has already changed the model, so after any error, or a host that ended up
+ * elsewhere, the earlier settings are put back. Throws when the change did not hold.
+ */
+export async function reconfigure(handle: AgentHandle, provider: string, next: ConfigPatch, before: ConfigPatch): Promise<void> {
+  const newer = handle as NewerHandle;
+  try {
+    await newer.applyConfig!(next, { expectedProvider: provider });
+    const agent = (await handle.refresh())?.agent;
+    if (!agent || (next.model && agent.model !== next.model) || (next.thinkingOptionId && agent.thinkingOptionId !== next.thinkingOptionId)) {
+      throw new Error("the change did not take effect");
+    }
+  } catch (error) {
+    await newer.applyConfig!(before, { expectedProvider: provider }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Renames an agent and updates its labels, as far as the host can. */
+export async function relabel(handle: AgentHandle, title: string, labels: Record<string, string>): Promise<void> {
+  await (handle as NewerHandle).update?.({ title, labels }).catch(() => undefined);
+}
 
 /** True when the host can delete agents. */
 export const canDelete = (handle: AgentHandle) => typeof (handle as NewerHandle).delete === "function";
