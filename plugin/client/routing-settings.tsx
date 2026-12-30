@@ -194,7 +194,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           })
         } />
       ) : tab === ACTIVITY_TAB ? (
-        <ActivityTab theme={theme} />
+        <ActivityTab theme={theme} revision={settings.revision} />
       ) : (
         <>
           {starter ? (

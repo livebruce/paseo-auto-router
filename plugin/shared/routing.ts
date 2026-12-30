@@ -72,7 +72,8 @@ function escape(text: string): string {
 const UNSPACED = "\\u0e00-\\u0e7f\\u1100-\\u11ff\\u3005-\\u3007\\u3040-\\u30ff\\u3130-\\u318f\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff66-\\uff9f\\u{20000}-\\u{3ffff}";
 const STARTS_UNSPACED = new RegExp(`^[${UNSPACED}]`, "u");
 const ENDS_UNSPACED = new RegExp(`[${UNSPACED}]$`, "u");
-const UNSPACED_LETTERS = new RegExp(`[${UNSPACED}]`, "gu");
+const THAI_LETTERS = /[\u0e00-\u0e7f]/g;
+const UNSPACED_LETTERS = new RegExp(`(?![\\u0e00-\\u0e7f])[${UNSPACED}]`, "gu");
 
 /**
  * Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. Where words have no
@@ -90,15 +91,17 @@ export function matchesKeyword(text: string, keyword: string): boolean {
 
 /**
  * How much a message says, in English-like characters and words. A Chinese or Japanese letter says
- * about as much as two English ones, and about two of them make a word.
+ * about as much as two English ones, and about two of them make a word. Thai has an alphabet, so a
+ * letter counts once, and about five make a word.
  */
 export function messageSize(text: string): { chars: number; words: number } {
-  const unspaced = (part: string) => part.match(UNSPACED_LETTERS)?.length ?? 0;
+  const count = (part: string, letters: RegExp) => part.match(letters)?.length ?? 0;
+  const unspaced = (part: string) => count(part, UNSPACED_LETTERS);
   const trimmed = text.trim();
   const parts = trimmed ? trimmed.split(/\s+/) : [];
   return {
     chars: trimmed.length + unspaced(trimmed),
-    words: parts.reduce((sum, part) => sum + Math.max(1, Math.floor(unspaced(part) / 2)), 0),
+    words: parts.reduce((sum, part) => sum + Math.max(1, Math.floor(unspaced(part) / 2 + count(part, THAI_LETTERS) / 5)), 0),
   };
 }
 
@@ -293,11 +296,6 @@ function byHeadroom(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; ti
     start = end;
   }
   return out;
-}
-
-/** Routes the first message of a chat: picks a tier, then orders that tier's entries. */
-export function planRoute(values: RoutingValues, text: string, options: PlanOptions): RoutePlan {
-  return planMatched(values, matchTier(values, text), options);
 }
 
 /** Orders the entries of a tier already chosen by `matchTier`, here or on the daemon. */

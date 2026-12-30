@@ -1843,6 +1843,149 @@ describe("what the log records", () => {
     expect(t.recorded).toEqual([{ type: "turn", outcome: "stopped", chat: "auto-1" }]);
   });
 
+  it.each(["turn_failed", "turn_completed"])("records the tier of a %s that comes before the host confirms the message", async (type) => {
+    const held = gate();
+    const t = await setup({ values: TIERS, create: async (agent) => void (agent.sendGate = held.promise) });
+    await t.open();
+    await t.prompt("a", "hello");
+    await until(() => t.created[0]?.listeners.size === 1);
+    await settle();
+    t.created[0]!.emit({ type: "turn_started", turnId: "x" });
+    t.created[0]!.emit({ type, turnId: "x", ...(type === "turn_failed" ? { error: "login expired" } : {}) });
+    held.release();
+    await until(() => turns(t).length === 1);
+    expect(turns(t)).toMatchObject([{ outcome: type.slice(5), tier: "Medium", tierId: "medium", model: "codex/gpt", ms: expect.any(Number) }]);
+  });
+
+  it("counts a turn no model could start as its tier's failure, without a model or a time", async () => {
+    const t = await setup({ values: TIERS, create: async () => { throw new Error("cannot start"); } });
+    await t.open();
+    await t.prompt("a", "plan it");
+    await until(() => turns(t).length === 1);
+    expect(t.recorded).toEqual([{ type: "turn", outcome: "failed", tier: "Complex", tierId: "complex", chat: "auto-1" }]);
+  });
+
+  it("takes an accepted over-quota switch as nobody's choice and keeps judging Auto's", async () => {
+    const t = await setup({
+      values: RoutingValuesSchema.parse({ ...TIERS, askOnQuota: true }),
+      usage: [
+        { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 96 }] },
+        { providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] },
+      ],
+    });
+    t.agents.set("old", new FakeAgent("old", { provider: "codex/gpt" }));
+    await t.open({
+      key: "k", lastActivityAt: Date.now(), firstRequest: "a", lastRequest: "b",
+      binding: { target: "codex/gpt", reason: "no keywords matched", delegateId: "old", tierId: "medium", entryId: "m1" },
+      choice: { tierId: "medium", tier: "Medium", method: "default", messages: 7 },
+    });
+    await t.prompt("a", "keep going");
+    await until(() => t.events.some((event) => event.type === "session.permission"));
+    const question = t.events.find((event) => event.type === "session.permission") as { request: { id: string } };
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: question.request.id, response: { behavior: "allow", selectedActionId: "switch" } });
+    await until(() => routes(t).length === 1);
+    expect(routes(t)[0]).toMatchObject({ cause: "over-quota", fromTierId: "medium" });
+    expect(routes(t)[0]).not.toHaveProperty("chosenBy");
+    expect(routes(t)[0]).not.toHaveProperty("method");
+    expect(t.persisted()!.persistence.data.choice).toEqual({ tierId: "medium", tier: "Medium", method: "default", messages: 8 });
+  });
+
+  it.each([true, false])("stops a delegate that takes the message only after Stop (modern: %s)", async (modern) => {
+    const t = await chat("hello", { modern });
+    const delegate = holder(t);
+    const stops = () => (modern ? delegate.cancels : delegate.reloads);
+    // Its session is still opening, as after a daemon restart, so there is nothing to stop yet.
+    const opening = gate();
+    delegate.sendGate = opening.promise;
+    await t.prompt("a", "delete the old files");
+    await settle();
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => t.turnState("a").includes("canceled"));
+    expect(stops()).toBe(1);
+    await t.prompt("b", "next one");
+    await settle();
+    expect(delegate.sent).toHaveLength(1);
+    opening.release();
+    await until(() => delegate.sent.length === 3);
+    expect(stops()).toBe(2);
+    expect(t.turnState("b")).toEqual(["started"]);
+  });
+
+  it("stops a delegate that takes the message after its stream broke", async () => {
+    const t = await chat("hello", { modern: true });
+    const delegate = holder(t);
+    const opening = gate();
+    delegate.sendGate = opening.promise;
+    await t.prompt("a", "more");
+    await settle();
+    delegate.emit({ type: "error", error: "gone" });
+    await until(() => t.turnState("a").includes("failed"));
+    opening.release();
+    await until(() => delegate.cancels === 2);
+    expect(delegate.sent).toHaveLength(2);
+  });
+
+  it("does not stop a delegate again when it had the message before Stop", async () => {
+    const t = await chat("hello", { modern: true });
+    await t.prompt("a", "more");
+    await until(() => holder(t).sent.length === 2);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => t.turnState("a").includes("canceled"));
+    await settle();
+    expect(holder(t).cancels).toBe(1);
+  });
+
+  it("drops what a turn stopped before its first event sends during the next one", async () => {
+    const t = await chat("hello", { modern: true });
+    const delegate = holder(t);
+    await t.prompt("a", "more");
+    await until(() => delegate.sent.length === 2);
+    delegate.activeTurn = { turnId: "late" };
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => t.turnState("a").includes("canceled"));
+    delegate.activeTurn = null;
+    await t.prompt("b", "next one");
+    await until(() => delegate.sent.length === 3);
+    delegate.emit({ type: "turn_started", turnId: "late" });
+    delegate.emit({ type: "timeline", turnId: "late", item: { type: "assistant_message", text: "from the stopped turn" } });
+    delegate.emit({ type: "turn_canceled", turnId: "late" });
+    expect(t.turnState("b")).toEqual(["started"]);
+    expect(JSON.stringify(t.events)).not.toContain("from the stopped turn");
+    delegate.emit({ type: "turn_started", turnId: "b" });
+    delegate.emit({ type: "timeline", turnId: "b", item: { type: "assistant_message", text: "from this turn" } });
+    delegate.emit({ type: "turn_completed", turnId: "b" });
+    await until(() => t.turnState("b").includes("completed"));
+    expect(JSON.stringify(t.events)).toContain("from this turn");
+  });
+
+  it("counts and shows a mid-turn message the delegate confirms after the turn ended", async () => {
+    const t = await chat("hello");
+    const delegate = holder(t);
+    await t.prompt("a", "more");
+    await until(() => delegate.sent.length === 2);
+    delegate.emit({ type: "turn_started", turnId: "a" });
+    const held = gate();
+    delegate.sendGate = held.promise;
+    await t.prompt("mid", "also this", { delivery: "steer" });
+    await settle();
+    delegate.emit({ type: "turn_completed", turnId: "a" });
+    await until(() => t.turnState("a").includes("completed"));
+    held.release();
+    await until(() => t.persisted()!.persistence.data.choice.messages === 3);
+    expect(JSON.stringify(t.events)).toContain('"text":"also this"');
+  });
+
+  it("runs each tier's pattern once for a new chat", async () => {
+    let runs = 0;
+    setPatternTester(() => (runs++, false));
+    try {
+      await chat("hello");
+      expect(runs).toBe(TIERS.tiers.filter((tier) => tier.pattern).length);
+    } finally {
+      setPatternTester(null);
+    }
+  });
+
   it("counts a turn resumed after quota as one, and its move as nobody's choice", async () => {
     const t = await setup({ values: RoutingValuesSchema.parse({ ...TIERS, resumeOnQuota: true }), usage: [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }] });
     await t.open();

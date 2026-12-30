@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import {
   negotiateProviderCapabilities,
   type ProviderEvent,
@@ -65,13 +67,16 @@ function checkOptions(id: string, known: Options, patch: Options): string | null
 interface Active {
   id: string;
   timers: Array<ReturnType<typeof setTimeout>>;
+  ignoresStop?: boolean;
   respond?: (input: Input<"session.permission">) => void;
 }
 
 /**
  * A deterministic provider. Its reply names the provider and its session key, so a test can tell
  * which native session answered. Markers in the prompt choose behavior:
- * `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
+ * While `fixture-slow-open` is in the daemon's home, sessions take 3 s to open.
+ * `[ignore-stop]` acknowledges Stop but works on for 6 s, then adds a line to `fixture-worked.log`.
+ * `[fail-now]` fails the turn at once, `[approve]` waits for a permission, `[slow]` runs for 30 s, `[fail-after-send]` fails the turn,
  * `[two-messages]` answers with two assistant messages, `[many-tools]` runs 450 tool calls first. `fixture-broken` never opens. The reasoning
  * row names the thinking level the session opened with. It offers a `/tidy` command, takes a
  * message mid-turn as a steer, and reports usage and a metric when a turn completes.
@@ -243,6 +248,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         emit({ type: "session.prompt_result", sessionId, clientMessageId: active.id, result: { type: "turn", turnId: active.id } });
         emit({ type: "session.turn", sessionId, turnId: active.id, state: "started" });
 
+        if (text.includes("[fail-now]")) return finish(sessionId, active, "failed", "Fixture login expired");
         const reply = `${id} ${session.key} received ${images} image(s), attachments [${attachments.join(", ")}]: ${text}`;
         const later = (ms: number, step: () => void) => active.timers.push(setTimeout(step, ms));
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
@@ -285,7 +291,13 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             else finish(sessionId, active, "canceled");
           };
         } else {
-          later(text.includes("[slow]") ? 30_000 : 120, stream);
+          if (text.includes("[ignore-stop]")) {
+            active.ignoresStop = true;
+            later(6_000, () => {
+              appendFileSync(join(process.env.PASEO_HOME ?? "", "fixture-worked.log"), "worked\n");
+              stream();
+            });
+          } else later(text.includes("[slow]") ? 30_000 : 120, stream);
         }
       }
 
@@ -298,6 +310,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             emit({ type: "sessions", requestId: input.requestId, sessions: [] });
             return;
           case "session.open":
+            if (existsSync(join(process.env.PASEO_HOME ?? "", "fixture-slow-open"))) await new Promise((done) => setTimeout(done, 3_000));
             return open(input);
           case "session.prompt":
             return prompt(input);
@@ -307,7 +320,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             return configure(input);
           case "session.interrupt": {
             const active = sessions.get(input.sessionId)?.active;
-            if (active) finish(input.sessionId, active, "canceled");
+            if (active && !active.ignoresStop) finish(input.sessionId, active, "canceled");
             emit({ type: "request.completed", requestId: input.requestId });
             return;
           }

@@ -53,7 +53,7 @@ export type RouteEvent =
       type: "turn";
       chat?: string;
       outcome: "completed" | "failed" | "stopped";
-      /** The tier and model that had the message; absent when none did. */
+      /** The tier and model that had the message. A failed turn that no model could start has only the tier it was for; a stopped one, neither. */
       tier?: string;
       tierId?: string;
       model?: string;

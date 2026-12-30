@@ -132,6 +132,21 @@ describe("Activity from the log", () => {
     expect(result.tiers.map((item) => [item.name, item.removed, item.chosen])).toEqual([["Complex", false, 0], ["Medium", false, 1], ["Simple", false, 0], ["Older", true, 2]]);
   });
 
+  it("keeps a removed tier in one row, with entries from 1.3 and an older name in a move", async () => {
+    const old = { at: before(5), type: "route", cause: "first-message", tier: "Docs", to: "x/y", returned: false, skipped: 0 };
+    const leaves = { ...moved(1), move: { tier: "Docs", tierId: "gone", method: "keyword", messages: 1, direction: "up" } };
+    const result = await activity(lines(old, chosen(4, "gone", "Docs"), chosen(3, "gone", "Guides"), leaves));
+    expect(result.tiers.filter((item) => item.removed)).toMatchObject([{ key: "gone", name: "Guides", chosen: 3, up: 1 }]);
+    expect(result.corrections[0]).toMatchObject({ from: "Guides", to: "Complex" });
+    // One that was only renamed since is no removed tier.
+    const renamed = await activity(lines({ ...old, tier: "Easy" }, chosen(4, "s", "Easy")));
+    expect(renamed.tiers.map((item) => [item.name, item.chosen])).toEqual([["Complex", 0], ["Medium", 0], ["Simple", 2]]);
+  });
+
+  it("does not call a log empty when all of it is older than the period", async () => {
+    expect(await activity(lines(chosen(45)))).toMatchObject({ empty: false, since: null });
+  });
+
   it("counts turn ends, with the median time of the completed ones", async () => {
     const turn = (outcome: string, ms?: number) => ({ at: before(1), type: "turn", outcome, tier: "Simple", tierId: "s", ...(ms ? { ms } : {}) });
     const result = await activity(lines(turn("completed", 1_000), turn("completed", 90_000), turn("completed", 3_000), turn("failed", 500), turn("stopped", 9), turn("stopped"), { at: before(1), type: "turn", outcome: "stopped" }));

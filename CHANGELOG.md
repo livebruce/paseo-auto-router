@@ -4,9 +4,12 @@
 
 - **An Activity tab shows how well Auto chooses.** For the last 30 days it counts how often each tier was chosen and by what (a keyword, a pattern, the classifier or the default), failed and stopped turns, typical turn time, and the classifier's answers, failures and skipped checks. Moving a chat to another tier within 3 messages counts as a correction of Auto's choice, and the last 10 are listed with the keyword behind them. A later move to a harder tier counts as work that grew. **Clear** deletes the log.
 - **The routing log says more:** how a tier was chosen, how each turn ended and how long it took, and the tokens and cost the provider reported. It still holds no message text; a matched keyword is recorded as your settings spell it.
-- **Stop cancels the turn on Paseo 0.23 or later** and leaves the model's session open. It used to close and reopen it, and still does on older versions or if the cancel fails.
+- **Stop cancels the turn on Paseo 0.23 or later** and leaves the model's session open. It used to close and reopen it, and still does on older versions, or if the cancel fails or takes so long that the model may still be working.
 - **Classifier sessions are deleted after they answer on Paseo 0.23 or later.** At startup Auto also permanently deletes those that earlier versions could only archive. Chats that did your work are never deleted.
-- A late event from a stopped turn no longer ends the next one.
+- **Stop also stops a model whose session is still opening.** After a daemon restart, a message stopped while its delegate reopened was still delivered, and the model worked on it with the chat showing idle.
+- A late event or late output from a stopped turn no longer reaches the next one.
+- A short Thai message is no longer sent to the harder-tier check: 1.3.3 counted each Thai letter as two.
+- A message sent while the model works is shown in the chat even if the turn ends first.
 
 ## 1.3.3
 

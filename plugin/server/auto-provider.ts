@@ -49,7 +49,7 @@ import {
   planExplicit,
   planNext,
   planReroute,
-  planRoute,
+  planMatched,
   planTier,
   providerOf,
   routeNote,
@@ -59,6 +59,7 @@ import {
   type ChosenBy,
   type PlanOptions,
   type RoutePlan,
+  type TierChoice,
 } from "../shared/routing";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
@@ -185,17 +186,22 @@ interface Turn {
   delegate?: AgentHandle;
   binding?: Binding;
   tierName?: string;
+  /** The tier picked for the message, before any of its models had started. */
+  planned?: Tier;
   /** Subscribed and about to send: the delegate's events now belong to this turn. */
   dispatched: boolean;
   /** The delegate accepted the message. */
   sent: boolean;
-  /** When a model first accepted the message. */
+  /** When a model first had the message: it accepted it, or its first event for the turn came sooner. */
   sentAt?: number;
   usage?: ProviderUsage;
   sawStart: boolean;
+  /** Stopped, by the user or because nothing follows it any more: a delegate that takes the message later is stopped too. */
   canceled: boolean;
   /** Ended because Paseo closed the session, which says nothing about the turn. */
   closed?: boolean;
+  /** The last stop asked for, so that two never overlap: one may reload the session. */
+  stopping?: Promise<void>;
   /** The delegate's own ID for this turn, from its first `turn_started`. */
   delegateTurnId?: string;
   /** A turn the delegate was already running when this one began; its events are not this turn's. */
@@ -239,6 +245,8 @@ interface Session {
   warnedDisabled: boolean;
   /** The delegate's ID for the last turn that ended, so an event of it that comes late is dropped. */
   endedTurnId?: string;
+  /** The delegate's IDs for turns that were stopped. Nothing more of them is shown. */
+  stoppedTurnIds: Set<string>;
 }
 
 interface Note {
@@ -441,13 +449,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       async function recordTurn(session: Session, turn: Turn, outcome: "completed" | "failed" | "stopped") {
-        const { binding, sentAt, tierName, delegate } = turn;
+        const { binding, sentAt, tierName, delegate, planned } = turn;
         const event: RouteEvent = {
           type: "turn",
           outcome,
           ...(binding && sentAt !== undefined
             ? { ...(tierName && binding.tierId ? { tier: tierName, tierId: binding.tierId } : {}), model: binding.target, ms: Date.now() - sentAt }
-            : {}),
+            // None of the tier's models could take the message, which is that tier's failure.
+            : outcome === "failed" && planned ? { tier: planned.name, tierId: planned.id } : {}),
         };
         let { usage } = turn;
         // Codex, ACP agents and plugin providers report usage apart from the turn's end, and Paseo keeps
@@ -461,7 +470,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       function finish(session: Session, turn: Turn, state: "completed" | "canceled" | "failed", message?: string, metrics: ProviderMetric[] = []) {
         if (session.active !== turn) return;
         session.active = undefined;
-        if (turn.delegateTurnId) session.endedTurnId = turn.delegateTurnId;
+        if (turn.delegateTurnId) {
+          session.endedTurnId = turn.delegateTurnId;
+          if (state === "canceled") session.stoppedTurnIds.add(turn.delegateTurnId);
+        }
         turn.routeChoice?.resolve("cancel");
         turn.routeChoice = undefined;
         if (turn.sent && session.state.binding?.delegateId === turn.binding?.delegateId) {
@@ -510,6 +522,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           permissionOwners: new Map(),
           delegateCommands: [],
           warnedDisabled: false,
+          stoppedTurnIds: new Set(),
         };
         sessions.set(input.sessionId, session);
         emit({
@@ -891,7 +904,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         };
       }
 
-      function planFor(values: RoutingValues, work: Work, previous: Binding | undefined, options: PlanOptions, providers: ProviderMap | null, notes: Note[]): RoutePlan {
+      function planFor(values: RoutingValues, work: Work, previous: Binding | undefined, options: PlanOptions, providers: ProviderMap | null, notes: Note[], match: (text: string) => TierChoice): RoutePlan {
         if (work.reroute) {
           const request = parseReroute(work.reroute.args, values, new Set(providers?.keys() ?? []));
           work.reroute.instructions = request.instructions;
@@ -906,7 +919,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (request.target) return planExplicit(request.target, options);
           if (request.tier) return planReroute(values, request.tier, previous, options);
           if (previous) return planNext(values, previous, options);
-          return planRoute(values, request.instructions, options);
+          return planMatched(values, match(request.instructions), options);
         }
         // A replacement for a lost delegate stays in the chat's tier, or the default tier if that one was removed.
         if (previous?.tierId) {
@@ -914,7 +927,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (tier) return planTier(values, tier, "this chat's tier", options);
           if (values.tiers.length) return planTier(values, defaultTier(values), "this chat's tier was removed, so it uses the default tier", options);
         }
-        return planRoute(values, work.text, options);
+        return planMatched(values, match(work.text), options);
       }
 
       /** The chat's own model again, for a thinking change that the running model cannot take. */
@@ -1136,7 +1149,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.resumeOnQuota = values.resumeOnQuota && !work.command && !work.reroute;
         const previous = session.state.binding;
         const options: PlanOptions = { hasImages: work.images.length > 0, providers, usage: usageNow };
-        let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: RouteCause; byUser: boolean } | undefined;
+        let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: RouteCause; by?: "auto" | "user" } | undefined;
         /** The chat's current model, once its delegate is known to be there. */
         let previousModel: string | undefined;
         const modelNow = (binding: Binding, model: string | null | undefined) => (model ? `${providerOf(binding.target)}/${model}` : binding.target);
@@ -1215,7 +1228,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                     discard(started);
                     return null;
                   }
-                  approved = { plan: proposal.plan, started, handoff, cause: proposal.about, byUser: Boolean(esc && !esc.automatic) };
+                  approved = { plan: proposal.plan, started, handoff, cause: proposal.about,
+                    // A move away from a used-up limit says nothing about the tier, so nobody chose it.
+                    ...(proposal.about === "over-quota" ? {} : { by: esc && !esc.automatic ? "user" as const : "auto" as const }) };
                 }
               }
             }
@@ -1265,10 +1280,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           });
         }
 
-        let plan = approved?.plan ?? (restart && previous ? planRestart(values, previous, options) : planFor(values, work, previous, options, providers, notes));
+        // Set when the message's own words pick the tier. A tier's pattern can be slow, so it runs once.
+        let matched: TierChoice | undefined;
+        const match = (text: string) => (matched = matchTier(values, text));
+        let plan = approved?.plan ?? (restart && previous ? planRestart(values, previous, options) : planFor(values, work, previous, options, providers, notes, match));
+        let by: ChosenBy = matched?.by ?? { method: "default" };
         // The classifier judges only a new chat's first message, when keywords left its tier open.
-        const matched = matchTier(values, work.reroute ? work.reroute.instructions : work.text);
-        let by: ChosenBy = matched.by;
         if (
           !previous &&
           !work.reroute &&
@@ -1276,6 +1293,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           values.classifier.mode === "model" &&
           !isUnconfigured(values) &&
           work.text &&
+          matched &&
           isUndecided(matched)
         ) {
           const verdict = await classify({ api, values, providers, text: work.text, fallback: undecidedFallback(matched) });
@@ -1297,6 +1315,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             );
           }
         }
+        turn.planned = plan.tier;
         const started = approved?.started ?? await startDelegate(api, session, turn, plan, providers);
         if (!started) return null;
         const candidate: Candidate = started.candidate;
@@ -1313,8 +1332,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         // The instructions of a /reroute are known only now that it was read.
         if (work.reroute) countMessage();
         const chosen = chosenBy(session, values, binding, patch, previous, {
-          auto: approved ? !approved.byUser : !previous && !work.reroute?.names,
-          user: approved ? approved.byUser : work.reroute?.names === "tier",
+          auto: approved ? approved.by === "auto" : !previous && !work.reroute?.names,
+          user: approved ? approved.by === "user" : work.reroute?.names === "tier",
           by: approved ? { method: "classifier" } : by,
         });
         notes.push({ key: "route", level: "info", message: routeNote(plan, candidate, started.failed) });
@@ -1379,7 +1398,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       function onDelegateEvent(session: Session, turn: Turn, delegate: AgentHandle, relay: TimelineRelay, work: Work, event: DelegateEvent) {
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         turn.lastEventAt = Date.now();
-        const stale = (turnId: string | undefined) => turnId !== undefined && (turnId === turn.staleTurnId || turnId === session.endedTurnId);
+        const stopped = (turnId: string | undefined) => turnId !== undefined && session.stoppedTurnIds.has(turnId);
+        const stale = (turnId: string | undefined) => stopped(turnId) || (turnId !== undefined && (turnId === turn.staleTurnId || turnId === session.endedTurnId));
         // Terminal events name their turn. One from a turn the delegate ran before this one is not this turn's.
         const ours = (turnId: string | undefined) => {
           if (!turnId) return true;
@@ -1388,6 +1408,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         };
         switch (event.type) {
           case "timeline": {
+            // Late output of a turn that completed still belongs in the chat; that of a stopped one does not.
+            if (stopped(event.turnId)) return;
             const item = relay.accept(event.item);
             if (item) row(session, item, turn);
             return;
@@ -1395,6 +1417,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           case "turn_started":
             if (stale(event.turnId)) return;
             turn.sawStart = true;
+            turn.sentAt ??= Date.now();
             if (event.turnId && !turn.delegateTurnId) turn.delegateTurnId = event.turnId;
             return;
           case "permission_requested": {
@@ -1423,6 +1446,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             return;
           case "turn_failed":
             if (!ours(event.turnId)) return;
+            turn.sentAt ??= Date.now();
             fail(session, turn, work, event.error);
             return;
           case "subscription_restored":
@@ -1430,9 +1454,31 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             return;
           case "error":
             // The turn can no longer be followed, so the delegate is stopped rather than left running unseen.
-            void stopTurn(delegate).catch(() => undefined);
+            turn.canceled = true;
+            void stopDelegate(session, turn, delegate).catch(() => undefined);
             finish(session, turn, "failed", `Auto lost the delegate stream and stopped the delegate: ${event.error}`);
             return;
+        }
+      }
+
+      /**
+       * Stops the delegate's work on a turn, and notes the host's ID for that work: the turn can be
+       * stopped before its first event, and its late events must not reach the next one.
+       */
+      function stopDelegate(session: Session, turn: Turn, delegate: AgentHandle): Promise<void> {
+        const stop = () => stopNow(session, turn, delegate);
+        turn.stopping = turn.stopping ? turn.stopping.then(stop, stop) : stop();
+        return turn.stopping;
+      }
+
+      async function stopNow(session: Session, turn: Turn, delegate: AgentHandle) {
+        // Asked before the stop, since afterwards no turn is active.
+        const seen = delegate.refresh().catch(() => null);
+        try {
+          await stopTurn(delegate);
+        } finally {
+          const turnId = turn.delegateTurnId ?? (await seen)?.agent.activeTurn?.turnId;
+          if (turnId) session.stoppedTurnIds.add(turnId);
         }
       }
 
@@ -1649,6 +1695,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const old = resolved.previous?.delegateId;
             if (old && old !== delegate.id) void deps.host().agents.ref(old).archive().catch(() => undefined);
           }
+          // A delegate that was still opening its session had nothing to stop yet, and starts now. The
+          // next message waits here, so this never stops that one.
+          if (turn.canceled) await stopDelegate(session, turn, delegate).catch(() => undefined);
         } finally {
           if (resolved.created && !accepted) void delegate.archive().catch(() => undefined);
         }
@@ -1734,7 +1783,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             ...(work.images.length ? { images: work.images } : {}),
             ...(work.attachments.length ? { attachments: work.attachments } : {}),
           });
-          if (current(session, turn)) {
+          // The turn can end before this resolves; the delegate has the message all the same.
+          if (sessions.get(session.id) === session) {
             row(session, { id: `user:${message.clientMessageId}`, type: "user_message", text: work.text, clientMessageId: message.clientMessageId });
             const { choice } = session.state;
             session.state = {
@@ -1744,6 +1794,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             };
             persist(session);
           }
+          // Taken after Stop, it would start the delegate again with nobody following.
+          if (turn.canceled && !session.active) void stopDelegate(session, turn, delegate).catch(() => undefined);
           emit({ type: "session.prompt_result", sessionId: session.id, clientMessageId: message.clientMessageId, result: { type: "steer", turnId: turn.id } });
         } catch (error) {
           emit({
@@ -1853,7 +1905,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (session && turn) {
           turn.canceled = true;
           if (turn.dispatched && turn.delegate) {
-            await stopTurn(turn.delegate).catch((error: unknown) => {
+            await stopDelegate(session, turn, turn.delegate).catch((error: unknown) => {
               note(session, turn, "stop", "warning", `Auto could not stop the delegate: ${describeError(error)}`);
             });
           }
@@ -1951,7 +2003,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const turn = session?.active;
             if (session && turn) {
               turn.closed = true;
-              if (turn.dispatched && turn.delegate) void stopTurn(turn.delegate).catch(() => undefined);
+              turn.canceled = true;
+              if (turn.dispatched && turn.delegate) void stopDelegate(session, turn, turn.delegate).catch(() => undefined);
               finish(session, turn, "canceled", "Auto closed while the delegate was working");
             }
             sessions.delete(input.sessionId);

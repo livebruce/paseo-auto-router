@@ -30,13 +30,20 @@ const corrected = ({ up, down }: { up: number; down: number }) => `Corrected up 
 
 type Loaded = { data: Activity | null; error: string | null };
 
-export function ActivityTab({ theme }: { theme: Theme }) {
+/** A second press this soon is a double-click on Clear, not an answer to the question it brought up. */
+const CONFIRM_AFTER_MS = 800;
+
+/** `revision` is that of the saved settings: tier names and order come from them. */
+export function ActivityTab({ theme, revision }: { theme: Theme; revision: unknown }) {
   const read = useRpc(readActivity);
   const clear = useRpc(clearActivity);
   const [{ data, error }, setLoaded] = useState<Loaded>({ data: null, error: null });
   const [busy, setBusy] = useState(true);
   const [confirming, setConfirming] = useState(false);
+  const askedAt = useRef(0);
   const live = useRef(true);
+  /** The newest read; an older one that answers later is dropped. */
+  const latest = useRef(0);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -45,28 +52,33 @@ export function ActivityTab({ theme }: { theme: Theme }) {
   }, []);
 
   const load = useCallback(
-    async (first?: () => Promise<unknown>) => {
+    async (clearFirst = false) => {
+      const request = ++latest.current;
+      const now = () => live.current && latest.current === request;
       setBusy(true);
+      let doing = "clear";
       try {
-        await first?.();
+        if (clearFirst) await clear({});
+        doing = "read";
         const next = await read({});
-        if (live.current) setLoaded({ data: next, error: null });
+        if (now()) setLoaded({ data: next, error: null });
       } catch (failure) {
         // What was already shown stays, with the reason it is not newer.
-        if (live.current) setLoaded((current) => ({ ...current, error: failure instanceof Error ? failure.message : String(failure) }));
+        const reason = failure instanceof Error ? failure.message : String(failure);
+        if (now()) setLoaded((current) => ({ ...current, error: `Could not ${doing} the routing log: ${reason}` }));
       } finally {
-        if (live.current) setBusy(false);
+        if (now()) setBusy(false);
       }
     },
-    [read],
+    [read, clear],
   );
-  // Read once, when the tab opens; Refresh reads again.
-  const opened = useRef(false);
+  // Read when the tab opens and when the settings are saved, such as a tier just renamed; Refresh reads again.
+  const loadedFor = useRef<{ revision: unknown } | null>(null);
   useEffect(() => {
-    if (opened.current) return;
-    opened.current = true;
+    if (loadedFor.current && loadedFor.current.revision === revision) return;
+    loadedFor.current = { revision };
     void load();
-  }, [load]);
+  }, [load, revision]);
   useEffect(() => {
     if (!confirming) return;
     const done = setTimeout(() => setConfirming(false), 6000);
@@ -81,7 +93,7 @@ export function ActivityTab({ theme }: { theme: Theme }) {
           <SettingsAction
             label={data ? (data.empty ? "Nothing recorded yet" : period) : busy ? "Loading activity…" : "Activity is not available"}
             hint={data?.empty ? "Send a chat to Auto, then come back to see what it chose." : "Counted from the routing log on your daemon, which holds no message text."}
-            error={error ? `Could not read the routing log: ${error}` : null}
+            error={error}
             actionLabel="Refresh"
             disabled={busy}
             onPress={() => void load()}
@@ -99,8 +111,10 @@ export function ActivityTab({ theme }: { theme: Theme }) {
               actionLabel={confirming ? "Confirm clear" : "Clear"}
               disabled={busy}
               onPress={() => {
+                if (!confirming) askedAt.current = Date.now();
+                else if (Date.now() - askedAt.current < CONFIRM_AFTER_MS) return;
                 setConfirming(!confirming);
-                if (confirming) void load(() => clear({}));
+                if (confirming) void load(true);
               }}
               testID="auto-router-activity-clear"
             />

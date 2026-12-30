@@ -1,7 +1,7 @@
 // Usage: node test/e2e/ui.test.mjs /absolute/npm-prefix-with-@getpaseo/cli-and-playwright-core
 // Drives the daemon's bundled web UI in headless Chrome. Set PASEO_E2E_CHROME for another browser path.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createScratch, ROUTING } from "./harness.mjs";
@@ -306,15 +306,44 @@ try {
   }
   await page.screenshot({ path: join(scratch.root, "activity-phone.png"), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 950 });
+  // A tier renamed just before the tab opens has its new name, once saved, without a Refresh.
+  const rename = async (name) => {
+    await page.getByTestId("auto-router-tab-tier-2").click();
+    await (await field("auto-router-tier-2-name")).fill(name);
+    await page.getByTestId("auto-router-tab-activity").click();
+    await row("tier-2").getByText(name, { exact: true }).waitFor();
+  };
+  await rename("Hard work");
+  await rename("Planning");
   const logFile = join(scratch.home, "plugin-data/auto-router/routing.jsonl");
-  const press = (name) => row("clear").getByRole("button", { name, exact: true }).click();
-  await press("Clear");
-  await page.getByText("Clear all recorded activity?").waitFor();
-  assert(existsSync(logFile), "one press clears nothing");
-  await press("Confirm clear");
+  const button = (name) => row("clear").getByRole("button", { name, exact: true });
+  const clear = async () => {
+    // A double-click only asks; the answer counts once the question could be read.
+    await button("Clear").dblclick();
+    await page.getByText("Clear all recorded activity?").waitFor();
+    await new Promise((done) => setTimeout(done, 1_000));
+    assert(existsSync(logFile), "a double-click clears nothing");
+    await button("Confirm clear").click();
+  };
+  // A log that cannot be deleted says so, and what was shown stays.
+  renameSync(logFile, `${logFile}.kept`);
+  mkdirSync(logFile);
+  await clear();
+  await row("period").getByText(/^Could not clear the routing log: /).waitFor();
+  await row("tier-2").getByText(/Chosen 1/).waitFor();
+  rmSync(logFile, { recursive: true });
+  renameSync(`${logFile}.kept`, logFile);
+  await clear();
   await row("period").getByText("Nothing recorded yet").waitFor();
   assert(!existsSync(logFile), "the log is gone");
-  console.log("PASS UI: Activity was empty at first, then counted choices, a stopped turn and a correction with its keyword; Clear asked first and deleted the log");
+  // Entries older than the period are not shown, but can be cleared.
+  writeFileSync(logFile, `${JSON.stringify({ at: new Date(Date.now() - 45 * 86_400_000).toISOString(), type: "route", cause: "first-message", tier: "Planning", to: "a/b" })}\n`);
+  await row("period").getByRole("button", { name: "Refresh", exact: true }).click();
+  await row("period").getByText("The last 30 days").waitFor();
+  await clear();
+  await row("period").getByText("Nothing recorded yet").waitFor();
+  assert(!existsSync(logFile), "the old log is gone");
+  console.log("PASS UI: Activity was empty at first, then counted choices, a stopped turn and a correction with its keyword, and followed a rename; Clear asked first, ignored a double-click, said when it failed and deleted the log");
 
   await page.getByTestId("auto-router-tab-overview").click();
   await page.getByTestId("auto-router-advanced").getByRole("button").first().click();

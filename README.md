@@ -115,7 +115,7 @@ Older settings migrate on first read. v0.2 tiers get **Pick: In order**, so they
 - **Loading providers.** Right after Paseo starts, a new delegate waits for its provider to load, for up to 30 s, or 10 s for an Ask chat. After that, Full access and Plan skip the model, and other modes start it with its own defaults.
 - **Lost delegate.** If the delegate was archived or deleted, the next message starts a new one in the same tier with a handoff summary, or in the default tier if the chat's tier was removed. Summaries keep the chat's first request and what each tool acted on. Auto replaces a delegate only when Paseo reports it gone; any other error reading it is shown, and nothing new is started.
 - **Watchdog.** While a turn runs and the delegate has sent nothing for 20 s, Auto checks on it. A delegate deleted or archived mid-turn ends the turn with a failure that says so, and the next message starts a new one. A delegate found idle twice in a row means Auto missed the end of the turn: the turn ends with a note, and the delegate chat has its full output. A long tool call or a pending approval counts as working.
-- **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. Routing and control changes in one chat run one at a time.
+- **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. An existing delegate whose session is still opening, as after a daemon restart, is stopped as soon as it takes the message; your next message waits for that. Routing and control changes in one chat run one at a time.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
 Auto keeps the selected model by default. The options under [Existing chats](#existing-chats) let it offer or make a change. A message that was already sent is continued on another model only after an explicit quota failure, at most once, and only with **Resume automatically after quota exhaustion** on.
@@ -145,14 +145,14 @@ Measured with 1.0 on Paseo 0.19.0-beta.1 with Claude Haiku 5.5 (`test/e2e/classi
 
 The **Activity** tab in Auto's settings counts the last 30 days of the routing log, to help you tune tiers and the classifier:
 
-- **By tier:** how often Auto chose it, corrections up and down, work that grew, failed and stopped turns, and the median time of a completed turn.
+- **By tier:** how often Auto chose it, corrections up and down, work that grew, failed and stopped turns, and the median time of a completed turn. A turn that none of the tier's models could start counts as failed.
 - **How the tier was chosen:** by a keyword, a pattern, the classifier or the default tier, with the corrections for each.
 - **Classifier:** answers, failures, skipped checks, its median answer time, and harder-tier offers you accepted or declined.
 - **Recent corrections:** the last 10, with the keyword behind each.
 
 A **correction** is your first move to another tier within 3 messages of Auto's choice, by `/reroute <tier>` or by accepting a harder-tier offer. A later first move to a harder tier means the **work grew**. Auto's choices are a chat's first message on Auto (also after it comes back from another provider), a new task, and an automatic switch to a harder tier. Moves for quota or thinking, within a tier, by `/reroute` alone and to a model by name count as neither.
 
-The tab reads the log when it opens and on **Refresh**. **Clear** asks first, then deletes the log. Chats routed before 1.4 count where they can; how their tier was chosen shows as not recorded.
+The tab reads the log when it opens, when settings are saved and on **Refresh**. **Clear** asks first, then deletes the log. Chats routed before 1.4 count where they can; how their tier was chosen shows as not recorded.
 
 ## Routing log
 
@@ -187,7 +187,7 @@ For Codex and Muse, each level uses the first switched-on model of that provider
 
 ## Limits
 
-- **Stop** cancels the delegate's turn on Paseo 0.23 or later. Before 0.23, or if the cancel fails, it uses `reload()`, which closes and reopens the delegate's provider session.
+- **Stop** cancels the delegate's turn on Paseo 0.23 or later. Before 0.23, or if the cancel fails or takes over 1.5 s, it uses `reload()`, which closes and reopens the delegate's provider session.
 - A thinking change restarts the model with a summary of the chat, because Paseo cannot change thinking on a running model.
 - **Reload agent** on the Auto chat logs a "diverged" provider-history warning. Paseo owns Auto's history, so Auto replays nothing. The chat is unchanged.
 - Auto learns its own agent ID from an `agent.open.before` hook, because provider connections receive neither the Paseo API nor the agent ID.

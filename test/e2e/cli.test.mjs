@@ -1,6 +1,6 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
@@ -528,11 +528,58 @@ async function scenarios() {
   answeredBy(logs(doomed.agentId), "fixture-planner", "Plan it again");
   console.log("PASS: a delegate deleted mid-turn ended the Auto turn, and the next message started a new delegate");
 
+  // A model that fails at once can fail before the host confirms the message; its tier is on record anyway.
+  for (const round of [1, 2, 3]) {
+    const failing = run(`Write part ${round} [fail-now]`, ["--no-wait"]);
+    const [turn] = await eventually(() => {
+      const turns = logged(failing.agentId, "turn");
+      return turns.length > 0 && turns;
+    }, "the failed turn in the log");
+    assert.deepEqual([turn.outcome, turn.tierId, turn.model], ["failed", "default", "fixture-builder/fixture"]);
+  }
+  console.log("PASS: turns that failed at once were logged with their tier and model");
+
+  // A provider can acknowledge Stop and work on. Paseo 0.23 then calls the turn canceled after 2 s.
+  const stubborn = run("Plan the stubborn job");
+  const [stubbornDelegate] = delegatesOf(stubborn.agentId).map(idOf);
+  const stubbornClient = await hostClient();
+  void stubbornClient.sendAgentMessage(stubborn.agentId, "Change the files [ignore-stop]").catch(() => undefined);
+  await new Promise((done) => setTimeout(done, 700));
+  await stubbornClient.cancelAgent(stubborn.agentId);
+  assert.equal(send(stubborn.agentId, "Plan the calmer job").status, "completed");
+  answeredBy(logs(stubborn.agentId), "fixture-planner", "Plan the calmer job");
+  assert.deepEqual(delegatesOf(stubborn.agentId).map(idOf), [stubbornDelegate], "the chat keeps its delegate");
+  await new Promise((done) => setTimeout(done, 6_000));
+  assert(!existsSync(join(scratch.home, "fixture-worked.log")), "the model must not work on after Stop");
+  console.log("PASS: Stop also stopped a provider that acknowledged it and worked on, and the next message was answered");
+
+  // Stop while the delegate's session is still opening, as right after a restart.
+  const reopening = run("Plan the reopening");
+  const [reopened] = delegatesOf(reopening.agentId).map(idOf);
+  await scratch.restart();
+  const slowOpen = join(scratch.home, "fixture-slow-open");
+  writeFileSync(slowOpen, "");
+  const stopClient = await hostClient();
+  void stopClient.sendAgentMessage(reopening.agentId, "Delete the old plans [slow]").catch(() => undefined);
+  await new Promise((done) => setTimeout(done, 700));
+  await stopClient.cancelAgent(reopening.agentId);
+  // Its session needs 3 s to open, twice where Stop reloads it. The [slow] reply would run for 30 s.
+  await eventually(() => logs(reopened).includes("Delete the old plans"), "the stopped message to reach the delegate");
+  await eventually(() => !/running/i.test(inspect(reopened).Status), "the reopened delegate to stop", 60);
+  rmSync(slowOpen);
+  assert.doesNotMatch(logs(reopened), /received .*Delete the old plans/, "the delegate must not answer a stopped message");
+  assert.equal(send(reopening.agentId, "Plan the next step").status, "completed");
+  answeredBy(logs(reopening.agentId), "fixture-planner", "Plan the next step");
+  assert.deepEqual(delegatesOf(reopening.agentId).map(idOf), [reopened], "the chat keeps its delegate");
+  console.log("PASS: Stop while the delegate's session was still opening stopped it, and the next message went to the same delegate");
+
   setRouting({ tiers: [{ id: "only", name: "Only", entries: [{ id: "x", provider: "fixture-broken", model: "fixture" }] }], defaultTierId: "only" });
   const unstartable = run("Write a summary", ["--no-wait"]);
   await eventually(() => inspect(unstartable.agentId).Status.toLowerCase().includes("error"), "the start failure");
   assert.match(logs(unstartable.agentId), /\[System Error\] No route could start\. fixture-broken\/fixture \(thinking: Low, Medium not offered\): failed to start: fixture-broken cannot start/);
-  console.log("PASS: when no model can start, the chat shows why");
+  await eventually(() => logged(unstartable.agentId, "turn").length === 1, "the start failure in the log");
+  assert.deepEqual(logged(unstartable.agentId, "turn").map(({ outcome, tierId, model }) => [outcome, tierId, model]), [["failed", "only", undefined]]);
+  console.log("PASS: when no model can start, the chat shows why and the tier's failure is logged");
 
   // Every decision above is in the local log, and nothing anyone typed is.
   const logFile = join(scratch.home, "plugin-data/auto-router/routing.jsonl");
@@ -548,6 +595,8 @@ async function scenarios() {
   has({ type: "classify", purpose: "first-message", outcome: "failed", chat: slow.agentId });
   has({ type: "choice", about: "over-quota", choice: "switch", chat: review.agentId });
   has({ type: "quota", outcome: "stay-reset-soon", chat: patient.agentId });
+  const quotaMove = events.find((event) => event.chat === review.agentId && event.cause === "over-quota");
+  assert(quotaMove && !("chosenBy" in quotaMove) && !("method" in quotaMove), `a move off a used-up limit is nobody's choice of tier: ${JSON.stringify(quotaMove)}`);
   assert.doesNotMatch(readFileSync(logFile, "utf8"), /verification task|paper account|glossary|footnotes|needs planning/);
   assert.equal(statSync(logFile).mode & 0o777, 0o600);
   console.log("PASS: the routing log held every decision, no message text, and is private to the user");

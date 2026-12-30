@@ -68,6 +68,7 @@ export function parseLog(text: string): LogEntry[] {
 
 const count = z.number();
 export const ActivitySchema = z.object({
+  /** Nothing is on record at all, not even from before the period. */
   empty: z.boolean(),
   /** When the data starts, if that is less than the whole period ago. */
   since: z.string().nullable(),
@@ -109,17 +110,22 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   const row = (key: string, name: string, removed: boolean): TierActivity & { times: number[] } =>
     ({ key, name, removed, chosen: 0, up: 0, down: 0, grew: 0, failed: 0, stopped: 0, typicalMs: null, times: [] });
   const tiers = new Map(values.tiers.map((tier) => [tier.id, row(tier.id, tier.name, false)]));
+  // The last name each ID had, and the last ID each name had, from every entry that says both. A
+  // move also names the tier it left, but by its name when Auto chose it, which can be an older one.
+  const lastName = new Map<string, string>();
+  const lastId = new Map<string, string>();
+  for (const entry of entries) {
+    if ((entry.type !== "route" && entry.type !== "turn") || !entry.tierId || !entry.tier) continue;
+    lastName.set(entry.tierId, entry.tier);
+    lastId.set(entry.tier, entry.tierId);
+  }
+  for (const tier of values.tiers) lastId.set(tier.name, tier.id);
   /** Entries from before 1.4 name a tier without its ID. */
-  const tierOf = (id: string | undefined, name: string | undefined) => {
-    const known = id ? tiers.get(id) : values.tiers.map((tier) => tiers.get(tier.id)!).find((tier) => tier.name === name);
-    if (known) {
-      if (known.removed && name) known.name = name;
-      return known;
-    }
-    const key = id ?? `name:${name}`;
-    const gone = tiers.get(key) ?? row(key, name ?? key, true);
-    tiers.set(key, gone);
-    return gone;
+  const tierOf = (id: string | undefined, name: string) => {
+    const key = id ?? lastId.get(name) ?? `name:${name}`;
+    const known = tiers.get(key) ?? row(key, lastName.get(key) ?? name, true);
+    tiers.set(key, known);
+    return known;
   };
   const methods = new Map(([...METHODS, "unrecorded"] as const).map((method) => [method, { method, chosen: 0, up: 0, down: 0 }]));
   const classifier: Activity["classifier"] = { on: values.classifier.mode === "model", answered: 0, failed: 0, skipped: 0, typicalMs: null, accepted: 0, declined: 0 };
@@ -161,7 +167,7 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   classifier.typicalMs = median(answerTimes);
   const reachesBack = log.some((entry) => Date.parse(entry.at) < start);
   return {
-    empty: entries.length === 0,
+    empty: log.length === 0,
     since: reachesBack ? null : (entries[0]?.at ?? null),
     tiers: [...tiers.values()].map(({ times, ...tier }) => ({ ...tier, typicalMs: median(times) })),
     methods: [...methods.values()].filter((item) => item.method !== "unrecorded" || item.chosen > 0),

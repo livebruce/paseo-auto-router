@@ -15,7 +15,6 @@ import {
   planNext,
   planReroute,
   planMatched,
-  planRoute,
   routeNote,
   routingText,
   setPatternTester,
@@ -90,6 +89,9 @@ describe("messageSize", () => {
     expect(messageSize("")).toEqual({ chars: 0, words: 0 });
     expect(messageSize("请重新设计数据库")).toEqual({ chars: 16, words: 4 });
     expect(messageSize("继续")).toEqual({ chars: 4, words: 1 });
+    // "OK, go ahead, thanks" is short in Thai too, though a longer request without spaces is not.
+    expect(messageSize("โอเค ทำต่อไปได้เลยครับ ขอบคุณครับ").chars).toBeLessThan(40);
+    expect(messageSize("ช่วยออกแบบฐานข้อมูลใหม่ทั้งหมดและย้ายข้อมูลเดิมไปยังโครงสร้างใหม่").words).toBeGreaterThan(6);
   });
 });
 
@@ -114,6 +116,9 @@ describe("matchTier", () => {
     expect(matchTier(withDefaultKeywords, "Fix the bug")).toMatchObject({ tier: { id: "medium" }, reason: "no keywords matched" });
   });
 });
+
+/** As the daemon does it: the message picks a tier, whose entries are then ordered. */
+const planRoute = (from: Parameters<typeof matchTier>[0], text: string, options: Parameters<typeof planMatched>[2]) => planMatched(from, matchTier(from, text), options);
 
 describe("planRoute", () => {
   it("tries the tier's entries in order, with their thinking level", () => {
