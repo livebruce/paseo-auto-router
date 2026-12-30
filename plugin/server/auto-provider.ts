@@ -11,7 +11,7 @@ import {
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { antigravityQuotaPool, modelIdOf, modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { antigravityQuotaPool, modelIdOf, modelOf, providerMap, providerProblem, quotaState, thresholdOf, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -60,12 +60,15 @@ import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../
 import { classifierReady, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
+  CHAT_ENV,
   controlsFrom,
+  DELEGATE_ENV,
   DELEGATE_METADATA_KEY,
   describeError,
   isQuotaExhaustion,
   mapPermission,
   metricsOf,
+  ownConfig,
   providerModesOf,
   splitContent,
   usageOf,
@@ -92,6 +95,11 @@ const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its 
 const THINKING_REASON = "thinking changed";
 const FIRST_REQUEST_LIMIT = 4_000;
 const HOUR_MS = 60 * 60 * 1_000;
+/** How long a chat waits for a provider that is still loading, and how often it looks. */
+const MODES_WAIT_MS = 30_000;
+const MODES_POLL_MS = 100;
+/** An Ask chat only needs the provider's thinking levels and earlier sessions, so it waits less and then goes on. */
+const ASK_WAIT_MS = 10_000;
 /** Messages shorter than this skip the escalation check: "ok", "continue", "run the tests". */
 const ESCALATE_MIN_CHARS = 40;
 const ESCALATE_MIN_WORDS = 6;
@@ -187,6 +195,8 @@ interface Session {
   agentId?: string;
   cwd: string;
   title?: string;
+  /** The instructions and MCP servers the chat was created with, which new delegates get too. */
+  own: ReturnType<typeof ownConfig<NonNullable<Input<"session.open">["config"]["mcpServers"]>[string]>>;
   state: Persisted;
   active?: Turn;
   controls: Controls;
@@ -217,6 +227,8 @@ export interface AutoProviderDependencies {
   readSettings(): Promise<RoutingValues>;
   /** How often a running turn with no delegate events checks on its delegate. */
   watchIntervalMs?: number;
+  /** How long to wait for a loading provider's modes. */
+  modesWaitMs?: number;
   /** Records routing decisions, without message text. */
   record?: RecordEvent;
 }
@@ -425,6 +437,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       function open(input: Input<"session.open">) {
+        // Each such delegate would make another, without end.
+        if (input.config.env?.[DELEGATE_ENV] === "1") throw new Error("Auto cannot be the delegate of an Auto chat. Pick a real model for this route.");
         // Paseo also opens sessions with no agent, such as to list a draft's composer controls.
         const agentId = input.config.env?.[AGENT_ID_ENV];
         const stored = PersistedSchema.safeParse(input.persistence?.data);
@@ -441,6 +455,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           agentId,
           cwd: input.config.cwd,
           title: input.config.title,
+          own: ownConfig(input.config, input.config.env?.[CHAT_ENV]),
           state,
           controls: controls ?? { ...DEFAULT_CONTROLS },
           // A new chat starts from the defaults; a chat routed before Auto had controls mirrors its delegate.
@@ -610,12 +625,82 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
+      /**
+       * The host's providers once `provider` has reported its modes. Right after the daemon starts
+       * they are still loading, and a delegate created then runs in the provider's default mode,
+       * whatever the chat's permissions say, without the thinking level a chat should have, and cannot
+       * return to an earlier session. Ask is the default mode, so it waits less and is never refused.
+       */
+      async function providersWithModes(api: PaseoApi, session: Session, turn: Turn, provider: string, providers: ProviderMap | null, until: number): Promise<{ providers: ProviderMap | null; blocked?: string }> {
+        const mode = session.controls.mode;
+        const loading = (map: ProviderMap | null) => {
+          const info = map?.get(provider);
+          // An Ask chat loses nothing certain when the provider is not listed at all.
+          if (!info) return mode !== DEFAULT_MODE;
+          return info.status === "loading" && !info.modes?.length;
+        };
+        if (!loading(providers)) return { providers };
+        if (mode === DEFAULT_MODE) until = Math.min(until, Date.now() + ASK_WAIT_MS);
+        const pause = () => new Promise<undefined>((done) => setTimeout(() => done(undefined), Math.max(0, Math.min(MODES_POLL_MS, until - Date.now()))));
+        let read: Promise<Awaited<ReturnType<typeof api.providers.snapshot>> | null> | undefined;
+        while (loading(providers) && Date.now() < until && current(session, turn)) {
+          read ??= api.providers.snapshot().catch(() => null);
+          // A read that hangs must not outlast the deadline or a canceled turn.
+          const snapshot = await Promise.race([read, pause()]);
+          if (snapshot === undefined) continue;
+          read = undefined;
+          if (snapshot) providers = providerMap(snapshot.entries as ProviderInfo[]);
+          if (loading(providers)) await pause();
+        }
+        // Full access and Plan would not be what was asked for without the modes.
+        if (loading(providers) && (mode === "full-access" || mode === "plan")) {
+          // Returned, not thrown: the next candidate is checked against what was read here.
+          return { providers, blocked: `${provider} has not reported its permission modes yet, so ${modeLabel(mode)} cannot be applied. Send your message again in a moment.` };
+        }
+        return { providers };
+      }
+
+      /**
+       * Creates a delegate with the chat's instructions and MCP servers. When the host says it cannot
+       * take the servers, it is created once more without the chat's configuration. Any other error
+       * may quote that configuration, secrets included, so its message is not passed on.
+       */
+      async function createDelegate(api: PaseoApi, session: Session, turn: Turn, options: Parameters<PaseoApi["agents"]["create"]>[0]) {
+        if (!session.own.systemPrompt && !session.own.mcpServers) return { handle: await api.agents.create(options), notes: [] as string[] };
+        let reason: string;
+        try {
+          return { handle: await api.agents.create({ ...options, config: { ...options.config!, ...session.own } }), notes: [] as string[] };
+        } catch (error) {
+          const message = describeError(error);
+          if (/does not support MCP servers/.test(message)) reason = "this provider takes no MCP servers";
+          else if (/MCP server '.+' from plugin .+ collides with/.test(message)) reason = "a plugin adds an MCP server with the same name as one of them";
+          else reason = "";
+          if (!reason || !current(session, turn)) {
+            throw new Error("Paseo could not create it with the chat's system prompt and MCP servers (details are withheld, as they can repeat their secrets)");
+          }
+        }
+        return {
+          handle: await api.agents.create({ ...options, idempotencyKey: `${options.idempotencyKey}:plain` }),
+          notes: [`It started without the chat's system prompt and MCP servers: ${reason}.`],
+        };
+      }
+
       async function startDelegate(api: PaseoApi, session: Session, turn: Turn, plan: RoutePlan, providers: ProviderMap | null): Promise<Started | null> {
         const failed: RoutePlan["skipped"] = [];
+        // One wait for the whole attempt, however many candidates are still loading.
+        const modesDeadline = Date.now() + (deps.modesWaitMs ?? MODES_WAIT_MS);
+        const providersAtPlan = providers;
         for (const planned of plan.candidates) {
           if (!current(session, turn)) return null;
           let candidate = planned;
           try {
+            const waited = await providersWithModes(api, session, turn, planned.provider, providers, modesDeadline);
+            providers = waited.providers;
+            if (!current(session, turn)) return null;
+            if (waited.blocked) throw new Error(waited.blocked);
+            // A wait reads the providers again, and any candidate may be unavailable by now.
+            const problem = providers === providersAtPlan ? null : providerProblem(providers, planned.provider);
+            if (problem) throw new Error(problem);
             const provider = await resolveModel(api, planned.target, providers?.get(planned.provider)?.models);
             const start = delegateConfig(session, planned, provider, providers);
             candidate = start.candidate;
@@ -625,7 +710,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             }
             if (!current(session, turn)) return null;
             // No prompt goes with creation, so a failure here cannot have delivered the message.
-            const handle = await api.agents.create({
+            const { handle, notes } = await createDelegate(api, session, turn, {
               parent: agentIdOf(session),
               cwd: session.cwd,
               title: `Auto · ${candidate.target}`,
@@ -633,7 +718,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               config: start.config,
               metadata: { [DELEGATE_METADATA_KEY]: { target: provider, ...(candidate.tierId ? { tierId: candidate.tierId } : {}) } },
             });
-            return { handle, candidate, model: provider, failed, notes: start.notes };
+            return { handle, candidate, model: provider, failed, notes: [...start.notes, ...notes] };
           } catch (error) {
             failed.push({ label: candidate.label, reason: `failed to start: ${describeError(error)}` });
           }
@@ -678,12 +763,18 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         fromTarget: string | null,
         toTarget: string,
         currentText: string,
-        { interruptedRequest, since }: { interruptedRequest?: string; since?: number } = {},
+        { turnId, interruptedRequest, since }: { turnId?: string; interruptedRequest?: string; since?: number } = {},
       ): Promise<Handoff | null> {
         const { entries, hasOlder } = await chatHistory(api, session, values.handoffBudgetChars, since);
-        // The current message reaches the delegate as its prompt, not as history.
-        const last = entries.at(-1);
-        if (last?.type === "user_message" && last.text?.trim() === currentText.trim()) entries.pop();
+        // The current message reaches the delegate as its prompt, not as history. Its row is known by
+        // its ID: the text Auto gets can hold more than the row, such as inlined text attachments.
+        const sent = entries.findIndex((entry) => entry.type === "user_message" && turnId !== undefined && (entry.messageId === turnId || entry.clientMessageId === turnId));
+        if (sent >= 0) entries.splice(sent, 1);
+        else {
+          // A row with no client ID, which is what the turn ID would match, can only be known by its text.
+          const last = entries.at(-1);
+          if (last?.type === "user_message" && !last.clientMessageId && last.text?.trim() === currentText.trim()) entries.pop();
+        }
         const handoff = buildHandoff({
           entries,
           hasOlder,
@@ -698,7 +789,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         });
         if (!handoff) return null;
         return {
-          attachment: { type: "text", mimeType: "text/plain", title: "Auto handoff", text: handoff.text } as SendAttachment,
+          // Paseo puts chat history ahead of the message; other attachments follow it.
+          attachment: { type: "text", mimeType: "text/plain", title: "Auto handoff", contextKind: "chat_history", text: handoff.text } as SendAttachment,
           chars: handoff.text.length,
           userMessages: handoff.userMessages,
         };
@@ -1051,7 +1143,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                 }
                 if (started) {
                   // As with /reroute, a missing summary is a warning, not a reason to drop the message.
-                  const handoff = await handoffFor(api, session, values, previous.target, target, work.text, { since: started.leftAt }).catch((error: unknown) => {
+                  const handoff = await handoffFor(api, session, values, previous.target, target, work.text, { turnId: turn.id, since: started.leftAt }).catch((error: unknown) => {
                     notes.push({ key: "handoff", level: "warning", message: `Auto could not build a handoff summary: ${describeError(error)}` });
                     return null;
                   });
@@ -1157,7 +1249,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         let handoff: Handoff | null = approved?.handoff ?? null;
         if (previous && !approved) {
           const shown = work.reroute ? `/reroute ${work.reroute.args}` : work.text;
-          handoff = await handoffFor(api, session, values, previous.target, binding.target, shown, { since: started.leftAt }).catch((error: unknown) => {
+          handoff = await handoffFor(api, session, values, previous.target, binding.target, shown, { turnId: turn.id, since: started.leftAt }).catch((error: unknown) => {
             notes.push({ key: "handoff", level: "warning", message: `Auto could not build a handoff summary: ${describeError(error)}` });
             return null;
           });
@@ -1409,7 +1501,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           turn.unsubscribe = subscription;
           await subscription.ready;
           if (!current(session, turn)) return;
-          const attachments = resolved.handoff ? [...work.attachments, resolved.handoff.attachment] : work.attachments;
+          // A command must stay the first thing the model reads, so its summary does not go ahead of it.
+          const summary = resolved.handoff && (work.command ? ({ ...resolved.handoff.attachment, contextKind: undefined } as SendAttachment) : resolved.handoff.attachment);
+          const attachments = !summary ? work.attachments : work.command ? [...work.attachments, summary] : [summary, ...work.attachments];
           turn.dispatched = true;
           await delegate.send(instructions, {
             messageId: turn.id,

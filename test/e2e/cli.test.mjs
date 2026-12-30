@@ -1,6 +1,6 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--serve-ui]
 import assert from "node:assert/strict";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 
@@ -40,7 +40,7 @@ async function scenarios() {
   setRouting({});
   const fresh = run("Write a summary");
   assert.equal(fresh.status, "completed");
-  assert.match(await notes(fresh.agentId), /Auto → fixture-(planner|builder) · Auto has no models yet, so it used the first available provider/);
+  assert.match(await notes(fresh.agentId), /Auto → fixture-(planner|builder)(?: \(thinking: [^)]*\))? · Auto has no models yet, so it used the first available provider/);
   assert.match(await notes(fresh.agentId), /Choose where Auto sends chats in Settings → Plugins → Auto router/);
   assert.match(logs(fresh.agentId), /fixture-(planner|builder) [0-9a-f-]+ received/);
   console.log("PASS: with no routes, Auto used an available provider and pointed to its settings");
@@ -237,6 +237,40 @@ async function scenarios() {
   assert.equal(send(busy.agentId, "And one more").status, "completed");
   assert.equal(answeredBy(logs(busy.agentId), "fixture-builder", "And one more").key, firstKey);
   console.log("PASS: moving back to a model reopened its earlier session after a restart, with the chat's current permissions");
+
+  // Right after a restart the providers are still loading. An Ask chat still gets its thinking level and earlier session.
+  const away = run("Label the boxes");
+  const awayKey = answeredBy(logs(away.agentId), "fixture-builder", "Label the boxes").key;
+  assert.equal(send(away.agentId, "/reroute fixture-spare/fixture Hold on.").status, "completed");
+  assert.match(logs(away.agentId), /with requests: User: Label the boxes\. It came before the message/);
+  await scratch.restart();
+  assert.equal(send(away.agentId, "/reroute fixture-builder/fixture Carry on.").status, "completed");
+  assert.equal(answeredBy(logs(away.agentId), "fixture-builder", "Carry on.").key, awayKey);
+  await scratch.restart();
+  const early = run("Plan at once", ["--mode", "full-access"]);
+  assert.equal(early.status, "completed");
+  assert.match(logs(early.agentId), /Running in bypassPermissions mode/);
+  console.log("PASS: right after a restart, chats kept their session, thinking level and Full access, and summaries came before the message");
+
+  const own = await (await hostClient()).createAgent({
+    config: { provider: "auto-router", model: "auto", cwd: scratch.cwd, systemPrompt: "Be the release bot", mcpServers: { notes: { type: "stdio", command: "true", args: [], env: { TOKEN: "sentinel-secret" } } } },
+    workspaceId: workspace,
+    initialPrompt: "Write the notes",
+  });
+  await eventually(() => /Own setup: Be the release bot with servers notes/.test(logs(own.id)) && inspect(own.id).Status.toLowerCase() === "idle", "the chat's own setup on the delegate");
+  assert.equal(send(own.id, "/reroute fixture-spare/fixture Take the notes over.").status, "completed");
+  assert.equal(logs(own.id).split("Own setup: Be the release bot with servers notes").length, 3, "the next model gets the setup too");
+  assert.doesNotMatch(JSON.stringify(await scratch.timeline(own.id)), /sentinel-secret/);
+  console.log("PASS: a chat's own instructions and MCP servers reached each delegate, and no secret appeared in the chat");
+
+  const rewriteFlag = join(scratch.home, "fixture-rewrite");
+  writeFileSync(rewriteFlag, "");
+  const agentsBefore = agents().length;
+  const looped = run("Write in circles", ["--no-wait"]);
+  await eventually(() => /Auto cannot be the delegate of an Auto chat/.test(logs(looped.agentId) + JSON.stringify(inspect(looped.agentId))), "the refused delegate");
+  rmSync(rewriteFlag);
+  assert.equal(agents().length, agentsBefore + 1, "only the chat itself was added");
+  console.log("PASS: a delegate rewritten to Auto was refused instead of starting a chain");
 
   const spread = run("Spread the load");
   assert.equal(spread.status, "completed");

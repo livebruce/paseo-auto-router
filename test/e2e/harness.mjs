@@ -188,7 +188,10 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   }
   /** Moves an existing chat to another provider, as the app's provider picker does, and sends `text` there. */
   async function switchProvider(agentId, provider, model, text) {
-    return (await hostClient()).switchAgentProvider(agentId, { provider, model, text });
+    const host = await hostClient();
+    // From Paseo 0.23 the plain switch sends no message.
+    const both = (host.switchAgentProviderAndSendLegacy ?? host.switchAgentProvider).bind(host);
+    return both(agentId, { provider, model, text });
   }
   /** Reads the agent's stored timeline, notifications included, through the daemon client. */
   async function timeline(agentId) {
