@@ -9,6 +9,8 @@ const TOOL_SHARE = 0.25;
 export interface HandoffEntry {
   type: string;
   text?: string;
+  messageId?: string;
+  clientMessageId?: string;
   name?: string;
   status?: string;
   detail?: { type?: string; command?: string; filePath?: string; query?: string; url?: string; description?: string };
