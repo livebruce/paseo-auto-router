@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.3.2
 
-- **A new delegate waits while its provider is still loading.** Right after the daemon starts, providers have not reported their permission modes, so a Full access chat could start in the provider's default mode. Unless the chat is on Ask, Auto now waits for them for up to 30 s, and skips a model found unavailable after the wait. If the modes do not arrive, Full access and Plan skip that model and say why. A provider that has already loaded is treated as before.
+The first four fixes are by @stevenvo780 (#8, #9, #10, #11).
+
+- **A new delegate waits while its provider is still loading.** Right after the daemon starts, providers have not reported their permission modes, so a Full access chat could start in the provider's default mode. Auto now waits for them for up to 30 s, and skips a model found unavailable after the wait. If the modes do not arrive, Full access and Plan skip that model and say why. An Ask chat waits for up to 10 s and then starts as before. A provider that has already loaded is treated as before.
 - **Auto is never its own delegate.** Auto does not route to itself, but another plugin could change a delegate's provider to Auto, and each one then made another. Such a delegate now fails to open, so switching an existing delegate with route metadata to Auto fails too.
 - **A delegate keeps the instructions and tools of a chat created on Auto.** Its system prompt and MCP servers did not reach the model that does the work. New delegates now get them. A chat switched to Auto without a creation record is unchanged, and so is a route whose provider cannot take the servers, which says so.
 - **The chat summary is sent ahead of your message.** It came after the message and its attachments. Auto now sends it as chat history, which Paseo 0.22.3 places first; ahead of a slash command it stays last. The message being sent also stays out of the summary when what Auto received differs from the chat's row, such as with a text attachment.
+- **A message right after a restart keeps the chat's thinking level and earlier session.** While the providers were loading, a chat that went back to a model started a new session at the model's default thinking.
 
 ## 1.3.1
 

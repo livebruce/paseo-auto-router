@@ -93,7 +93,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "session.configure",
         "permission",
       ]);
-      const sessions = new Map<string, { key: string; thinking: string; mode: string; options: Options; active?: Active }>();
+      const sessions = new Map<string, { key: string; own: string; thinking: string; mode: string; options: Options; active?: Active }>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       const emit = (event: ProviderEvent) => listeners.forEach((listener) => listener(event));
       const item = (sessionId: string, timelineItem: ProviderTimelineItem) =>
@@ -123,7 +123,9 @@ export function createFixtureProvider(id: string): ProviderRegistration {
           emit({ type: "request.failed", requestId: input.requestId, error: { message: problem } });
           return;
         }
-        const session = { key, thinking, mode, options: { ...profile.options, ...given } };
+        // The chat's own setup, as this session received it.
+        const own = input.config.systemPrompt ? `${input.config.systemPrompt} with servers ${Object.keys(input.config.mcpServers).sort().join(", ")}` : "";
+        const session = { key, own, thinking, mode, options: { ...profile.options, ...given } };
         sessions.set(input.sessionId, session);
         emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, cwd: input.config.cwd, capabilities, restoration: "core", persistence: { version: 1, data: key } });
         publishConfig(input.sessionId, session);
@@ -246,10 +248,11 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         item(sessionId, { id: `thinking:${active.id}`, type: "reasoning", text: `Reading the request with ${session.thinking} thinking.` });
         item(sessionId, { id: `config:${active.id}`, type: "reasoning", text: `Running in ${session.mode} mode with options ${JSON.stringify(session.options)}.` });
         item(sessionId, { id: `tool:${active.id}`, type: "tool_call", callId: `call-${active.id}`, name: "inspect", status: "running", error: null, detail: { type: "shell", command: "ls fixtures" } });
+        if (session.own) item(sessionId, { id: `own:${active.id}`, type: "reasoning", text: `Own setup: ${session.own}.` });
         const envelope = raw.match(summary)?.[0];
         if (envelope) {
           const users = envelope.split("\n").filter((line) => line.startsWith("User: "));
-          item(sessionId, { id: `summary:${active.id}`, type: "reasoning", text: `Summary (${envelope.includes("You worked on this Paseo conversation earlier") ? "since I left" : "whole chat"}) with requests: ${users.join(" | ")}` });
+          item(sessionId, { id: `summary:${active.id}`, type: "reasoning", text: `Summary (${envelope.includes("You worked on this Paseo conversation earlier") ? "since I left" : "whole chat"}) with requests: ${users.join(" | ")}. It came ${raw.indexOf("<chat-history-summary>") < raw.replace(summary, (match) => " ".repeat(match.length)).search(/\S/) ? "before" : "after"} the message.` });
         }
         if (text.includes("[many-tools]")) {
           for (let index = 0; index < 450; index++) {

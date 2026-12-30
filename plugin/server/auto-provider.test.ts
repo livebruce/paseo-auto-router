@@ -1177,8 +1177,18 @@ describe("a provider that has not reported its modes yet", () => {
     expect(failed.error.message).toMatch(/has not reported its permission modes yet/);
   });
 
-  it("does not wait for a chat that asks before acting", async () => {
-    const t = await setup({ snapshot: loading });
+  it("gives an Ask chat its thinking level too", async () => {
+    let reads = 0;
+    const t = await setup({ snapshot: () => (++reads < 4 ? loading() : PROVIDERS) });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(reads).toBeGreaterThanOrEqual(4);
+    expect(t.created[0]!.config).toHaveProperty("thinkingOptionId");
+  });
+
+  it("starts an Ask chat as before when the modes never arrive", async () => {
+    const t = await setup({ snapshot: loading, modesWaitMs: 20 });
     await t.open();
     await t.prompt("m1", "Plan it");
     await until(() => t.created[0]?.sent.length === 1);

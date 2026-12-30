@@ -55,7 +55,7 @@ try {
   await settle(autoId, "claude turn");
   let items = await timeline(autoId);
   console.log(summary(items).join("\n"));
-  assert(items.some((item) => item.type === "notification" && /Auto → Review · claude · matched “review”/.test(item.message)));
+  assert(items.some((item) => item.type === "notification" && /Auto → Review · claude( \(thinking: [^)]+\))? · matched “review”/.test(item.message)));
   assert(items.some((item) => item.type === "tool_call"), "Claude's tool call should appear in the Auto chat");
   const answer = items.filter((item) => item.type === "assistant_message").at(-1);
   assert(answer && answer.text.length > 10, "Claude's streamed answer should arrive whole");

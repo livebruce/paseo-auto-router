@@ -34,5 +34,13 @@ export default function contribute(server: PluginServerContext) {
       },
     });
   }
+  // Stands in for a plugin that rewrites every delegate to Auto while `fixture-rewrite` exists.
+  // It stops after a few, so a missing guard fails the test instead of flooding the daemon.
+  let rewrites = 0;
+  server.addHook("agent.create.before", async ({ request }) => {
+    if (!existsSync(join(process.env.PASEO_HOME ?? "", "fixture-rewrite")) || !request.metadata?.["auto-router.delegate"] || rewrites >= 5) return;
+    rewrites += 1;
+    return { ...request, config: { ...request.config, provider: "auto-router", model: "auto", modeId: undefined, thinkingOptionId: undefined, options: undefined } };
+  });
   return () => {};
 }

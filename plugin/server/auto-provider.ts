@@ -95,9 +95,11 @@ const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its 
 const THINKING_REASON = "thinking changed";
 const FIRST_REQUEST_LIMIT = 4_000;
 const HOUR_MS = 60 * 60 * 1_000;
-/** How long a chat with its own permissions waits for a provider that is still loading, and how often it looks. */
+/** How long a chat waits for a provider that is still loading, and how often it looks. */
 const MODES_WAIT_MS = 30_000;
 const MODES_POLL_MS = 100;
+/** An Ask chat only needs the provider's thinking levels and earlier sessions, so it waits less and then goes on. */
+const ASK_WAIT_MS = 10_000;
 /** Messages shorter than this skip the escalation check: "ok", "continue", "run the tests". */
 const ESCALATE_MIN_CHARS = 40;
 const ESCALATE_MIN_WORDS = 6;
@@ -626,15 +628,19 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       /**
        * The host's providers once `provider` has reported its modes. Right after the daemon starts
        * they are still loading, and a delegate created then runs in the provider's default mode,
-       * whatever the chat's permissions say. Ask is that default, so it does not wait.
+       * whatever the chat's permissions say, without the thinking level a chat should have, and cannot
+       * return to an earlier session. Ask is the default mode, so it waits less and is never refused.
        */
       async function providersWithModes(api: PaseoApi, session: Session, turn: Turn, provider: string, providers: ProviderMap | null, until: number): Promise<{ providers: ProviderMap | null; blocked?: string }> {
         const mode = session.controls.mode;
         const loading = (map: ProviderMap | null) => {
           const info = map?.get(provider);
-          return !info || (info.status === "loading" && !info.modes?.length);
+          // An Ask chat loses nothing certain when the provider is not listed at all.
+          if (!info) return mode !== DEFAULT_MODE;
+          return info.status === "loading" && !info.modes?.length;
         };
-        if (mode === DEFAULT_MODE || !loading(providers)) return { providers };
+        if (!loading(providers)) return { providers };
+        if (mode === DEFAULT_MODE) until = Math.min(until, Date.now() + ASK_WAIT_MS);
         const pause = () => new Promise<undefined>((done) => setTimeout(() => done(undefined), Math.max(0, Math.min(MODES_POLL_MS, until - Date.now()))));
         let read: Promise<Awaited<ReturnType<typeof api.providers.snapshot>> | null> | undefined;
         while (loading(providers) && Date.now() < until && current(session, turn)) {
