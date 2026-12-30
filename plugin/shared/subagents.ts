@@ -37,11 +37,14 @@ export function claudeLevel(modelId: string): Level | null {
   return null;
 }
 
+const SET_LEVELS: Record<Exclude<Tier["level"], "auto">, Level> = { simple: 1, medium: 2, complex: 3 };
+
 /**
- * A tier's level from its ID or name: Simple-like tiers are 1, Complex-like 3, Medium-like 2.
+ * A tier's level: the one set on it, else from its ID or name. Simple-like tiers are 1, Complex-like 3, Medium-like 2.
  * Tiers that say neither have no level and are left out.
  */
-export function tierLevel(tier: Pick<Tier, "id" | "name">, values?: Pick<RoutingValues, "defaultTierId">): Level | null {
+export function tierLevel(tier: Pick<Tier, "id" | "name"> & Partial<Pick<Tier, "level">>, values?: Pick<RoutingValues, "defaultTierId">): Level | null {
+  if (tier.level && tier.level !== "auto") return SET_LEVELS[tier.level];
   const text = `${tier.id} ${tier.name}`.toLowerCase();
   if (/\b(simple|quick|light|easy|small|fast)\b/.test(text)) return 1;
   if (/\b(complex|hard|heavy|deep|plan|planning|advanced)\b/.test(text)) return 3;

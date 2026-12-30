@@ -3,10 +3,13 @@ import { Text, TextInput, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { type ProviderMap, type UsageMap } from "../shared/catalog";
-import { defaultTier, isUnconfigured, matchTier, NO_MATCH_REASON, planMatched, type RoutePlan, type TierChoice } from "../shared/routing";
+import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice as FullChoice } from "../shared/routing";
 import { matchRoute, tryClassifier } from "../shared/rpc";
 import { type RoutingValues } from "../shared/settings";
 import { type Theme } from "./parts";
+
+/** The daemon answers without `by`, which only the log needs. */
+type TierChoice = Omit<FullChoice, "by">;
 
 function describePlan(plan: RoutePlan): string[] {
   if (plan.error) return [plan.error];
@@ -71,16 +74,19 @@ export function Preview({ values, providers, usage, theme }: { values: RoutingVa
   const [asking, setAsking] = useState(false);
   const classifierOn = values.classifier.mode === "model";
   const { choice, error: matchError } = useTierChoice(values, message);
-  const unmatched = choice?.reason === NO_MATCH_REASON;
+  const undecided = choice !== null && isUndecided(choice);
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
     if (!choice) return ["Checking patterns…"];
     const plan = describePlan(planMatched(values, choice, { hasImages, providers, usage }));
     if (matchError) plan.push(`Patterns were not checked: ${matchError}`);
-    if (classifierOn && unmatched) plan.push("No keywords matched, so the classifier model decides this one. Press Ask to try it.");
+    if (classifierOn && undecided) {
+      const why = choice.alsoMatched.length ? "Several tiers matched" : "No keywords matched";
+      plan.push(`${why}, so the classifier model decides this one. Press Ask to try it.`);
+    }
     return plan;
-  }, [message, hasImages, values, providers, usage, classifierOn, unmatched, choice, matchError]);
+  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError]);
   const runAsk = async () => {
     setAsking(true);
     const text = message.trim();

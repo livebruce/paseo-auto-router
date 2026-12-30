@@ -5,8 +5,11 @@ import { describeEntry, modelChoices, modelOf, providerLabel, providerProblem, q
 import { defaultTier, parseKeywords } from "../shared/routing";
 import { AUTO_THINKING_FALLBACK } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, isRiskyPattern, MAX_ENTRIES, type Entry, type Tier } from "../shared/settings";
+import { tierLevel } from "../shared/subagents";
 import { Button, Buttons, move, THRESHOLDS, tierProblem, Toggle, type SharedProps } from "./parts";
 import { ModelPicker } from "./model-picker";
+
+const LEVEL_NAMES = { 0: "none", 1: "Simple", 2: "Medium", 3: "Complex" } as const;
 
 export interface TierTabProps extends SharedProps {
   tier: Tier;
@@ -51,7 +54,7 @@ export function TierTab(props: TierTabProps) {
           ) : (
             <SettingsInput
               label="Keywords"
-              hint="Separate with commas. Each matches as a whole word or phrase, in any case. Text in code blocks and `inline code` is ignored."
+              hint="Separate with commas. Each matches as a whole word or phrase, in any case; Chinese, Japanese, Korean and Thai match anywhere in a sentence. Text in code blocks and `inline code` is ignored."
               placeholder="plan, review, architecture"
               initialValue={tier.keywords.join(", ")}
               onChangeText={(value) => changeTier(tier.id, () => ({ keywords: parseKeywords(value) }), true)}
@@ -109,6 +112,21 @@ export function TierTab(props: TierTabProps) {
             onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
             testID={`${id}-pick`}
           />
+          {values.routeSubagents ? (
+            <SettingsSelect
+              label="Level of work"
+              hint="Which subagent work this tier's Codex and Muse models are offered for. Set it when the name does not say, such as Frontier."
+              value={tier.level}
+              options={[
+                { label: `From the name (${LEVEL_NAMES[tierLevel({ ...tier, level: "auto" }, values) ?? 0]})`, value: "auto" },
+                { label: "Simple", value: "simple" },
+                { label: "Medium", value: "medium" },
+                { label: "Complex", value: "complex" },
+              ]}
+              onValueChange={(level) => changeTier(tier.id, () => ({ level }))}
+              testID={`${id}-level`}
+            />
+          ) : null}
           <SettingsRow label="Tier" hint={warning ? undefined : "Order decides which tier matches first."} error={warning}>
             <Buttons>
               <Button label="Move left" theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`${id}-left`} />

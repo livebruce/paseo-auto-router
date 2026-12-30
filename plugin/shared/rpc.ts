@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { ActivitySchema } from "./activity";
 import { RoutingValuesSchema } from "./settings";
 
 /** Runs the classifier once on a message from the settings screen's Try it box. */
@@ -18,3 +19,9 @@ export const matchRoute = defineRpc({
   input: z.object({ text: z.string().min(1).max(20_000), values: RoutingValuesSchema }),
   output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()) }),
 });
+
+/** The routing log's last 30 days, counted on the daemon. The entries themselves stay there. */
+export const readActivity = defineRpc({ name: "activity.read", input: z.object({}), output: ActivitySchema });
+
+/** Deletes the routing log. */
+export const clearActivity = defineRpc({ name: "activity.clear", input: z.object({}), output: z.object({}) });

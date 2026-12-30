@@ -5,8 +5,10 @@ import {
   FIRST_RUN_REASON,
   firstRunCandidates,
   isUnconfigured,
+  isUndecided,
   matchesKeyword,
   matchTier,
+  messageSize,
   parseKeywords,
   parseReroute,
   planExplicit,
@@ -62,6 +64,40 @@ describe("keywords", () => {
   });
   it("parse from comma-separated text without blanks or repeats", () => {
     expect(parseKeywords(" plan, review ,, plan,quick   fix ")).toEqual(["plan", "review", "quick fix"]);
+    expect(parseKeywords("重构，评审、plan")).toEqual(["重构", "评审", "plan"]);
+  });
+  it("match inside sentences of scripts that put no spaces between words", () => {
+    expect(matchesKeyword("请重构这个模块", "重构")).toBe(true);
+    expect(matchesKeyword("この関数をリファクタリングして", "リファクタリング")).toBe(true);
+    expect(matchesKeyword("이 모듈을 리팩터링해 줘", "리팩터링")).toBe(true);
+    expect(matchesKeyword("ช่วยตรวจสอบโค้ดนี้", "ตรวจสอบ")).toBe(true);
+    expect(matchesKeyword("请review这段代码", "review")).toBe(true);
+    expect(matchesKeyword("请做代码review吧", "代码review")).toBe(true);
+    // Latin words next to Latin letters still need their own edges.
+    expect(matchesKeyword("请看reviewer的意见", "review")).toBe(false);
+    expect(matchesKeyword("请修改这个模块", "重构")).toBe(false);
+    expect(matchesKeyword("anything", " ")).toBe(false);
+  });
+  it("match the default tiers' common word forms", () => {
+    const defaults = RoutingValuesSchema.parse({});
+    for (const text of ["reviewing the auth flow", "debugging a crash"]) expect(matchTier(defaults, text).tier.id).toBe("complex");
+  });
+});
+
+describe("messageSize", () => {
+  it("counts English as before, and Chinese and Japanese by their letters", () => {
+    expect(messageSize("  Fix the - third button ")).toEqual({ chars: 22, words: 5 });
+    expect(messageSize("")).toEqual({ chars: 0, words: 0 });
+    expect(messageSize("请重新设计数据库")).toEqual({ chars: 16, words: 4 });
+    expect(messageSize("继续")).toEqual({ chars: 4, words: 1 });
+  });
+});
+
+describe("isUndecided", () => {
+  it("is true when no tier or several tiers matched", () => {
+    expect(isUndecided(matchTier(values, "Hello"))).toBe(true);
+    expect(isUndecided(matchTier(values, "Fix this typo, then review"))).toBe(true);
+    expect(isUndecided(matchTier(values, "Fix this typo"))).toBe(false);
   });
 });
 

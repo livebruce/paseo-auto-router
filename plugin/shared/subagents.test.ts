@@ -66,6 +66,9 @@ describe("levels", () => {
     expect(tierLevel({ id: "planning", name: "Planning" })).toBe(3);
     expect(tierLevel({ id: "docs", name: "Docs" })).toBeNull();
     expect(tierLevel({ id: "docs", name: "Docs" }, { defaultTierId: "docs" })).toBe(2);
+    expect(tierLevel({ id: "t2", name: "复杂", level: "auto" })).toBeNull();
+    expect(tierLevel({ id: "t2", name: "复杂", level: "complex" })).toBe(3);
+    expect(tierLevel({ id: "simple", name: "Simple", level: "medium" })).toBe(2);
     expect(claudeLevel("claude-opus-5-5")).toBe(3);
     expect(claudeLevel("claude-fable-5-2")).toBeNull();
   });

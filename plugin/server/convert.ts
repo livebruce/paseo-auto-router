@@ -109,8 +109,8 @@ export interface Work {
   text: string;
   images: Array<{ data: string; mimeType: string }>;
   attachments: SendAttachment[];
-  /** Present for `/reroute`; `instructions` is filled in once the arguments are parsed. */
-  reroute?: { args: string; instructions: string };
+  /** Present for `/reroute`; the rest is filled in once the arguments are parsed: what they name, if anything. */
+  reroute?: { args: string; instructions: string; names?: "tier" | "target" };
   /** Present for one of the delegate's own slash commands, which `text` carries as `/name args`. */
   command?: string;
 }

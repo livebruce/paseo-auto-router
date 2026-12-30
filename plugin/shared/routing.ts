@@ -9,6 +9,7 @@ import {
   type QuotaState,
   type UsageMap,
 } from "./catalog";
+import type { ChoiceMethod } from "./activity";
 import { AUTO_PROVIDER_ID, isRiskyPattern, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
 
 export interface Candidate {
@@ -64,15 +65,46 @@ function escape(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. */
+/**
+ * Letters of scripts that put no spaces between words (Thai, Chinese, Japanese), and Korean, which
+ * attaches particles to them. Plain ranges, since not every app runtime knows `\p{Script=…}`.
+ */
+const UNSPACED = "\\u0e00-\\u0e7f\\u1100-\\u11ff\\u3005-\\u3007\\u3040-\\u30ff\\u3130-\\u318f\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff66-\\uff9f\\u{20000}-\\u{3ffff}";
+const STARTS_UNSPACED = new RegExp(`^[${UNSPACED}]`, "u");
+const ENDS_UNSPACED = new RegExp(`[${UNSPACED}]$`, "u");
+const UNSPACED_LETTERS = new RegExp(`[${UNSPACED}]`, "gu");
+
+/**
+ * Whole-word, case-insensitive. A keyword may be a phrase such as “quick fix”. Where words have no
+ * spaces between them, “重构” matches anywhere in a sentence, and “review” matches in “请review代码”.
+ */
 export function matchesKeyword(text: string, keyword: string): boolean {
-  const words = keyword.trim().split(/\s+/).map(escape).join("\\s+");
-  return words !== "" && new RegExp(`(?:^|[^\\p{L}\\p{N}_])${words}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(text);
+  const trimmed = keyword.trim();
+  if (!trimmed) return false;
+  const words = trimmed.split(/\s+/).map(escape).join("\\s+");
+  const edge = `[^\\p{L}\\p{N}_]|[${UNSPACED}]`;
+  const before = STARTS_UNSPACED.test(trimmed) ? "" : `(?:^|${edge})`;
+  const after = ENDS_UNSPACED.test(trimmed) ? "" : `(?=$|${edge})`;
+  return new RegExp(`${before}${words}${after}`, "iu").test(text);
 }
 
-/** Splits the keyword field's text into keywords. */
+/**
+ * How much a message says, in English-like characters and words. A Chinese or Japanese letter says
+ * about as much as two English ones, and about two of them make a word.
+ */
+export function messageSize(text: string): { chars: number; words: number } {
+  const unspaced = (part: string) => part.match(UNSPACED_LETTERS)?.length ?? 0;
+  const trimmed = text.trim();
+  const parts = trimmed ? trimmed.split(/\s+/) : [];
+  return {
+    chars: trimmed.length + unspaced(trimmed),
+    words: parts.reduce((sum, part) => sum + Math.max(1, Math.floor(unspaced(part) / 2)), 0),
+  };
+}
+
+/** Splits the keyword field's text into keywords, at commas of either width or “、”. */
 export function parseKeywords(text: string): string[] {
-  return [...new Set(text.split(",").map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
+  return [...new Set(text.split(/[,，、]/).map((keyword) => keyword.trim().replace(/\s+/g, " ")).filter(Boolean))];
 }
 
 /**
@@ -106,18 +138,24 @@ export function routingText(text: string): string {
   return text.replace(FENCED_CODE, "$1").replace(INLINE_CODE, " ");
 }
 
-type TierMatch = { reason: string } | { unchecked: "slow" | "not run" } | null;
+/** How a tier was picked, as data: the reason text is for people. The keyword is spelled as in the settings. */
+export interface ChosenBy {
+  method: ChoiceMethod;
+  keyword?: string;
+}
+
+type TierMatch = { reason: string; by: ChosenBy } | { unchecked: "slow" | "not run" } | null;
 
 /** Why a tier matches `text`, or null when it does not. The default tier matches nothing itself. */
 function tierMatch(values: RoutingValues, tier: Tier, text: string): TierMatch {
   if (tier.id === values.defaultTierId) return null;
   const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
-  if (keyword) return { reason: `matched “${keyword}”` };
+  if (keyword) return { reason: `matched “${keyword}”`, by: { method: "keyword", keyword } };
   if (!tier.pattern || isRiskyPattern(tier.pattern)) return null;
   if (!patternTester) return { unchecked: "not run" };
   const result = patternTester(tier.pattern, text.slice(0, PATTERN_TEXT_LIMIT));
   if (result === null) return { unchecked: "slow" };
-  return result ? { reason: "matched its pattern" } : null;
+  return result ? { reason: "matched its pattern", by: { method: "pattern" } } : null;
 }
 
 /** The reason a message that matched no tier's keywords or pattern goes to the default tier. */
@@ -126,6 +164,7 @@ export const NO_MATCH_REASON = "no keywords matched";
 export interface TierChoice {
   tier: Tier;
   reason: string;
+  by: ChosenBy;
   /** Later tiers that matched too, so the user can see a close call. */
   alsoMatched: Tier[];
   /** Tiers whose pattern ran out of time, which count as not matching. */
@@ -137,18 +176,31 @@ export interface TierChoice {
 /** The first tier in display order whose keywords or pattern match; otherwise the default tier. */
 export function matchTier(values: RoutingValues, text: string): TierChoice {
   const prose = routingText(text);
-  const matched: Array<{ tier: Tier; reason: string }> = [];
+  const matched: Array<{ tier: Tier; reason: string; by: ChosenBy }> = [];
   const slow: Tier[] = [];
   const unchecked: Tier[] = [];
   for (const tier of values.tiers) {
     const result = tierMatch(values, tier, prose);
     if (!result) continue;
-    if ("reason" in result) matched.push({ tier, reason: result.reason });
+    if ("reason" in result) matched.push({ tier, reason: result.reason, by: result.by });
     else (result.unchecked === "slow" ? slow : unchecked).push(tier);
   }
   const [first, ...rest] = matched;
-  if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
-  return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [], slow, unchecked };
+  if (first) return { ...first, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
+  return { tier: defaultTier(values), reason: NO_MATCH_REASON, by: { method: "default" }, alsoMatched: [], slow, unchecked };
+}
+
+/**
+ * True when a classifier model, if one is on, should pick the tier: nothing matched, or several
+ * tiers did, as in "fix the typo in the design doc", where the first match is only a guess.
+ */
+export function isUndecided(choice: Pick<TierChoice, "reason" | "alsoMatched">): boolean {
+  return choice.reason === NO_MATCH_REASON || choice.alsoMatched.length > 0;
+}
+
+/** What a new chat does when the classifier has no answer, to end "classifier …, so …". */
+export function undecidedFallback(choice: Pick<TierChoice, "tier" | "alsoMatched">): string {
+  return choice.alsoMatched.length > 0 ? `it used the first match, ${choice.tier.name}` : "it used the default tier";
 }
 
 /** True when a tier's keywords or pattern match `text`. */
@@ -249,7 +301,7 @@ export function planRoute(values: RoutingValues, text: string, options: PlanOpti
 }
 
 /** Orders the entries of a tier already chosen by `matchTier`, here or on the daemon. */
-export function planMatched(values: RoutingValues, matched: Omit<TierChoice, "unchecked">, options: PlanOptions): RoutePlan {
+export function planMatched(values: RoutingValues, matched: Omit<TierChoice, "unchecked" | "by">, options: PlanOptions): RoutePlan {
   const plan = planTier(values, matched.tier, matched.reason, options);
   if (matched.alsoMatched.length) {
     const names = matched.alsoMatched.map((tier) => tier.name).join(", ");

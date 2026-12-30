@@ -1,11 +1,13 @@
 /**
  * A local record of what Auto decided, for tuning tiers and the classifier: one JSON object per
- * line. It never holds message text, a classifier's words about a message, or a file path. Writing is best effort and never
- * holds up or fails a turn.
+ * line. It never holds message text, a classifier's words about a message, or a file path. A matched
+ * keyword is kept as the settings spell it. Writing is best effort and never holds up or fails a turn.
  */
-import { appendFile, mkdir, rename, stat } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { parseLog, type ChoiceMethod, type LogEntry, type TierMove } from "../shared/activity";
+import type { ProviderUsage } from "@getpaseo/plugin/server/provider";
 
 export type RouteEvent =
   /** The classifier was asked, or a check was skipped and why. */
@@ -13,7 +15,7 @@ export type RouteEvent =
       type: "classify";
       chat?: string;
       purpose: "first-message" | "new-task" | "harder-tier";
-      outcome: "answered" | "stay" | "failed" | "not-ready" | "paused";
+      outcome: "answered" | "stay" | "failed" | "not-ready" | "paused" | "slow";
       model?: string;
       tier?: string;
       ms?: number;
@@ -25,8 +27,19 @@ export type RouteEvent =
       chat?: string;
       cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "thinking" | "lost";
       tier?: string;
+      tierId?: string;
+      /** The tier the chat was on, which can be the same one. */
+      fromTier?: string;
+      fromTierId?: string;
       from?: string;
       to: string;
+      /** Who picked the tier now; absent when the chat kept its tier or left the tiers. */
+      chosenBy?: "auto" | "user";
+      /** How Auto picked it. */
+      method?: ChoiceMethod;
+      keyword?: string;
+      /** Set on the user's first move to another tier after Auto's choice. */
+      move?: TierMove;
       /** The chat went back to a model session it had used before. */
       returned: boolean;
       skipped: number;
@@ -35,6 +48,20 @@ export type RouteEvent =
     }
   /** What happened to a chat whose model is over its usage limit. */
   | { type: "quota"; chat?: string; model: string; usedPct: number; resetsAt?: string; outcome: "stay-reset-soon" | "warned" | "asked" }
+  /** How a turn ended. */
+  | {
+      type: "turn";
+      chat?: string;
+      outcome: "completed" | "failed" | "stopped";
+      /** The tier and model that had the message; absent when none did. */
+      tier?: string;
+      tierId?: string;
+      model?: string;
+      /** From when a model accepted the message to the end. */
+      ms?: number;
+      /** As the provider reports it, which may cover a request, the turn or the whole session. */
+      usage?: ProviderUsage;
+    }
   /** The user's answer to a question about switching. */
   | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "over-quota"; choice: "keep" | "switch" | "cancel" };
 
@@ -48,7 +75,14 @@ export function routeLogPath(): string {
 }
 
 /** Appends events in order. A full log is kept once as `<path>.1`, so the two stay near 2 MB. */
-export function createRouteLog(path = routeLogPath(), maxBytes = MAX_BYTES): { record: RecordEvent; flush(): Promise<void> } {
+export function createRouteLog(path = routeLogPath(), maxBytes = MAX_BYTES): {
+  record: RecordEvent;
+  flush(): Promise<void>;
+  /** Everything recorded so far, oldest file first. */
+  read(): Promise<LogEntry[]>;
+  /** Deletes the log and its old copy. */
+  clear(): Promise<void>;
+} {
   let queue: Promise<void> = Promise.resolve();
   async function write(line: string) {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -56,11 +90,24 @@ export function createRouteLog(path = routeLogPath(), maxBytes = MAX_BYTES): { r
     if (size > 0 && size + Buffer.byteLength(line) > maxBytes) await rename(path, `${path}.1`);
     await appendFile(path, line, { mode: 0o600 });
   }
+  /** Runs after every write asked for so far, and before any asked for later. */
+  function next<T>(work: () => Promise<T>): Promise<T> {
+    const run = queue.then(work);
+    queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+  const text = (file: string) =>
+    readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
   return {
     record(event) {
       const line = `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`;
-      queue = queue.then(() => write(line)).catch(() => undefined);
+      void next(() => write(line)).catch(() => undefined);
     },
     flush: () => queue,
+    read: () => next(async () => parseLog(`${await text(`${path}.1`)}\n${await text(path)}`)),
+    clear: () => next(async () => void (await Promise.all([path, `${path}.1`].map((file) => rm(file, { force: true }))))),
   };
 }

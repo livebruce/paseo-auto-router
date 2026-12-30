@@ -1,7 +1,7 @@
 // Usage: node test/e2e/live.mjs /absolute/npm-prefix-with-@getpaseo/cli
-// Uses your installed Claude Code and Codex logins. Sends seven short prompts; it costs real usage.
+// Uses your installed Claude Code and Codex logins. Sends about a dozen short prompts, two of them stopped early; it costs real usage.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createScratch } from "./harness.mjs";
 
@@ -39,6 +39,30 @@ async function settle(id, label) {
     return status === "idle" ? agent : false;
   }, label, 600);
 }
+const turnsLogged = () =>
+  readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((event) => event.type === "turn");
+const delegateOf = (autoId) => json("agent", "ls", "--global").map((agent) => agent.id ?? agent.Id).find((id) => inspect(id).ParentAgentId === autoId);
+/** Stops a long answer, then checks that the same delegate takes the next message. */
+async function stopAndGoOn(autoId, name) {
+  const delegate = delegateOf(autoId);
+  json("send", autoId, "--no-wait", "Without using tools, write a 1,500-word story about a lighthouse.");
+  await eventually(() => inspect(delegate).Status.toLowerCase() === "running", `${name} to start`, 150);
+  await new Promise((done) => setTimeout(done, 4_000));
+  const began = Date.now();
+  command(["agent", "stop", autoId]);
+  await eventually(() => inspect(delegate).Status.toLowerCase() !== "running" && inspect(autoId).Status.toLowerCase() !== "running", `${name} to stop`, 100);
+  const took = Date.now() - began;
+  json("send", autoId, "--no-wait", "Stop the story. What was it about? Reply with one word.");
+  await settle(autoId, `${name} after Stop`);
+  const all = await timeline(autoId);
+  const reply = all.slice(all.findLastIndex((item) => item.type === "user_message")).filter((item) => item.type === "assistant_message").map((item) => item.text).join(" ");
+  assert.match(reply, /lighthouse/i, `${name} should still have the chat: ${reply}`);
+  assert.equal(delegateOf(autoId), delegate, "the same delegate goes on");
+  const [stopped, next] = turnsLogged().slice(-2);
+  assert.deepEqual([stopped.outcome, next.outcome], ["stopped", "completed"]);
+  assert(next.usage?.outputTokens > 0, `${name}'s usage should be logged: ${JSON.stringify(next)}`);
+  console.log(`PASS LIVE: Stop ended ${name}'s answer in ${took} ms; the same session answered next, and the log has both turns: ${JSON.stringify(next.usage)}`);
+}
 const summary = (items) =>
   items.map((item) =>
     item.type === "assistant_message" ? `assistant(${item.text.length} chars): ${item.text.slice(0, 160).replace(/\n/g, " ")}`
@@ -74,6 +98,8 @@ try {
   assert(existsSync(join(scratch.cwd, marker)), "the approved command should have run");
   console.log("PASS LIVE: Claude's permission request appeared on Auto, and Allow let the command run");
 
+  await stopAndGoOn(autoId, "Claude");
+
   json("send", autoId, "--no-wait", "/reroute codex In one sentence, what did the previous assistant say the entry count was? Also remember the colour TURQUOISE-7 for later, and do not repeat it now.");
   await settle(autoId, "codex turn");
   items = await timeline(autoId);
@@ -97,6 +123,7 @@ try {
       answer: turn.filter((item) => item.type === "assistant_message").map((item) => item.text).join("\n"),
     };
   };
+  await stopAndGoOn(autoId, "Codex");
   await ask("codex follow-up", "Reply with only the word OK.");
   const claudeAgain = await ask("claude again", "/reroute claude Without using tools, which codeword did I ask you to remember at the start? Reply with only the codeword.");
   assert.match(claudeAgain.notes, /continues its earlier session in this chat/);
