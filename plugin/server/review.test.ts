@@ -43,6 +43,11 @@ describe("running a reviewer", () => {
     const next = async () => results.shift();
     return { calls, handle: { run: next, waitForFinish: next, respondToPermission: async (answer: unknown) => void calls.push(answer), cancel: async () => void calls.push("cancel"), reload: async () => void calls.push("reload") } as unknown as AgentHandle };
   };
+  it("returns an Antigravity quota failure without asking it to format the warning", async () => {
+    const limit = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h30m30s.";
+    const t = agent({ status: "idle", lastMessage: `⚠ ${limit}` }, { status: "idle", lastMessage: one });
+    expect(await runReview(t.handle, "x", 60_000, "antigravity")).toEqual({ error: `failed: ${limit}`, quota: true });
+  });
   it("asks once more when there is no answer to read, and keeps the first one if that does not help", async () => {
     const ran = (...texts: string[]) => runReview(agent(...texts.map((lastMessage) => ({ status: "idle", lastMessage }))).handle, "x", 60_000);
     expect(await ran("", one)).toEqual({ text: one });
@@ -59,5 +64,7 @@ describe("running a reviewer", () => {
     expect(await runReview(t.handle, "x", 600_000)).toEqual({ error: "took longer than 10 min and was stopped" });
     expect(t.calls).toEqual(["cancel"]);
     expect(await runReview(agent({ status: "error", error: "no login" }).handle, "x", 1_000)).toEqual({ error: "failed: no login" });
+    expect(await runReview(agent({ status: "error", error: "You've hit your 5-hour limit" }).handle, "x", 1_000))
+      .toEqual({ error: "failed: You've hit your 5-hour limit", quota: true });
   });
 });

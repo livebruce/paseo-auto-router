@@ -56,6 +56,8 @@ paseo plugin add /absolute/path/to/paseo-auto-router/plugin
 
 The first installs from the [Paseo registry](https://paseo.sh/plugins/livebruce/auto-router), which reviews each version. `paseo plugin update auto-router` then moves only to a version the registry has approved, so a new release here can take a while to reach it.
 
+To release, update the version in `plugin/package.json` and `plugin/package-lock.json`. From `plugin/`, run `npm run typecheck`, `npm test` and `npm pack --dry-run`. Publish with `npm publish --access public`. Request review of `paseo-auto-router@<version>` as the npm source for the existing `livebruce/auto-router` listing. Once the listing uses npm, Paseo opens review PRs for subsequent versions. [Paseo publishing guide](https://paseo.sh/docs/plugins/publishing)
+
 Auto works right away: until any tier has a model, it sends each new chat to the first ready provider and says so in the chat. Opening **Settings → Plugins → Auto router** changes nothing on its own; it offers **Use <provider>**, which puts that provider on the default tier.
 
 ## Quick start
@@ -187,7 +189,7 @@ The chat's note gives the reason, such as `balanced: Weekly 29% used, resets in 
 
 - **Who reviews.** A model from the **Review tier**, by default the tier that planned. It never comes from the builder's maker, and one by a third maker goes before the planner's. Between equals, Auto balances quotas. A model whose maker Auto cannot tell never counts as different.
 - **What it gets.** Your request, the approved plan, and the changes, up to 150,000 characters of diff; it reads longer files itself. It does not get the builder's explanations. What was already changed when you approved the plan is left out.
-- **What it can do.** Read. It runs in Plan mode, in a temporary copy of the workspace that is deleted afterwards, and anything it asks to do is refused. Ignored files are not in the copy, nor are untracked files such as `.env` and private keys. Auto does not start a reviewer that would work anywhere else.
+- **What it can do.** Read. It runs in Plan mode, in a temporary copy of the workspace that is deleted afterwards, and anything it asks to do is refused. Untracked ignored files are left out of the copy. Auto excludes common secret filenames such as `.env` and private-key files from both the copy and the diff, even when staged or committed. Auto does not start a reviewer that would work anywhere else.
 - **How it runs.** In the background, once per build, for up to 10 minutes, while you go on working. It shows as a subagent of the chat and is archived afterwards.
 - **What comes back.** Up to 10 findings, most serious first. **Send to builder** asks the chat's model to check them and fix what is real; **Dismiss** does nothing. If the code changed meanwhile, the result says so.
 

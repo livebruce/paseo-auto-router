@@ -1,6 +1,6 @@
 // Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers] [--serve-ui]
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,9 +129,13 @@ async function makersAndBalance() {
 
   setRouting({ ...values, review: "off" }, 4);
   const plain = run("Write a title");
+  writeFileSync(join(scratch.cwd, ".env"), "TOKEN=fixture-only\n");
+  execFileSync("git", ["add", ".env"], { cwd: scratch.cwd });
   send(plain.agentId, "/cross-review");
   await eventually(() => pending(plain.agentId, isCard), "the findings");
   assert.match(await notes(plain.agentId), /to review the uncommitted changes \(3 files\)/);
+  assert.doesNotMatch(logs(plain.agentId), /\.env|fixture-only/);
+  execFileSync("git", ["rm", "--cached", ".env"], { cwd: scratch.cwd });
   assert.equal(send(plain.agentId, "Never mind").status, "completed");
   assert.equal(await pending(plain.agentId, isCard), undefined, "a message withdraws the findings' card");
   // A restart in the middle of a review ends it: nothing of it stays behind.

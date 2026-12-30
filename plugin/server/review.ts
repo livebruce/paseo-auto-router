@@ -4,6 +4,7 @@ import type { Changes } from "./changes";
 import { realpath } from "node:fs/promises";
 import type { AgentHandle, PaseoApi } from "./types";
 import { stopTurn } from "./sdk";
+import { antigravityQuotaWarning, isQuotaExhaustion } from "./convert";
 
 type CreateOptions = Parameters<PaseoApi["agents"]["create"]>[0];
 
@@ -145,17 +146,20 @@ export async function sweepReviewers(api: PaseoApi, reviewsDir: string): Promise
 }
 
 /** Runs one review to its end. A reviewer that asks for anything is refused, and one that takes too long is stopped. */
-export async function runReview(handle: AgentHandle, prompt: string, timeoutMs: number): Promise<{ text: string } | { error: string }> {
+export async function runReview(handle: AgentHandle, prompt: string, timeoutMs: number, provider?: string): Promise<ReviewResult> {
   const until = Date.now() + timeoutMs;
   const left = () => Math.max(1, until - Date.now());
-  const first = await ask(handle, prompt, left, timeoutMs);
+  const first = await ask(handle, prompt, left, timeoutMs, provider);
   if ("error" in first || parseFindings(first.text) || left() < 2) return first;
   // Gemini, for one, can end its turn without a word after a refused command. Asked again, it answers.
-  const second = await ask(handle, ASK_AGAIN, left, timeoutMs);
+  const second = await ask(handle, ASK_AGAIN, left, timeoutMs, provider);
+  if ("quota" in second) return second;
   return "text" in second && (parseFindings(second.text) || !first.text.trim()) ? second : first;
 }
 
-async function ask(handle: AgentHandle, prompt: string, left: () => number, timeoutMs: number): Promise<{ text: string } | { error: string }> {
+type ReviewResult = { text: string } | { error: string; quota?: true };
+
+async function ask(handle: AgentHandle, prompt: string, left: () => number, timeoutMs: number, provider?: string): Promise<ReviewResult> {
   let result = await handle.run(prompt, { timeoutMs: left() });
   // Paseo refuses requests itself by the reviewer's tool policy; one it leaves open is refused here.
   while (result.status === "permission" && left() > 1) {
@@ -170,6 +174,12 @@ async function ask(handle: AgentHandle, prompt: string, left: () => number, time
     await stopTurn(handle).catch(() => undefined);
     return { error: result.status === "timeout" ? `took longer than ${Math.round(timeoutMs / 60_000) || 1} min and was stopped` : "stopped to ask for something it may not do" };
   }
-  if (result.status === "error") return { error: `failed: ${result.error ?? "unknown error"}` };
-  return { text: result.lastMessage ?? "" };
+  if (result.status === "error") {
+    const detail = result.error ?? "unknown error";
+    const error = `failed: ${detail}`;
+    return isQuotaExhaustion(detail) ? { error, quota: true } : { error };
+  }
+  const text = result.lastMessage ?? "";
+  const quota = provider === "antigravity" ? antigravityQuotaWarning(text) : undefined;
+  return quota ? { error: `failed: ${quota}`, quota: true } : { text };
 }

@@ -2281,11 +2281,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const { changes, repository, candidates, providers, trigger, built, focus } = prepared;
         const copy = join(repository.store, `copy-${randomUUID()}`);
         const failures: string[] = [];
+        const exhausted = new Set<string>();
         try {
           await mkdir(copy, { recursive: true, mode: 0o700 });
           await copyTo(repository, changes.to, copy);
           for (const candidate of candidates) {
             if (review.canceled) break;
+            if (exhausted.has(candidate.provider)) continue;
             const model = await resolveModel(deps.host(), candidate.target, providers?.get(candidate.provider)?.models).catch(() => candidate.target);
             const maker = makerOf(model, providers) ?? "Unknown";
             const name = modelLabel(providers, model);
@@ -2310,7 +2312,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const began = Date.now();
             const result = await runReview(handle, reviewPrompt({
               changes, ...(built ? { request: built.request, plan: built.plan } : session.state.lastRequest ? { request: session.state.lastRequest } : {}), ...(focus ? { focus } : {}),
-            }), deps.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS).catch((error: unknown) => ({ error: `failed: ${describeError(error)}` }));
+            }), deps.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS, candidate.provider).catch((error: unknown) => ({ error: `failed: ${describeError(error)}` }));
             await reviewer.close();
             if (review.canceled) break;
             const findings = "text" in result ? parseFindings(result.text) : null;
@@ -2319,12 +2321,17 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               outcome: "error" in result ? "failed" : !findings ? "unclear" : findings.length ? "findings" : "clean",
               ...(findings ? { findings: findings.length } : {}),
             });
-            if ("error" in result) return () => chatNote(session, "warning", `The review by ${name} ${result.error}.`);
+            if ("error" in result) {
+              if (!("quota" in result)) return () => chatNote(session, "warning", `The review by ${name} ${result.error}.`);
+              exhausted.add(candidate.provider);
+              failures.push(`${name} ${result.error}`);
+              continue;
+            }
             const moved = await snapshot(repository).then((tree) => tree !== changes.to, () => false);
             return () => showReview(session, { name, maker, findings, text: result.text, moved });
           }
-          if (!review.canceled) record(session, { type: "review", trigger, outcome: "skipped" });
-          return () => chatNote(session, "warning", `No review: ${failures.join("; ")}.`);
+          if (!review.canceled && !exhausted.size) record(session, { type: "review", trigger, outcome: "skipped" });
+          return () => chatNote(session, "warning", `No review: ${failures.map((failure) => failure.replace(/\.$/, "")).join("; ")}.`);
         } finally {
           await rm(copy, { recursive: true, force: true }).catch(() => undefined);
           forget(prepared);
