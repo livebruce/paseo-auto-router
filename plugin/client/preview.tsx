@@ -3,10 +3,13 @@ import { Text, TextInput, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { type ProviderMap, type UsageMap } from "../shared/catalog";
-import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice } from "../shared/routing";
+import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice as FullChoice } from "../shared/routing";
 import { matchRoute, tryClassifier } from "../shared/rpc";
 import { type RoutingValues } from "../shared/settings";
 import { type Theme } from "./parts";
+
+/** The daemon answers without `by`, which only the log needs. */
+type TierChoice = Omit<FullChoice, "by">;
 
 function describePlan(plan: RoutePlan): string[] {
   if (plan.error) return [plan.error];

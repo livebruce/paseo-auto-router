@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+- **An Activity tab shows how well Auto chooses.** For the last 30 days it counts how often each tier was chosen and by what (a keyword, a pattern, the classifier or the default), failed and stopped turns, typical turn time, and the classifier's answers, failures and skipped checks. Moving a chat to another tier within 3 messages counts as a correction of Auto's choice, and the last 10 are listed with the keyword behind them. A later move to a harder tier counts as work that grew. **Clear** deletes the log.
+- **The routing log says more:** how a tier was chosen, how each turn ended and how long it took, and the tokens and cost the provider reported. It still holds no message text; a matched keyword is recorded as your settings spell it.
+- **Stop cancels the turn on Paseo 0.23 or later** and leaves the model's session open. It used to close and reopen it, and still does on older versions or if the cancel fails.
+- **Classifier sessions are deleted after they answer on Paseo 0.23 or later.** At startup Auto also permanently deletes those that earlier versions could only archive. Chats that did your work are never deleted.
+- A late event from a stopped turn no longer ends the next one.
+
 ## 1.3.3
 
 - **Keywords work in Chinese, Japanese, Korean and Thai.** A keyword matched only when it stood apart from the letters around it, so `重构` missed "请重构这个模块" and `review` missed "请review这段代码". The Keywords field also splits at `，` and `、`.

@@ -6,6 +6,7 @@ import { describeEntry, providerChoices, providerLabel, type ProviderMap, type U
 import { defaultTier, isUnconfigured } from "../shared/routing";
 import { MAX_TIERS, routingSettings, RoutingValuesSchema, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
+import { ActivityTab } from "./activity-tab";
 import { ClassifierSection } from "./classifier-section";
 import { Preview } from "./preview";
 import { TierTab } from "./tier-tab";
@@ -20,6 +21,9 @@ interface EditorProps {
   compact: boolean;
 }
 
+/** Not a tier ID: those are the built-in names or start with "tier-". */
+const ACTIVITY_TAB = ":activity";
+
 function RoutingEditor({ settings, theme, providers, usage, catalogError, compact }: EditorProps) {
   const [values, setValues] = useState(settings.values);
   // Bumped to remount uncontrolled text inputs when values change from outside them.
@@ -28,7 +32,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [openPatterns, setOpenPatterns] = useState<ReadonlySet<string>>(new Set());
   const [confirmReset, setConfirmReset] = useState(false);
-  /** "overview" or a tier ID. Kept only while the screen is open; the screen opens on Overview. */
+  /** "overview", ACTIVITY_TAB or a tier ID. Kept only while the screen is open; the screen opens on Overview. */
   const [tab, setTab] = useState("overview");
   const latest = useRef(values);
   /** What this screen last saved, so its own save is not mistaken for another client's. */
@@ -164,6 +168,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
         theme={theme}
         tabs={[
           { id: "overview", label: "Overview", testID: "auto-router-tab-overview" },
+          { id: ACTIVITY_TAB, label: "Activity", testID: "auto-router-tab-activity" },
           ...values.tiers.map((tier, index) => ({
             id: tier.id,
             label: tier.name || `Tier ${index + 1}`,
@@ -171,7 +176,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             testID: `auto-router-tab-tier-${index}`,
           })),
         ]}
-        active={openTier ? openTier.id : "overview"}
+        active={openTier ? openTier.id : tab === ACTIVITY_TAB ? tab : "overview"}
         onSelect={setTab}
         onAdd={values.tiers.length < MAX_TIERS ? addTier : undefined}
       />
@@ -188,6 +193,8 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             return next;
           })
         } />
+      ) : tab === ACTIVITY_TAB ? (
+        <ActivityTab theme={theme} />
       ) : (
         <>
           {starter ? (

@@ -9,6 +9,7 @@ import {
   type QuotaState,
   type UsageMap,
 } from "./catalog";
+import type { ChoiceMethod } from "./activity";
 import { AUTO_PROVIDER_ID, isRiskyPattern, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
 
 export interface Candidate {
@@ -137,18 +138,24 @@ export function routingText(text: string): string {
   return text.replace(FENCED_CODE, "$1").replace(INLINE_CODE, " ");
 }
 
-type TierMatch = { reason: string } | { unchecked: "slow" | "not run" } | null;
+/** How a tier was picked, as data: the reason text is for people. The keyword is spelled as in the settings. */
+export interface ChosenBy {
+  method: ChoiceMethod;
+  keyword?: string;
+}
+
+type TierMatch = { reason: string; by: ChosenBy } | { unchecked: "slow" | "not run" } | null;
 
 /** Why a tier matches `text`, or null when it does not. The default tier matches nothing itself. */
 function tierMatch(values: RoutingValues, tier: Tier, text: string): TierMatch {
   if (tier.id === values.defaultTierId) return null;
   const keyword = tier.keywords.find((candidate) => matchesKeyword(text, candidate));
-  if (keyword) return { reason: `matched “${keyword}”` };
+  if (keyword) return { reason: `matched “${keyword}”`, by: { method: "keyword", keyword } };
   if (!tier.pattern || isRiskyPattern(tier.pattern)) return null;
   if (!patternTester) return { unchecked: "not run" };
   const result = patternTester(tier.pattern, text.slice(0, PATTERN_TEXT_LIMIT));
   if (result === null) return { unchecked: "slow" };
-  return result ? { reason: "matched its pattern" } : null;
+  return result ? { reason: "matched its pattern", by: { method: "pattern" } } : null;
 }
 
 /** The reason a message that matched no tier's keywords or pattern goes to the default tier. */
@@ -157,6 +164,7 @@ export const NO_MATCH_REASON = "no keywords matched";
 export interface TierChoice {
   tier: Tier;
   reason: string;
+  by: ChosenBy;
   /** Later tiers that matched too, so the user can see a close call. */
   alsoMatched: Tier[];
   /** Tiers whose pattern ran out of time, which count as not matching. */
@@ -168,18 +176,18 @@ export interface TierChoice {
 /** The first tier in display order whose keywords or pattern match; otherwise the default tier. */
 export function matchTier(values: RoutingValues, text: string): TierChoice {
   const prose = routingText(text);
-  const matched: Array<{ tier: Tier; reason: string }> = [];
+  const matched: Array<{ tier: Tier; reason: string; by: ChosenBy }> = [];
   const slow: Tier[] = [];
   const unchecked: Tier[] = [];
   for (const tier of values.tiers) {
     const result = tierMatch(values, tier, prose);
     if (!result) continue;
-    if ("reason" in result) matched.push({ tier, reason: result.reason });
+    if ("reason" in result) matched.push({ tier, reason: result.reason, by: result.by });
     else (result.unchecked === "slow" ? slow : unchecked).push(tier);
   }
   const [first, ...rest] = matched;
-  if (first) return { tier: first.tier, reason: first.reason, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
-  return { tier: defaultTier(values), reason: NO_MATCH_REASON, alsoMatched: [], slow, unchecked };
+  if (first) return { ...first, alsoMatched: rest.map((item) => item.tier), slow, unchecked };
+  return { tier: defaultTier(values), reason: NO_MATCH_REASON, by: { method: "default" }, alsoMatched: [], slow, unchecked };
 }
 
 /**
@@ -293,7 +301,7 @@ export function planRoute(values: RoutingValues, text: string, options: PlanOpti
 }
 
 /** Orders the entries of a tier already chosen by `matchTier`, here or on the daemon. */
-export function planMatched(values: RoutingValues, matched: Omit<TierChoice, "unchecked">, options: PlanOptions): RoutePlan {
+export function planMatched(values: RoutingValues, matched: Omit<TierChoice, "unchecked" | "by">, options: PlanOptions): RoutePlan {
   const plan = planTier(values, matched.tier, matched.reason, options);
   if (matched.alsoMatched.length) {
     const names = matched.alsoMatched.map((tier) => tier.name).join(", ");

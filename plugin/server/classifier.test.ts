@@ -315,26 +315,64 @@ describe("escalationPrompt", () => {
 });
 
 describe("sweepClassifiers", () => {
-  it("archives helpers left by an earlier daemon and keeps the current one", async () => {
-    const archived: string[] = [];
-    let filter: unknown;
+  /** A host with `total` helpers, the first `running` of them not archived, plus this process's own. */
+  function host({ total, running, modern, stuck = false }: { total: number; running: number; modern: boolean; stuck?: boolean }) {
+    const agents = new Map(Array.from({ length: total }, (_, index) => [`h${index}`, { id: `h${index}`, archivedAt: index < running ? null : "then" as string | null }]));
+    agents.set("mine", { id: "mine", archivedAt: null });
+    const filters: Array<Record<string, unknown>> = [];
+    const handle = (id: string) => ({
+      id,
+      run: async () => ({ status: "idle", lastMessage: "ready" }),
+      archive: async () => {
+        if (!stuck) agents.get(id)!.archivedAt = "now";
+      },
+      ...(modern
+        ? {
+            delete: async () => {
+              if (stuck) throw new Error("no");
+              agents.delete(id);
+            },
+          }
+        : {}),
+    });
     const api = {
       agents: {
-        async create() {
-          return { id: "mine", run: async () => ({ status: "idle", lastMessage: "ready" }), archive: async () => ({ archivedAt: "now" }) };
+        create: async () => handle("mine"),
+        async list({ filter, page }: { filter: Record<string, unknown>; page: { limit: number } }) {
+          filters.push(filter);
+          const shown = [...agents.values()].filter((agent) => filter.includeArchived || !agent.archivedAt);
+          // Like the host, the most recently changed come first.
+          return { entries: shown.reverse().slice(0, page.limit).map((agent) => ({ agent: { ...agent } })) };
         },
-        async list(options: { filter: unknown }) {
-          filter = options.filter;
-          return { entries: [{ agent: { id: "mine", archivedAt: null } }, { agent: { id: "old", archivedAt: null } }, { agent: { id: "gone", archivedAt: "then" } }] };
-        },
-        ref: (id: string) => ({ archive: async () => void archived.push(id) }),
+        ref: handle,
       },
     } as unknown as PaseoApi;
-    warmClassifier(api, values, providers);
-    await new Promise((done) => setTimeout(done, 5));
-    await sweepClassifiers(api);
-    expect(archived).toEqual(["old"]);
-    expect(filter).toMatchObject({ labels: { "auto-router.classifier": "1" }, includeBackground: true });
+    return { api, agents, filters };
+  }
+  async function sweep(options: Parameters<typeof host>[0]) {
+    const t = host(options);
+    warmClassifier(t.api, values, providers);
+    await settle();
+    await sweepClassifiers(t.api);
+    return t;
+  }
+
+  it("deletes every leftover helper, archived or not, past one batch, and keeps the current one", async () => {
+    const { agents, filters } = await sweep({ total: 130, running: 3, modern: true });
+    expect([...agents.keys()]).toEqual(["mine"]);
+    for (const filter of filters) expect(filter).toMatchObject({ labels: { "auto-router.classifier": "1" }, includeBackground: true });
+  });
+
+  it("archives the running ones on an older host, however many archived ones there are", async () => {
+    const { agents } = await sweep({ total: 130, running: 3, modern: false });
+    expect(agents.size).toBe(131);
+    expect([...agents.values()].filter((agent) => !agent.archivedAt).map((agent) => agent.id)).toEqual(["mine"]);
+  });
+
+  it("stops when helpers cannot be removed", async () => {
+    const { agents, filters } = await sweep({ total: 60, running: 2, modern: true, stuck: true });
+    expect(agents.size).toBe(61);
+    expect(filters.length).toBeLessThan(6);
   });
 });
 

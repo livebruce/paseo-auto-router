@@ -3,7 +3,8 @@ import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
 import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
-import { matchRoute, tryClassifier } from "./shared/rpc";
+import { summarize } from "./shared/activity";
+import { clearActivity, matchRoute, readActivity, tryClassifier } from "./shared/rpc";
 import { matchTier, setPatternTester, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
 import { createRouteLog } from "./server/route-log";
@@ -72,9 +73,19 @@ export default function contribute(server: PluginServerContext) {
     const matched = matchTier(values, text);
     return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id) };
   });
+  const log = createRouteLog();
+  server.handle(readActivity, async () => {
+    const state = await settings.read();
+    if (state.status === "invalid") throw new Error(`Auto settings are invalid: ${state.error}`);
+    return summarize(await log.read(), state.values);
+  });
+  server.handle(clearActivity, async () => {
+    await log.clear();
+    return {};
+  });
   server.registerProvider(
     createAutoProvider({
-      record: createRouteLog().record,
+      record: log.record,
       host() {
         if (!api) throw new Error("Auto has not opened a Paseo agent yet");
         return api;

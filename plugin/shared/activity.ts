@@ -1,0 +1,171 @@
+/** What the Activity tab shows, worked out from the routing log. */
+import { z } from "zod";
+import type { RoutingValues } from "./settings";
+
+export const ACTIVITY_DAYS = 30;
+/** A user's move after more messages than this on Auto's choice means the work grew, not that Auto chose wrongly. */
+export const CORRECTION_MESSAGES = 3;
+const RECENT_CORRECTIONS = 10;
+
+const METHODS = ["keyword", "pattern", "classifier", "default"] as const;
+/** How Auto picked a tier. */
+export type ChoiceMethod = (typeof METHODS)[number];
+
+const MoveSchema = z.object({
+  tier: z.string(),
+  tierId: z.string(),
+  method: z.enum(METHODS),
+  keyword: z.string().optional(),
+  messages: z.number(),
+  direction: z.enum(["up", "down"]).optional(),
+});
+/** The user's first move to another tier after Auto's choice, and the choice it left. */
+export type TierMove = z.infer<typeof MoveSchema>;
+
+/** The parts of the log Activity reads. Fields that 1.3 did not write are optional. */
+const EntrySchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("classify"),
+    at: z.string(),
+    outcome: z.enum(["answered", "stay", "failed", "not-ready", "paused", "slow"]),
+    ms: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal("route"),
+    at: z.string(),
+    cause: z.string(),
+    tier: z.string().optional(),
+    tierId: z.string().optional(),
+    chosenBy: z.enum(["auto", "user"]).optional(),
+    method: z.enum(METHODS).optional(),
+    move: MoveSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("turn"),
+    at: z.string(),
+    tier: z.string().optional(),
+    tierId: z.string().optional(),
+    outcome: z.enum(["completed", "failed", "stopped"]),
+    ms: z.number().optional(),
+  }),
+  z.object({ type: z.literal("choice"), at: z.string(), about: z.string(), choice: z.string() }),
+  z.object({ type: z.literal("quota"), at: z.string() }),
+]);
+export type LogEntry = z.infer<typeof EntrySchema>;
+
+/** Reads the log's lines, leaving out any that are damaged or of a kind this version does not know. */
+export function parseLog(text: string): LogEntry[] {
+  return text.split("\n").flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      const parsed = EntrySchema.safeParse(JSON.parse(line));
+      return parsed.success && Number.isFinite(Date.parse(parsed.data.at)) ? [parsed.data] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+const count = z.number();
+export const ActivitySchema = z.object({
+  empty: z.boolean(),
+  /** When the data starts, if that is less than the whole period ago. */
+  since: z.string().nullable(),
+  tiers: z.array(
+    z.object({
+      key: z.string(),
+      name: z.string(),
+      removed: z.boolean(),
+      chosen: count,
+      up: count,
+      down: count,
+      grew: count,
+      failed: count,
+      stopped: count,
+      typicalMs: z.number().nullable(),
+    }),
+  ),
+  methods: z.array(z.object({ method: z.enum([...METHODS, "unrecorded"]), chosen: count, up: count, down: count })),
+  classifier: z.object({ on: z.boolean(), answered: count, failed: count, skipped: count, typicalMs: z.number().nullable(), accepted: count, declined: count }),
+  corrections: z.array(
+    z.object({ at: z.string(), from: z.string(), to: z.string(), direction: z.enum(["up", "down"]), method: z.enum(METHODS), keyword: z.string().optional() }),
+  ),
+});
+export type Activity = z.infer<typeof ActivitySchema>;
+type TierActivity = Activity["tiers"][number];
+
+function median(values: number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return Math.round(sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2);
+}
+
+/** Counts the last 30 days. Tiers keep their current order and names; removed ones follow. */
+export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, "tiers" | "classifier">, now = Date.now()): Activity {
+  const start = now - ACTIVITY_DAYS * 24 * 3_600_000;
+  const entries = log.filter((entry) => Date.parse(entry.at) >= start).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+
+  const row = (key: string, name: string, removed: boolean): TierActivity & { times: number[] } =>
+    ({ key, name, removed, chosen: 0, up: 0, down: 0, grew: 0, failed: 0, stopped: 0, typicalMs: null, times: [] });
+  const tiers = new Map(values.tiers.map((tier) => [tier.id, row(tier.id, tier.name, false)]));
+  /** Entries from before 1.4 name a tier without its ID. */
+  const tierOf = (id: string | undefined, name: string | undefined) => {
+    const known = id ? tiers.get(id) : values.tiers.map((tier) => tiers.get(tier.id)!).find((tier) => tier.name === name);
+    if (known) {
+      if (known.removed && name) known.name = name;
+      return known;
+    }
+    const key = id ?? `name:${name}`;
+    const gone = tiers.get(key) ?? row(key, name ?? key, true);
+    tiers.set(key, gone);
+    return gone;
+  };
+  const methods = new Map(([...METHODS, "unrecorded"] as const).map((method) => [method, { method, chosen: 0, up: 0, down: 0 }]));
+  const classifier: Activity["classifier"] = { on: values.classifier.mode === "model", answered: 0, failed: 0, skipped: 0, typicalMs: null, accepted: 0, declined: 0 };
+  const answerTimes: number[] = [];
+  const corrections: Array<{ at: string; from: TierActivity; to: TierActivity; direction: "up" | "down"; method: ChoiceMethod; keyword?: string }> = [];
+
+  for (const entry of entries) {
+    if (entry.type === "route") {
+      // 1.3 did not say who chose; only these two causes were always Auto.
+      const before14 = !entry.tierId && (entry.cause === "first-message" || entry.cause === "new-task");
+      if (entry.tier && (entry.chosenBy === "auto" || before14)) {
+        tierOf(entry.tierId, entry.tier).chosen += 1;
+        methods.get(entry.method ?? "unrecorded")!.chosen += 1;
+      }
+      const { move } = entry;
+      if (!move?.direction || !entry.tier) continue;
+      const from = tierOf(move.tierId, move.tier);
+      if (move.messages <= CORRECTION_MESSAGES) {
+        from[move.direction] += 1;
+        methods.get(move.method)![move.direction] += 1;
+        corrections.push({ at: entry.at, from, to: tierOf(entry.tierId, entry.tier), direction: move.direction, method: move.method, ...(move.keyword ? { keyword: move.keyword } : {}) });
+      } else if (move.direction === "up") from.grew += 1;
+    } else if (entry.type === "turn") {
+      if (!entry.tier) continue;
+      const tier = tierOf(entry.tierId, entry.tier);
+      if (entry.outcome !== "completed") tier[entry.outcome] += 1;
+      else if (entry.ms !== undefined) tier.times.push(entry.ms);
+    } else if (entry.type === "classify") {
+      if (entry.outcome === "answered" || entry.outcome === "stay") {
+        classifier.answered += 1;
+        if (entry.ms !== undefined) answerTimes.push(entry.ms);
+      } else if (entry.outcome === "failed") classifier.failed += 1;
+      else classifier.skipped += 1;
+    } else if (entry.type === "choice" && entry.about === "harder-tier") {
+      if (entry.choice === "switch") classifier.accepted += 1;
+      else if (entry.choice === "keep") classifier.declined += 1;
+    }
+  }
+  classifier.typicalMs = median(answerTimes);
+  const reachesBack = log.some((entry) => Date.parse(entry.at) < start);
+  return {
+    empty: entries.length === 0,
+    since: reachesBack ? null : (entries[0]?.at ?? null),
+    tiers: [...tiers.values()].map(({ times, ...tier }) => ({ ...tier, typicalMs: median(times) })),
+    methods: [...methods.values()].filter((item) => item.method !== "unrecorded" || item.chosen > 0),
+    classifier,
+    corrections: corrections.slice(-RECENT_CORRECTIONS).reverse().map(({ from, to, ...rest }) => ({ ...rest, from: from.name, to: to.name })),
+  };
+}

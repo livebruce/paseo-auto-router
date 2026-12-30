@@ -4,7 +4,7 @@
  * thinking level, sees only the typed text, and has a hard deadline. Any failure leaves the chat
  * on the default tier, and the reason says so.
  *
- * Each question gets a helper of its own, which is archived after its one answer, so no chat's
+ * Each question gets a helper of its own, which is removed after its one answer, so no chat's
  * message is ever in the context of another chat's question. A provider session's first answer
  * takes several seconds (7.5 s measured for Claude Haiku), even when the agent was created earlier,
  * while a later one takes about a second. So one helper is started ahead of the next question and
@@ -19,6 +19,7 @@ import { modelOf, providerMap, providerProblem, type ProviderInfo, type Provider
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
 import { describeError, providerModesOf } from "./convert";
+import { canDelete, removeHelper } from "./sdk";
 import type { PaseoApi } from "./types";
 
 export const CLASSIFIER_TIMEOUT_MS = 8_000;
@@ -193,7 +194,7 @@ interface Helper {
 }
 /** Started helpers waiting for their one question, at most one per purpose. */
 const spares = new Map<Purpose, Helper>();
-/** Every helper not yet archived, including those answering. */
+/** Every helper not yet removed, including those answering. */
 const live = new Set<Helper>();
 /** The next try at a waiting helper that failed to start, and how many tries failed in a row. */
 const retries = new Map<Purpose, { key: string; failures: number; timer?: ReturnType<typeof setTimeout> }>();
@@ -263,8 +264,7 @@ function retire(helper: Helper) {
   helper.retired = true;
   live.delete(helper);
   for (const [purpose, spare] of spares) if (spare === helper) spares.delete(purpose);
-  // Archiving also stops a helper that is still answering.
-  void helper.handle.then((handle) => handle.archive()).catch(() => undefined);
+  void helper.handle.then(removeHelper).catch(() => undefined);
 }
 
 function within<T>(ms: number, work: Promise<T>): Promise<T> {
@@ -344,7 +344,7 @@ function take(api: PaseoApi, target: Target, purpose: Purpose): Helper {
   return helper;
 }
 
-/** Asks one question with a deadline, then archives the helper whatever the outcome. */
+/** Asks one question with a deadline, then removes the helper whatever the outcome. */
 async function ask(helper: Helper, prompt: string, timeoutMs: number): Promise<RunResult | "timeout"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"timeout">((done) => {
@@ -390,30 +390,43 @@ export function classifierReady(api: PaseoApi, values: RoutingValues, providers:
   return false;
 }
 
+/** Helpers looked up and removed at a time. */
+const SWEEP_BATCH = 50;
+
 /**
- * Archives classifier helpers this plugin process does not own, such as one left running when the
- * daemon was killed. Called once, when the plugin first gets the Paseo API.
+ * Removes classifier helpers this plugin process does not own: one left running when the daemon was
+ * killed and, on a host that can delete agents, those that earlier versions could only archive.
+ * Called once, when the plugin first gets the Paseo API.
  */
 export async function sweepClassifiers(api: PaseoApi): Promise<void> {
-  const owned = new Set<string>();
-  for (const helper of [...live]) {
-    const handle = await helper.handle.catch(() => null);
-    const id = handle?.id;
-    if (id) owned.add(id);
-  }
-  const listed = await api.agents.list({
-    includeBackground: true,
-    filter: { labels: { [CLASSIFIER_LABEL]: "1" }, includeBackground: true },
-    page: { limit: 50 },
-  });
-  await Promise.all(
-    listed.entries
-      .filter((entry) => !owned.has(entry.agent.id) && !entry.agent.archivedAt)
-      .map((entry) => api.agents.ref(entry.agent.id).archive().catch(() => undefined)),
-  );
+  await sweep(api, false);
+  await sweep(api, true);
 }
 
-/** Archives every helper, when the plugin stops. */
+async function sweep(api: PaseoApi, includeArchived: boolean): Promise<void> {
+  const tried = new Set<string>();
+  // Each batch must name a helper not tried before, so ones that cannot be removed end the sweep.
+  for (;;) {
+    const listed = await api.agents.list({
+      includeBackground: true,
+      filter: { labels: { [CLASSIFIER_LABEL]: "1" }, includeBackground: true, ...(includeArchived ? { includeArchived } : {}) },
+      page: { limit: SWEEP_BATCH },
+    });
+    // Read after the list, so a helper that started meanwhile counts as owned.
+    const owned = new Set<string>();
+    for (const helper of [...live]) {
+      const id = (await helper.handle.catch(() => null))?.id;
+      if (id) owned.add(id);
+    }
+    const left = listed.entries.map(({ agent }) => agent).filter((agent) => !owned.has(agent.id) && !tried.has(agent.id) && (includeArchived || !agent.archivedAt));
+    // An archived helper is already as gone as an older host can make it.
+    if (left.length === 0 || (includeArchived && !canDelete(api.agents.ref(left[0]!.id)))) return;
+    for (const agent of left) tried.add(agent.id);
+    await Promise.all(left.map((agent) => removeHelper(api.agents.ref(agent.id)).catch(() => undefined)));
+  }
+}
+
+/** Removes every helper, when the plugin stops. */
 export function closeClassifiers(): void {
   slow = { model: "", timeouts: 0, until: 0 };
   for (const purpose of [...retries.keys()]) cancelRetry(purpose);

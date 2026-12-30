@@ -1,7 +1,7 @@
 // Usage: node test/e2e/ui.test.mjs /absolute/npm-prefix-with-@getpaseo/cli-and-playwright-core
 // Drives the daemon's bundled web UI in headless Chrome. Set PASEO_E2E_CHROME for another browser path.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createScratch, ROUTING } from "./harness.mjs";
@@ -95,7 +95,12 @@ try {
   await openSettings();
   await page.getByTestId("auto-router-settings").waitFor();
   const tabs = page.getByRole("tab");
-  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Broken first", "Quota", "Planning", "Default"]);
+  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Activity", "Broken first", "Quota", "Planning", "Default"]);
+  // Nothing has been routed yet.
+  await page.getByTestId("auto-router-tab-activity").click();
+  await page.getByTestId("auto-router-activity-period").getByText("Nothing recorded yet").waitFor();
+  assert.equal(await page.getByTestId("auto-router-activity-clear").count(), 0, "nothing to clear");
+  await page.getByTestId("auto-router-tab-overview").click();
   await page.getByTestId("auto-router-overview-tier-2").getByText(/Main: fixture-planner\/fixture \(thinking: High\) \+ 1 more · 2 keywords · in order/).waitFor();
   await (await field("auto-router-preview-input")).fill("Please review this");
   await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();
@@ -137,7 +142,7 @@ try {
   await page.getByText("Fix the highlighted fields to save").waitFor();
   await (await field("auto-router-tier-4-pattern")).fill("\\bchangelog\\b");
   await page.getByTestId("auto-router-tier-4-left").click();
-  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Broken first", "Quota", "Planning", "Docs", "Default"]);
+  assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Activity", "Broken first", "Quota", "Planning", "Docs", "Default"]);
 
   await page.getByTestId("auto-router-tab-overview").click();
   await (await field("auto-router-preview-input")).fill("Update the docs");
@@ -271,7 +276,47 @@ try {
   await page.screenshot({ path: join(scratch.root, "auto-chat.png") });
   console.log("PASS UI: /reroute appeared in the composer, moved the chat with a handoff, and the next message stayed");
 
+  // Activity: a chat moved to another tier right after Auto's choice shows as a correction.
+  await page.goto(url);
+  await openWorkspace();
+  await openDraft();
+  await chooseModel("auto-router", "auto");
+  await send("Review the seating");
+  await reply("fixture-planner", "Review the seating");
+  await send("/reroute default Do it there.");
+  await reply("fixture-builder", "Do it there.", { attachments: "handoff-summary" });
+  await stop.waitFor({ state: "hidden" });
   await openSettings();
+  await page.getByTestId("auto-router-tab-activity").click();
+  const row = (id) => page.getByTestId(`auto-router-activity-${id}`);
+  await row("period").getByText(/^Since .+, when the log starts$/).waitFor();
+  await row("tier-2").getByText(/Chosen 1 · Corrected up 0, down 1 · Work grew 0 · Failed turns 0 · Stopped turns 0 · Typical turn [\d.]+ s/).waitFor();
+  // The Docs chat was also stopped once and then moved to a named model, which corrects nothing.
+  await row("tier-3").getByText(/Chosen 1 · Corrected up 0, down 0 · Work grew 0 · Failed turns 0 · Stopped turns 1 · Typical turn/).waitFor();
+  await row("method-keyword").getByText("Chosen 2 · Corrected up 0, down 1").waitFor();
+  await row("classifier").getByText("Choose A model under Classifier on Overview to use one.").waitFor();
+  await row("correction-0").getByText("Planning → Default").waitFor();
+  await row("correction-0").getByText("Down · Auto chose Planning by the keyword “review”").waitFor();
+  await page.screenshot({ path: join(scratch.root, "activity.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrow = page.getByTestId("auto-router-activity-tier-2");
+  if (await narrow.isVisible()) {
+    const box = await narrow.boundingBox();
+    assert(box.x >= 0 && box.x + box.width <= 390, `a tier's row fits a phone: ${JSON.stringify(box)}`);
+  }
+  await page.screenshot({ path: join(scratch.root, "activity-phone.png"), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 950 });
+  const logFile = join(scratch.home, "plugin-data/auto-router/routing.jsonl");
+  const press = (name) => row("clear").getByRole("button", { name, exact: true }).click();
+  await press("Clear");
+  await page.getByText("Clear all recorded activity?").waitFor();
+  assert(existsSync(logFile), "one press clears nothing");
+  await press("Confirm clear");
+  await row("period").getByText("Nothing recorded yet").waitFor();
+  assert(!existsSync(logFile), "the log is gone");
+  console.log("PASS UI: Activity was empty at first, then counted choices, a stopped turn and a correction with its keyword; Clear asked first and deleted the log");
+
+  await page.getByTestId("auto-router-tab-overview").click();
   await page.getByTestId("auto-router-advanced").getByRole("button").first().click();
   await page.getByTestId("auto-router-reset").getByRole("button").first().click();
   await page.getByText("Reset every tier and setting?").waitFor();

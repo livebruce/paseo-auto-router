@@ -1,6 +1,8 @@
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { closeClassifiers } from "./classifier";
+import { createPatternTester } from "./pattern";
+import { setPatternTester } from "../shared/routing";
 import type { RouteEvent } from "./route-log";
 import type { UsageInfo } from "../shared/catalog";
 import { RoutingValuesSchema, type RoutingValues } from "../shared/settings";
@@ -22,6 +24,11 @@ class FakeAgent {
   deleted = false;
   reloads = 0;
   reloadError?: Error;
+  /** On Paseo 0.23 an agent can also be cancelled and deleted. */
+  modern = false;
+  cancels = 0;
+  cancelError?: Error;
+  deleteError?: Error;
   /** Prompts given to `run`, for the classifier helper. */
   asked: string[] = [];
   /** This chat's rows, oldest first, when a test needs more than one. */
@@ -30,6 +37,7 @@ class FakeAgent {
   options: Record<string, unknown> = {};
   activeTurn: { turnId: string } | null = null;
   lastError: string | null = null;
+  lastUsage?: Record<string, unknown>;
   /** Holds `send` until released, to test what happens meanwhile. */
   sendGate?: Promise<void>;
   sendError?: Error;
@@ -47,6 +55,18 @@ class FakeAgent {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const agent = this;
     return {
+      ...(agent.modern
+        ? {
+            async cancel() {
+              agent.cancels++;
+              if (agent.cancelError) throw agent.cancelError;
+            },
+            async delete() {
+              if (agent.deleteError) throw agent.deleteError;
+              agent.deleted = true;
+            },
+          }
+        : {}),
       id: agent.id,
       async refresh() {
         if (agent.deleted) return null;
@@ -56,6 +76,7 @@ class FakeAgent {
             archivedAt: agent.archived ? "now" : null,
             activeTurn: agent.activeTurn,
             lastError: agent.lastError,
+            lastUsage: agent.lastUsage,
             currentModeId: agent.config.modeId ?? null,
             thinkingOptionId: agent.config.thinkingOptionId ?? null,
             options: agent.options,
@@ -157,7 +178,8 @@ async function setup({
   usage = [],
   snapshot = () => PROVIDERS,
   modesWaitMs,
-}: { snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+  modern = false,
+}: { modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -171,11 +193,13 @@ async function setup({
         if (input.background) {
           const helper = new FakeAgent(`helper${++count}`, input.config);
           helper.reply = classifierReply;
+          helper.modern = modern;
           helpers.push(helper);
           return helper.handle();
         }
         const agent = new FakeAgent(`d${++count}`, input.config);
         agent.metadata = input.metadata ?? {};
+        agent.modern = modern;
         agents.set(agent.id, agent);
         created.push(agent);
         await create?.(agent);
@@ -1586,5 +1610,289 @@ describe("where the summary goes", () => {
     await until(() => t.created[1]?.sent.length === 1 || t.turnState("task").includes("failed"), "the resume");
     const [summary] = t.created[1]!.sent[0]!.options.attachments as Array<{ text: string }>;
     expect(summary!.text).toContain("END-MARKER");
+  });
+});
+
+describe("Stop", () => {
+  async function working(modern: boolean) {
+    const t = await setup({ modern });
+    await t.open();
+    await t.prompt("m1", "Hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    const stop = () => t.send({ type: "session.interrupt", requestId: t.nextId(), sessionId: "s1" });
+    return { ...t, delegate, stop };
+  }
+
+  it("cancels the turn where the host can, without reopening the session", async () => {
+    const t = await working(true);
+    await t.stop();
+    await until(() => t.turnState("m1").includes("canceled"));
+    expect([t.delegate.cancels, t.delegate.reloads]).toEqual([1, 0]);
+  });
+
+  it("reloads on an older host", async () => {
+    const t = await working(false);
+    await t.stop();
+    await until(() => t.turnState("m1").includes("canceled"));
+    expect([t.delegate.cancels, t.delegate.reloads]).toEqual([0, 1]);
+    expect(t.notes().join()).not.toContain("could not stop");
+  });
+
+  it("reloads when the cancel fails, and says so only when both fail", async () => {
+    const t = await working(true);
+    t.delegate.cancelError = new Error("no");
+    await t.stop();
+    await until(() => t.turnState("m1").includes("canceled"));
+    expect([t.delegate.cancels, t.delegate.reloads]).toEqual([1, 1]);
+    expect(t.notes().join()).not.toContain("could not stop");
+
+    const worse = await working(true);
+    worse.delegate.cancelError = new Error("no");
+    worse.delegate.reloadError = new Error("gone");
+    await worse.stop();
+    await until(() => worse.turnState("m1").includes("canceled"));
+    expect(worse.notes().join()).toContain("Auto could not stop the delegate: gone");
+  });
+
+  it.each([
+    { type: "turn_failed", turnId: "t1", error: "aborted" },
+    { type: "turn_canceled", turnId: "t1" },
+    { type: "turn_started", turnId: "t1" },
+    { type: "turn_completed", turnId: "t1" },
+  ])("keeps a late $type of the stopped turn out of the next one", async (late) => {
+    const t = await working(true);
+    await t.stop();
+    await until(() => t.turnState("m1").includes("canceled"));
+    await t.prompt("m2", "Next");
+    await until(() => t.delegate.sent.length === 2);
+    t.delegate.emit(late);
+    expect(t.turnState("m2")).toEqual(["started"]);
+    t.delegate.emit({ type: "turn_started", turnId: "t2" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t2" });
+    expect(t.turnState("m2")).toEqual(["started", "completed"]);
+  });
+});
+
+describe("what the log records", () => {
+  const TIERS = RoutingValuesSchema.parse({
+    tiers: [
+      { id: "complex", name: "Complex", keywords: ["Plan"], entries: [{ id: "c1", provider: "claude", model: "opus", thinking: "high" }] },
+      { id: "medium", name: "Medium", entries: [{ id: "m1", provider: "codex", model: "gpt" }, { id: "m2", provider: "claude", model: "opus" }] },
+      { id: "simple", name: "Simple", keywords: ["typo"], pattern: "rena[m]e \\w+", entries: [{ id: "s1", provider: "antigravity", model: "gemini-4-neon" }] },
+    ],
+    defaultTierId: "medium",
+  });
+  const withModel = (extra: object = {}) => RoutingValuesSchema.parse({ ...TIERS, classifier: { mode: "model", provider: "claude", model: "opus" }, ...extra });
+  type Kit = Awaited<ReturnType<typeof setup>>;
+  const routes = (t: Kit) => t.recorded.filter((event) => event.type === "route");
+  const turns = (t: Kit) => t.recorded.filter((event) => event.type === "turn");
+  const holder = (t: Kit) => [...t.agents.values()].find((agent) => agent.id === t.persisted()?.persistence.data.binding?.delegateId)!;
+  let ids = 0;
+  /** Sends a message and lets the model that got it finish. */
+  async function say(t: Kit, text: string) {
+    const id = `say-${++ids}`;
+    const total = () => [...t.agents.values()].reduce((sum, agent) => sum + agent.sent.length, 0);
+    const before = total();
+    if (text.startsWith("/reroute")) await t.command(id, "reroute", text.slice(9));
+    else await t.prompt(id, text);
+    await until(() => total() === before + 1, `a model to get "${text}"`);
+    await new Promise((done) => setTimeout(done, 1));
+    holder(t).emit({ type: "turn_started", turnId: id });
+    holder(t).emit({ type: "turn_completed", turnId: id });
+    await until(() => t.turnState(id).includes("completed"), `the end of "${text}"`);
+  }
+  async function chat(first: string, options: Parameters<typeof setup>[0] = {}) {
+    const t = await setup({ values: TIERS, ...options });
+    await t.open();
+    await say(t, first);
+    return t;
+  }
+
+  it("says how Auto chose, with the keyword as the settings spell it", async () => {
+    setPatternTester(createPatternTester());
+    try {
+      expect(routes(await chat("please PLAN it"))).toMatchObject([{ chosenBy: "auto", method: "keyword", keyword: "Plan", tier: "Complex", tierId: "complex" }]);
+      const pattern = routes(await chat("rename customerSecret"));
+      expect(pattern).toMatchObject([{ chosenBy: "auto", method: "pattern", tierId: "simple" }]);
+      expect(pattern[0]).not.toHaveProperty("keyword");
+      expect(routes(await chat("hello"))).toMatchObject([{ chosenBy: "auto", method: "default", tierId: "medium" }]);
+      expect(routes(await chat("hello", { values: withModel(), classifierReply: '{"tier":"Simple"}' }))).toMatchObject([{ method: "classifier", tierId: "simple" }]);
+      closeClassifiers();
+      // Two tiers match and the classifier has no answer, so the first match is used.
+      expect(routes(await chat("plan the typo", { values: withModel(), classifierReply: "?" }))).toMatchObject([{ method: "keyword", keyword: "Plan", tierId: "complex" }]);
+    } finally {
+      setPatternTester(null);
+    }
+  });
+
+  it("counts the messages before the user's first move, and judges only that move", async () => {
+    const t = await chat("hello");
+    await say(t, "more");
+    await say(t, "/reroute complex go on");
+    await say(t, "/reroute simple");
+    const [, up, down] = routes(t);
+    expect(up).toMatchObject({ cause: "reroute", chosenBy: "user", fromTierId: "medium", tierId: "complex", move: { tierId: "medium", tier: "Medium", method: "default", messages: 2, direction: "up" } });
+    expect(down).toMatchObject({ chosenBy: "user", fromTierId: "complex", tierId: "simple" });
+    expect(down).not.toHaveProperty("move");
+  });
+
+  it("keeps the count over a restart and counts messages sent mid-turn", async () => {
+    const t = await chat("fix the typo");
+    await t.prompt("held", "and more");
+    await until(() => holder(t).sent.length === 2);
+    holder(t).emit({ type: "turn_started", turnId: "held" });
+    await until(() => t.persisted()?.persistence.data.choice.messages === 2);
+    await t.prompt("mid", "also this", { delivery: "steer" });
+    await until(() => t.persisted()?.persistence.data.choice.messages === 3);
+    holder(t).emit({ type: "turn_completed", turnId: "held" });
+    const saved = t.persisted()!.persistence.data;
+
+    const later = await setup({ values: TIERS });
+    later.agents.set(saved.binding.delegateId, new FakeAgent(saved.binding.delegateId));
+    await later.open(saved);
+    await say(later, "/reroute medium");
+    expect(routes(later)).toMatchObject([{ move: { method: "keyword", keyword: "typo", messages: 3, direction: "up" } }]);
+  });
+
+  it("does not judge a move within the tier, to a named model, or by /reroute alone", async () => {
+    const t = await chat("hello");
+    await say(t, "/reroute medium");
+    await say(t, "/reroute");
+    await say(t, "/reroute antigravity/gemini-4-neon");
+    expect(routes(t)).toHaveLength(4);
+    for (const route of routes(t).slice(1)) expect(route).not.toHaveProperty("move");
+    expect(routes(t)[3]).not.toHaveProperty("chosenBy");
+    expect(routes(t)[3]).not.toHaveProperty("tierId");
+    // The user has still not picked another tier, so the next one is judged against Auto's choice.
+    await say(t, "/reroute complex");
+    expect(routes(t)[4]).toMatchObject({ move: { tierId: "medium", direction: "up", messages: 1 } });
+  });
+
+  it("does not call a new chat's /reroute <tier> Auto's choice", async () => {
+    const t = await chat("/reroute complex do it");
+    expect(routes(t)).toMatchObject([{ chosenBy: "user", tierId: "complex" }]);
+    expect(t.persisted()!.persistence.data.choice).toBeUndefined();
+  });
+
+  const LONG = "Design the multi-node storage migration and review every consumer of the old format";
+  const harder = '{"tier":"Medium","escalate":true,"why":"migration"}';
+  const settle = () => new Promise((done) => setTimeout(done, 5));
+
+  it("judges an accepted harder-tier offer like a /reroute", async () => {
+    const t = await chat("fix the typo", { values: withModel({ escalate: "ask" }), classifierReply: harder });
+    await settle();
+    await t.prompt("offer", LONG);
+    await until(() => t.events.some((event) => event.type === "session.permission"));
+    const question = t.events.find((event) => event.type === "session.permission") as { request: { id: string } };
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: question.request.id, response: { behavior: "allow", selectedActionId: "switch" } });
+    await until(() => routes(t).length === 2);
+    expect(routes(t)[1]).toMatchObject({ cause: "harder-tier", chosenBy: "user", move: { tierId: "simple", keyword: "typo", messages: 1, direction: "up" } });
+  });
+
+  it("takes an automatic harder-tier switch as a new choice, which the user can correct", async () => {
+    const t = await chat("fix the typo", { values: withModel({ escalate: "auto" }), classifierReply: harder });
+    await settle();
+    await say(t, LONG);
+    expect(routes(t)[1]).toMatchObject({ cause: "harder-tier", chosenBy: "auto", method: "classifier", tierId: "medium" });
+    expect(routes(t)[1]).not.toHaveProperty("move");
+    await say(t, "/reroute simple");
+    expect(routes(t)[2]).toMatchObject({ move: { tierId: "medium", method: "classifier", messages: 1, direction: "down" } });
+  });
+
+  it("records each turn's end, time and usage as reported", async () => {
+    const t = await setup({ values: TIERS });
+    await t.open();
+    await t.prompt("a", "hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    delegate.emit({ type: "turn_started", turnId: "a" });
+    delegate.emit({ type: "turn_completed", turnId: "a", usage: { inputTokens: 5, totalCostUsd: 0.25, note: "x" } });
+    await until(() => t.turnState("a").includes("completed"));
+    await t.prompt("b", "again");
+    await until(() => delegate.sent.length === 2);
+    delegate.emit({ type: "turn_started", turnId: "b" });
+    // Paseo keeps what a provider reported last on the agent; for a turn that failed it may be an older turn's.
+    delegate.lastUsage = { inputTokens: 7, outputTokens: 3 };
+    delegate.emit({ type: "turn_failed", turnId: "b", error: "secret detail" });
+    await t.prompt("c", "again");
+    await until(() => delegate.sent.length === 3);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => t.turnState("c").includes("canceled"));
+    const where = { chat: "auto-1", tier: "Medium", tierId: "medium", model: "codex/gpt", ms: expect.any(Number) };
+    expect(turns(t)).toEqual([
+      { type: "turn", outcome: "completed", ...where, usage: { inputTokens: 5, totalCostUsd: 0.25 } },
+      { type: "turn", outcome: "failed", ...where },
+      { type: "turn", outcome: "stopped", ...where },
+    ]);
+    await say(t, "once more");
+    await until(() => turns(t).length === 4);
+    expect(turns(t)[3]).toEqual({ type: "turn", outcome: "completed", ...where, usage: { inputTokens: 7, outputTokens: 3 } });
+  });
+
+  it("records a turn stopped before a model had it without a tier or a time", async () => {
+    const start = gate();
+    const t = await setup({ values: TIERS, create: () => start.promise });
+    await t.open();
+    await t.prompt("a", "hello");
+    await until(() => t.created.length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    start.release();
+    await until(() => t.created[0]!.archived);
+    expect(t.recorded).toEqual([{ type: "turn", outcome: "stopped", chat: "auto-1" }]);
+  });
+
+  it("counts a turn resumed after quota as one, and its move as nobody's choice", async () => {
+    const t = await setup({ values: RoutingValuesSchema.parse({ ...TIERS, resumeOnQuota: true }), usage: [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }] });
+    await t.open();
+    await t.prompt("a", "hello");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "x" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "x", error: "You've hit your 5-hour limit" });
+    await until(() => t.created[1]?.sent.length === 1);
+    t.created[1]!.emit({ type: "turn_started", turnId: "y" });
+    t.created[1]!.emit({ type: "turn_completed", turnId: "y" });
+    await until(() => t.turnState("a").includes("completed"));
+    await until(() => turns(t).length > 0);
+    expect(turns(t)).toMatchObject([{ outcome: "completed", model: "claude/opus" }]);
+    expect(routes(t)[1]).toMatchObject({ cause: "quota-exhausted", fromTierId: "medium", tierId: "medium" });
+    expect(routes(t)[1]).not.toHaveProperty("chosenBy");
+    expect(t.persisted()!.persistence.data.choice.messages).toBe(1);
+  });
+
+  it("holds none of the message, whichever way it was routed", async () => {
+    setPatternTester(createPatternTester());
+    try {
+      const secret = "zebraquartz";
+      for (const text of [`plan the ${secret}`, `rename ${secret}`, `hello ${secret}`]) {
+        closeClassifiers();
+        const t = await chat(text, { values: withModel(), classifierReply: `{"tier":"Simple","why":"${secret}"}` });
+        await say(t, `/reroute medium look at ${secret}`);
+        expect(t.recorded.length).toBeGreaterThan(3);
+        expect(JSON.stringify(t.recorded)).not.toContain(secret);
+      }
+    } finally {
+      setPatternTester(null);
+    }
+  });
+
+  it("archives a helper it cannot delete", async () => {
+    const t = await setup({ modern: true, values: withModel(), classifierReply: '{"tier":"Simple"}' });
+    await t.open();
+    await until(() => t.helpers.length === 1);
+    t.helpers[0]!.deleteError = new Error("no");
+    await say(t, "hello");
+    await until(() => t.helpers[0]!.archived);
+    expect(t.helpers[0]!.deleted).toBe(false);
+  });
+
+  it("deletes the helper that answered and never a delegate", async () => {
+    const t = await chat("hello", { modern: true, values: withModel(), classifierReply: '{"tier":"Simple"}' });
+    await until(() => t.helpers[0]!.deleted);
+    expect(t.helpers[0]!.archived).toBe(false);
+    await say(t, "/reroute complex");
+    await until(() => t.created[0]!.archived);
+    expect(t.created.map((agent) => agent.deleted)).toEqual([false, false]);
   });
 });

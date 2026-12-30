@@ -18,6 +18,11 @@ const run = (text, extra = []) => json("run", "--workspace", workspace, "--provi
 const send = (id, text, extra = []) => json("send", id, ...extra, text);
 const agents = () => json("agent", "ls", "--global");
 const idOf = (agent) => agent.id ?? agent.Id;
+/** Paseo 0.23 lets a plugin cancel a turn and delete an agent; Auto falls back on older hosts. */
+const [major, minor] = scratch.version.split(".").map(Number);
+const modern = major > 0 || minor >= 23;
+const routingLog = () => readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+const logged = (chat, type) => routingLog().filter((event) => event.chat === chat && event.type === type);
 
 /** Returns the session key of the fixture that answered `text`, asserting the whole streamed reply arrived. */
 function answeredBy(log, provider, text) {
@@ -114,6 +119,31 @@ async function scenarios() {
   assert.equal(answeredBy(log, "fixture-planner", "Plan after Stop").key, planner.key);
   assert.doesNotMatch(log, /]: Plan a long task \[slow\]/);
   console.log("PASS: Stop ended the delegate's turn and the next message reused it");
+
+  const ends = await eventually(() => {
+    const turns = logged(autoId, "turn");
+    return turns.at(-1)?.outcome === "completed" && turns.some((turn) => turn.outcome === "stopped") ? turns : false;
+  }, "the turns to be logged");
+  assert.deepEqual(ends.filter((turn) => turn.outcome === "stopped").map(({ tier, model }) => [tier, model]), [["Planning", "fixture-planner/fixture"]]);
+  assert.deepEqual(ends[0].usage, { inputTokens: 12, outputTokens: 7 });
+  assert(ends[0].ms >= 0);
+  assert.equal(logged(failing.agentId, "turn").at(-1).outcome, "failed");
+  const [firstRoute] = logged(autoId, "route");
+  assert.deepEqual([firstRoute.chosenBy, firstRoute.method, firstRoute.keyword, firstRoute.tierId], ["auto", "keyword", "plan", "planning"]);
+  assert.doesNotMatch(readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8"), /verification task|long task/, "the log holds no message text");
+  console.log("PASS: the log says how the tier was chosen and how each turn ended, without message text");
+
+  // A quick move to another tier is recorded against Auto's choice, and only the first one.
+  const wrong = run("Plan the seating");
+  assert.equal(send(wrong.agentId, "/reroute default Do it there").status, "completed");
+  assert.equal(send(wrong.agentId, "/reroute planning Go back").status, "completed");
+  const moves = await eventually(() => {
+    const found = logged(wrong.agentId, "route");
+    return found.length === 3 ? found : false;
+  }, "the moves to be logged");
+  assert.deepEqual(moves[1].move, { tierId: "planning", tier: "Planning", method: "keyword", keyword: "plan", messages: 1, direction: "down" });
+  assert.equal(moves[2].move, undefined);
+  console.log("PASS: an early /reroute to another tier was logged as a move away from Auto's choice");
 
   await scratch.restart();
   assert.equal(send(autoId, "Plan after restart").status, "completed");
@@ -410,26 +440,41 @@ async function scenarios() {
   setRouting({ ...ROUTING, classifier: { mode: "model", provider: "fixture-planner", model: "fixture" } });
   console.log("PASS: the harder-tier check kept an ordinary follow-up in place and moved a harder one up");
 
-  // Each question had a helper of its own, archived after its answer; one started helper waits for the next.
+  // Each question had a helper of its own, removed after its answer; one started helper waits for the next.
   assert.match(await notes(run("Write the readme [classify:Planning]").agentId), /classified by fixture-planner\/fixture/);
   const before = await eventually(() => {
     const now = running(helpers());
     return now.length === 1 ? now : false;
   }, "one waiting classifier helper");
-  assert(helpers().length >= helpersBefore + 4, `three questions should use three helpers, plus the waiting one: ${JSON.stringify(helpers().map(({ id, archivedAt }) => ({ id, archivedAt })))}`);
-  console.log("PASS: every classified chat had a classifier session of its own, and one started helper waits for the next");
+  if (modern) await eventually(() => helpers().length === 1, "the helpers that answered to be deleted");
+  else assert(helpers().length >= helpersBefore + 4, `three questions should use three helpers, plus the waiting one: ${JSON.stringify(helpers().map(({ id, archivedAt }) => ({ id, archivedAt })))}`);
+  console.log(`PASS: every classified chat had a classifier session of its own, ${modern ? "deleted" : "archived"} after it answered, and one started helper waits for the next`);
 
-  // A helper left by a daemon that died without cleanup is archived once the plugin starts again.
+  // Helpers left by a daemon that died, or that an earlier Auto archived, go once the plugin starts again.
+  // More than one batch of them, and an ordinary agent beside them that must stay.
+  const host = await hostClient();
+  const leave = async (labels) => {
+    const agent = await host.createAgent({ provider: "fixture-planner", model: "fixture", cwd: scratch.cwd, workspaceId: workspace, labels });
+    await host.archiveAgent(agent.id);
+    return agent.id;
+  };
+  const leftovers = [];
+  for (let batch = 0; batch < 6; batch++) leftovers.push(...(await Promise.all(Array.from({ length: 10 }, () => leave({ "auto-router.classifier": "1" })))));
+  const bystander = await leave({ "someone.else": "1" });
+  const delegatesBefore = delegatesOf(classified.agentId).map(idOf);
   await scratch.crash();
   const after = run("Write the changelog [classify:Planning]");
   assert.match(await notes(after.agentId), /classified by fixture-planner\/fixture/);
   await eventually(() => {
     const now = running(helpers());
-    return now.length === 1 && now[0].id !== before[0].id;
-  }, "the leftover classifier helper to be archived").catch((error) => {
+    return now.length === 1 && now[0].id !== before[0].id && (!modern || helpers().length === 1);
+  }, "the leftover classifier helpers to be removed").catch((error) => {
     throw new Error(`${error.message}: ${JSON.stringify(helpers().map(({ id, status, archivedAt, createdAt }) => ({ id, status, archivedAt, createdAt })))} (before: ${before[0].id})`);
   });
-  console.log("PASS: after a crash, the leftover classifier helper was archived and a new one answered");
+  if (!modern) assert(leftovers.every((id) => inspect(id)), "an older host keeps archived helpers");
+  assert.equal(idOf(inspect(bystander)), bystander, "an agent without the helper label stays");
+  assert.deepEqual(delegatesOf(classified.agentId).map(idOf), delegatesBefore, "delegates stay");
+  console.log(`PASS: after a crash, ${modern ? "all 61 leftover classifier helpers were deleted, archived ones included," : "the leftover classifier helper was archived"} and a new one answered`);
 
   // A full model that resets within the hour keeps its chat, even with a spare model and the question on.
   writeFileSync(join(scratch.home, "fixture-usage.json"), JSON.stringify({ "fixture-builder": { usedPct: 92, resetsAt: new Date(Date.now() + 40 * 60_000).toISOString() } }));
