@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0
+
+- **Antigravity's third-party usage limit can resume the turn.** Auto recognizes the warning even when Antigravity sends it as assistant text and reports the turn as complete. With automatic quota resume enabled, a Gemini model in the same tier can pick up the work when a recent usage reading shows room.
+
+- **Outages no longer just end your turn.** When a provider clearly reports an overload, no capacity or a server error after its own retries, a card offers to continue on the next model in the tier, preferring another provider, to try the same model again with the whole conversation, or to stop. **When a provider is overloaded** can also switch on its own, or be turned off. The new model gets a chat summary and is told to check what was already done. A message moves once, shared with quota resume; if the second model fails too, the turn names both. Login problems, network loss on your machine, ordinary rate limits and unknown errors fail as before.
+- **A provider that just failed goes last for 10 minutes** for new chats and moves, unless it is the only one that can start. It returns to its place as soon as it completes a turn.
+- **Think harder before switching models.** When the classifier says a message needs one tier more, a Claude or Codex chat with Thinking on Auto first raises its thinking one level, up to High, and keeps its whole conversation. It changes tier only if a later message still needs more, or right away when the message needs two tiers more. Chats on the top tier are now checked too, and can get more thinking. This follows **Move to a harder tier**, needs Paseo 0.23 or later, and never changes a level you picked. Elsewhere, tier moves work as before.
+- **More exact usage readings on Paseo 0.23 or later.** Auto uses Paseo's newer usage call, so balancing counts chats from the true time of each reading, and a failed reading keeps the last good one. Auto still asks at most every five minutes.
+- **Activity** counts outages per provider and what came next (continued elsewhere, tried again or stopped), and how often thinking was raised. The log holds the kind of outage, never the provider's message.
+- **Listing:** a new description and "How it works" step mention balancing and reviews. The tiers screenshot shows quota balancing across providers.
+
 ## 1.6.1
 
 - **Auto asks for usage less often.** It asked Paseo every minute while chats were active or its settings were open, and now asks at most every five minutes. Paseo answers most of these from its own readings, but on Paseo 0.19, or after a failed reading, they could reach the provider, and Claude refuses logins that ask too often.

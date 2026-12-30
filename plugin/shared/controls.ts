@@ -195,6 +195,18 @@ export function resolveThinking(choice: AutoThinking, entryThinking: string, off
   return { id, stepDown: `${label} not offered` };
 }
 
+/** Auto raises thinking on its own up to this level; the ones above are the user's to choose. */
+const RAISE_LIMIT = "high";
+
+/** The next level up from `current` that a model offers, up to High. Undefined when there is none, or `current` is unknown. */
+export function raisedThinking(current: string | null | undefined, offered: readonly string[]): string | undefined {
+  const rank = LADDER.indexOf(current ?? "");
+  if (rank === -1) return undefined;
+  return offered
+    .filter((id) => LADDER.indexOf(id) > rank && LADDER.indexOf(id) <= LADDER.indexOf(RAISE_LIMIT))
+    .sort((a, b) => LADDER.indexOf(a) - LADDER.indexOf(b))[0];
+}
+
 /** The Auto thinking value closest to what a delegate already runs with. */
 export function thinkingFromNative(thinkingId: string | null | undefined, entryThinking: string): AutoThinking {
   if (!thinkingId || thinkingId === entryThinking) return DEFAULT_THINKING;

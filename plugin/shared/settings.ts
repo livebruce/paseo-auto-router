@@ -128,7 +128,9 @@ export const RoutingValuesSchema = z
     askOnQuota: z.boolean().default(false),
     /** Resume once on another quota pool after a delegate reports exhausted quota. */
     resumeOnQuota: z.boolean().default(false),
-    /** Move a chat to a harder tier when the classifier is clearly sure a message needs it. */
+    /** What to do with a message whose provider reported an overload or a server error. */
+    onOutage: z.enum(["off", "ask", "auto"]).default("ask"),
+    /** Think harder, or move a chat to a harder tier, when the classifier is clearly sure a message needs it. */
     escalate: z.enum(["off", "ask", "auto"]).default("off"),
     /** Move the chat to the build tier when a plan is approved. */
     afterPlan: z.enum(["off", "ask", "auto"]).default("off"),

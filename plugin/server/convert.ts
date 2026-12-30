@@ -122,6 +122,8 @@ export interface Work {
   reroute?: { args: string; instructions: string; names?: "tier" | "target" };
   /** Present for `/cross-review`. */
   review?: { focus: string };
+  /** The request itself, when Auto wrote `text` to have it tried again. */
+  interrupted?: string;
   /** Auto wrote the message itself, so it says nothing about the task or its tier. */
   quiet?: boolean;
   /** Present for one of the delegate's own slash commands, which `text` carries as `/name args`. */
@@ -155,10 +157,12 @@ export function describeError(error: unknown): string {
  * those names ("session", then "5-hour"), so any name is accepted except the limits that are not a
  * plan's: a rate, one request's size, or fast mode.
  */
+const ANTIGRAVITY_THIRD_PARTY_LIMIT = /^(?:\d+-hour|weekly) third-party usage limit reached\b/i;
 const QUOTA_FAILURES = [
   /^you['’]ve (?:hit|reached) your (?!(?:[\w'’.-]+ ){0,4}(?:rate|fast|context|tokens?|requests?|concurren\w+|turns?|length) )(?:[\w'’.-]+ ){0,5}limit\b/i,
   /^(?:you['’]re|your org(?:anization)? is) out of (?:extra )?usage\b/i,
   /^(?:\d+-(?:hour|day)|session|weekly) limit reached\b/i,
+  ANTIGRAVITY_THIRD_PARTY_LIMIT,
   /^(?:model |individual )?quota (?:limit )?(?:reached|exceeded|exhausted)\b/i,
   /^usage[_ ]limit[_ ](?:reached|exceeded)\b/i,
   /^your AI credits balance is too low to continue\b/i,
@@ -166,8 +170,21 @@ const QUOTA_FAILURES = [
 
 /** Only explicit quota failures. An HTTP status or a temporary rate limit is not enough. */
 export function isQuotaExhaustion(error: string | undefined): boolean {
-  const message = error?.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED):\s*)+/i, "");
+  const message = error && quotaMessage(error);
   return !!message && QUOTA_FAILURES.some((pattern) => pattern.test(message));
+}
+
+function quotaMessage(error: string): string {
+  return error.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED):\s*|⚠\ufe0f?\s*)+/i, "");
+}
+
+export function isAntigravityThirdPartyLimit(error: string): boolean {
+  return ANTIGRAVITY_THIRD_PARTY_LIMIT.test(quotaMessage(error));
+}
+
+/** Antigravity can end the turn successfully with this CLI warning as its last line. */
+export function antigravityQuotaWarning(text: string): string | undefined {
+  return /(?:^|\n)⚠\ufe0f?[ \t]*((?:\d+-hour|weekly) third-party usage limit reached\. Switch to Gemini models or wait for your limit to reset\.(?: Resets in [^\r\n]+)?)\s*$/i.exec(text)?.[1];
 }
 
 /**

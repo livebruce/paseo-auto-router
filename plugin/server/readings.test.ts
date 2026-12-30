@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { quotaState, usageMap, type UsageInfo } from "../shared/catalog";
+import { quotaState, usageFromReports, usageMap, type UsageInfo, type UsageReport } from "../shared/catalog";
 import { HostReadings } from "./readings";
 import type { PaseoApi } from "./types";
 
@@ -48,9 +48,9 @@ describe("usage readings", () => {
     const { api } = host([claude(95), codex], [refused, codex]);
     const readings = new HostReadings();
     await readings.usageNow(api);
-    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    await vi.advanceTimersByTimeAsync(25 * MINUTE);
     const usage = await readings.usageFresh(api);
-    expect(quotaState(usage, { provider: "claude", model: "" }, 90)).toMatchObject({ level: "over", age: "from 20 min ago" });
+    expect(quotaState(usage, { provider: "claude", model: "" }, 90)).toMatchObject({ level: "over", age: "from 25 min ago" });
     expect(quotaState(usage, { provider: "codex", model: "" }, 90).age).toBeUndefined();
   });
 
@@ -64,6 +64,43 @@ describe("usage readings", () => {
     await readings.usageNow(api);
     await vi.advanceTimersByTimeAsync(0);
     expect(used(await readings.usageNow(api))).toBe(20);
+  });
+});
+
+describe("dated reports (Paseo 0.23)", () => {
+  const NOW = Date.parse("2026-12-30T12:00:00Z");
+  const at = (minutes: number) => new Date(NOW - minutes * MINUTE).toISOString();
+  const windows = (usedPct: number) => [{ id: "weekly", label: "Weekly", usedPct }];
+  const report = (more: Partial<UsageReport>): UsageReport => ({ sourceId: "claude", fetchedAt: at(0), report: { status: "available", windows: windows(20) }, ...more });
+
+  it("uses the newer call when the host has it, and never forces a reading", async () => {
+    const list = vi.fn(async () => ({ reports: [report({ successfulAt: at(12) })] }));
+    const { api, listUsage } = host([claude(99)]);
+    const usage = await new HostReadings().usageNow({ ...api, usage: { list } } as unknown as PaseoApi);
+    expect(usage?.get("claude")).toMatchObject({ fetchedAt: at(12), windows: windows(20) });
+    expect(list).toHaveBeenCalledExactlyOnceWith();
+    expect(listUsage).not.toHaveBeenCalled();
+  });
+
+  it("dates a reading by when it was taken, also after a failed try", () => {
+    expect(usageFromReports([
+      report({ successfulAt: at(12) }),
+      report({ sourceId: "codex", report: { status: "error" }, lastSuccessful: { fetchedAt: at(90), report: { windows: windows(70) } } }),
+      report({ sourceId: "old", report: { status: "error" }, lastSuccessful: { fetchedAt: at(25 * 60), report: { windows: windows(70) } } }),
+      report({ sourceId: "gone", report: { status: "unavailable" }, lastSuccessful: { fetchedAt: at(5), report: { windows: windows(70) } } }),
+      report({ sourceId: "manual", report: { status: "not_fetched" } }),
+    ], NOW)).toEqual([
+      { providerId: "claude", status: "available", windows: windows(20), fetchedAt: at(12) },
+      { providerId: "codex", status: "available", windows: windows(70), fetchedAt: at(90) },
+      { providerId: "old", status: "error", windows: [], fetchedAt: at(0) },
+      { providerId: "gone", status: "unavailable", windows: [], fetchedAt: at(0) },
+    ]);
+  });
+
+  it("goes by the account the provider itself runs on", () => {
+    const work = report({ report: { status: "available", windows: windows(80) }, providerInstances: [{ id: "claude-work" }] });
+    const own = report({ providerInstances: [{ id: "claude" }] });
+    for (const reports of [[work, own], [own, work]]) expect(usageFromReports(reports, NOW)[0]!.windows).toEqual(windows(20));
   });
 });
 

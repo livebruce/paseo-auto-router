@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { isQuotaExhaustion } from "./convert";
+import { antigravityQuotaWarning, isQuotaExhaustion } from "./convert";
+
+const thirdPartyLimit = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h48m20s.";
 
 describe("isQuotaExhaustion", () => {
   it.each([
@@ -17,6 +19,8 @@ describe("isQuotaExhaustion", () => {
     "You're out of usage credits. Run /usage-credits to continue",
     "Your org is out of usage · contact your admin",
     "5-hour limit reached ∙ resets 3pm",
+    thirdPartyLimit,
+    `⚠ ${thirdPartyLimit}`,
     "API Error: Usage limit reached",
     "usage_limit_reached",
     "RESOURCE_EXHAUSTED: Model quota limit exceeded",
@@ -39,4 +43,23 @@ describe("isQuotaExhaustion", () => {
     "Subagent nesting limit reached",
     "The tool printed: You've hit your 5-hour limit",
   ])("rejects %j", (error) => expect(isQuotaExhaustion(error)).toBe(false));
+});
+
+describe("antigravityQuotaWarning", () => {
+  it.each([
+    `⚠ ${thirdPartyLimit}`,
+    `Updated the routing settings.\r\n⚠️ ${thirdPartyLimit}\r\n`,
+  ])("recognizes the final CLI warning in %j", (text) => {
+    expect(antigravityQuotaWarning(text)).toBe(thirdPartyLimit);
+  });
+
+  it.each([
+    thirdPartyLimit,
+    `> ⚠ ${thirdPartyLimit}`,
+    `\`\`\`\n⚠ ${thirdPartyLimit}\n\`\`\``,
+    `⚠ ${thirdPartyLimit}\nThe build finished successfully.`,
+    "⚠ HTTP 429: temporarily limiting requests",
+  ])("leaves %j as ordinary assistant text", (text) => {
+    expect(antigravityQuotaWarning(text)).toBeUndefined();
+  });
 });

@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseLog, type ChoiceMethod, type LogEntry, type TierMove } from "../shared/activity";
 import type { ProviderUsage } from "@getpaseo/plugin/server/provider";
+import type { Outage } from "./outages";
 
 export type RouteEvent =
   /** The classifier was asked, or a check was skipped and why. */
@@ -25,7 +26,7 @@ export type RouteEvent =
   | {
       type: "route";
       chat?: string;
-      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "thinking" | "lost" | "build";
+      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "outage" | "thinking" | "more-thinking" | "lost" | "build";
       tier?: string;
       tierId?: string;
       /** The tier the chat was on, which can be the same one. */
@@ -50,6 +51,10 @@ export type RouteEvent =
     }
   /** What happened to a chat whose model is over its usage limit. */
   | { type: "quota"; chat?: string; model: string; usedPct: number; resetsAt?: string; outcome: "stay-reset-soon" | "warned" | "asked" }
+  /** A provider was overloaded or had a server error. Its own words are left out. A `route` caused by it, or a retry, may follow. */
+  | { type: "outage"; chat?: string; model: string; kind: Outage }
+  /** The user had the same model try again after an outage. */
+  | { type: "outage-retry"; chat?: string; model: string }
   /** How a turn ended. */
   | {
       type: "turn";
@@ -79,7 +84,7 @@ export type RouteEvent =
   /** What the user did with a review's findings. */
   | { type: "review-answer"; chat?: string; maker: string; choice: "sent" | "dismissed" }
   /** The user's answer to a question about switching. */
-  | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "over-quota"; choice: "keep" | "switch" | "cancel" };
+  | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "more-thinking" | "over-quota"; choice: "keep" | "switch" | "cancel" };
 
 export type RecordEvent = (event: RouteEvent) => void;
 
