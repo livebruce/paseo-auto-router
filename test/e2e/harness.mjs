@@ -178,13 +178,31 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   }
 
   let client;
-  async function hostClient() {
+  let clientUsedAt = 0;
+  async function connectedClient() {
+    // `command` blocks this process, so its client sends no pings meanwhile and the daemon drops it.
+    // After a while without use it is replaced, rather than used on a connection that may be gone.
+    if (client && Date.now() - clientUsedAt > 10_000) await closeClient();
     if (!client) {
       const { createHostClient } = await import(pathToFileURL(join(prefix, "node_modules/@getpaseo/client/dist/node/index.js")));
       client = createHostClient(endpoint, { clientId: "auto-router-e2e", clientType: "cli" });
       await client.connect();
     }
+    clientUsedAt = Date.now();
     return client;
+  }
+  /** The daemon client. Every call goes out on a live connection, so a test can keep this. */
+  async function hostClient() {
+    const current = await connectedClient();
+    return new Proxy(current, {
+      get(target, name) {
+        if (name === "then" || typeof target[name] !== "function") return target[name];
+        return async (...args) => {
+          const host = await connectedClient();
+          return host[name](...args);
+        };
+      },
+    });
   }
   /** Moves an existing chat to another provider, as the app's provider picker does, and sends `text` there. */
   async function switchProvider(agentId, provider, model, text) {
