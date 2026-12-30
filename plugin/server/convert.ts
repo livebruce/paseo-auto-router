@@ -120,6 +120,10 @@ export interface Work {
   attachments: SendAttachment[];
   /** Present for `/reroute`; the rest is filled in once the arguments are parsed: what they name, if anything. */
   reroute?: { args: string; instructions: string; names?: "tier" | "target" };
+  /** Present for `/cross-review`. */
+  review?: { focus: string };
+  /** Auto wrote the message itself, so it says nothing about the task or its tier. */
+  quiet?: boolean;
   /** Present for one of the delegate's own slash commands, which `text` carries as `/name args`. */
   command?: string;
 }

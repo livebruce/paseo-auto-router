@@ -1,5 +1,6 @@
 /** What the Activity tab shows, worked out from the routing log. */
 import { z } from "zod";
+import { modelIdOf, quotaKey } from "./catalog";
 import type { RoutingValues } from "./settings";
 
 export const ACTIVITY_DAYS = 30;
@@ -34,6 +35,8 @@ const EntrySchema = z.discriminatedUnion("type", [
     type: z.literal("route"),
     at: z.string(),
     cause: z.string(),
+    from: z.string().optional(),
+    to: z.string().optional(),
     tier: z.string().optional(),
     tierId: z.string().optional(),
     chosenBy: z.enum(["auto", "user"]).optional(),
@@ -50,8 +53,33 @@ const EntrySchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("choice"), at: z.string(), about: z.string(), choice: z.string() }),
   z.object({ type: z.literal("quota"), at: z.string() }),
+  z.object({ type: z.literal("review"), at: z.string(), outcome: z.enum(["findings", "clean", "unclear", "failed", "skipped"]), maker: z.string().optional(), model: z.string().optional(), ms: z.number().optional() }),
+  z.object({ type: z.literal("review-answer"), at: z.string(), maker: z.string(), choice: z.enum(["sent", "dismissed"]) }),
 ]);
 export type LogEntry = z.infer<typeof EntrySchema>;
+
+/** One chat or review that began to use a quota. */
+export interface Arrival {
+  quota: string;
+  at: number;
+}
+const quotaOfTarget = (target: string) => quotaKey(target.split("/", 1)[0]!, modelIdOf(target));
+
+/** The quota a chat's move newly draws on. None for a move within one quota, such as a thinking change. */
+export function arrivalOf({ from, to }: { from?: string; to?: string }): string | null {
+  if (!to) return null;
+  const quota = quotaOfTarget(to);
+  return from && quotaOfTarget(from) === quota ? null : quota;
+}
+
+/** What the log says began to use each quota, for balancing. */
+export function arrivals(log: readonly LogEntry[], since: number): Arrival[] {
+  return log.flatMap((entry) => {
+    const at = Date.parse(entry.at);
+    const quota = at < since ? null : entry.type === "route" ? arrivalOf(entry) : entry.type === "review" && entry.model ? arrivalOf({ to: entry.model }) : null;
+    return quota ? [{ quota, at }] : [];
+  });
+}
 
 /** Reads the log's lines, leaving out any that are damaged or of a kind this version does not know. */
 export function parseLog(text: string): LogEntry[] {
@@ -87,8 +115,14 @@ export const ActivitySchema = z.object({
     }),
   ),
   methods: z.array(z.object({ method: z.enum([...METHODS, "unrecorded"]), chosen: count, up: count, down: count })),
+  /** Chats that began to use each quota, most first. */
+  quotas: z.array(z.object({ quota: z.string(), chats: count })),
   /** Approved plans that a build tier's model took over. */
   builds: count,
+  /** Reviews by the maker of the reviewing model. */
+  reviews: z.array(z.object({ maker: z.string(), findings: count, clean: count, unclear: count, failed: count, sent: count, dismissed: count, typicalMs: z.number().nullable() })),
+  /** Reviews that did not start, such as when no other maker's model had room. */
+  reviewsSkipped: count,
   classifier: z.object({ on: z.boolean(), answered: count, failed: count, skipped: count, typicalMs: z.number().nullable(), accepted: count, declined: count }),
   corrections: z.array(
     z.object({ at: z.string(), from: z.string(), to: z.string(), direction: z.enum(["up", "down"]), method: z.enum(METHODS), keyword: z.string().optional() }),
@@ -133,11 +167,21 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   const classifier: Activity["classifier"] = { on: values.classifier.mode === "model", answered: 0, failed: 0, skipped: 0, typicalMs: null, accepted: 0, declined: 0 };
   const answerTimes: number[] = [];
   let builds = 0;
+  let reviewsSkipped = 0;
+  const quotas = new Map<string, number>();
+  const reviews = new Map<string, Activity["reviews"][number] & { times: number[] }>();
+  const reviewer = (maker: string) => {
+    const known = reviews.get(maker) ?? { maker, findings: 0, clean: 0, unclear: 0, failed: 0, sent: 0, dismissed: 0, typicalMs: null, times: [] };
+    reviews.set(maker, known);
+    return known;
+  };
   const corrections: Array<{ at: string; from: TierActivity; to: TierActivity; direction: "up" | "down"; method: ChoiceMethod; keyword?: string }> = [];
 
   for (const entry of entries) {
     if (entry.type === "route") {
       if (entry.cause === "build") builds += 1;
+      const quota = arrivalOf(entry);
+      if (quota) quotas.set(quota, (quotas.get(quota) ?? 0) + 1);
       // 1.3 did not say who chose; only these two causes were always Auto.
       const before14 = !entry.tierId && (entry.cause === "first-message" || entry.cause === "new-task");
       if (entry.tier && (entry.chosenBy === "auto" || before14)) {
@@ -163,6 +207,16 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
         if (entry.ms !== undefined) answerTimes.push(entry.ms);
       } else if (entry.outcome === "failed") classifier.failed += 1;
       else classifier.skipped += 1;
+    } else if (entry.type === "review") {
+      if (entry.outcome === "skipped" || !entry.maker) {
+        reviewsSkipped += 1;
+        continue;
+      }
+      const row = reviewer(entry.maker);
+      row[entry.outcome] += 1;
+      if (entry.outcome !== "failed" && entry.ms !== undefined) row.times.push(entry.ms);
+    } else if (entry.type === "review-answer") {
+      reviewer(entry.maker)[entry.choice] += 1;
     } else if (entry.type === "choice" && entry.about === "harder-tier") {
       if (entry.choice === "switch") classifier.accepted += 1;
       else if (entry.choice === "keep") classifier.declined += 1;
@@ -175,7 +229,10 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
     since: reachesBack ? null : (entries[0]?.at ?? null),
     tiers: [...tiers.values()].map(({ times, ...tier }) => ({ ...tier, typicalMs: median(times) })),
     methods: [...methods.values()].filter((item) => item.method !== "unrecorded" || item.chosen > 0),
+    quotas: [...quotas].map(([quota, chats]) => ({ quota, chats })).sort((a, b) => b.chats - a.chats),
     builds,
+    reviews: [...reviews.values()].map(({ times, ...item }) => ({ ...item, typicalMs: median(times) })),
+    reviewsSkipped,
     classifier,
     corrections: corrections.slice(-RECENT_CORRECTIONS).reverse().map(({ from, to, ...rest }) => ({ ...rest, from: from.name, to: to.name })),
   };

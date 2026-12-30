@@ -64,6 +64,20 @@ export type RouteEvent =
       /** As the provider reports it, which may cover a request, the turn or the whole session. */
       usage?: ProviderUsage;
     }
+  /** A review by another maker's model: how it ended, never what it said. Skipped ones name no model. */
+  | {
+      type: "review";
+      chat?: string;
+      trigger: "build" | "command";
+      outcome: "findings" | "clean" | "unclear" | "failed" | "skipped";
+      model?: string;
+      maker?: string;
+      findings?: number;
+      files?: number;
+      ms?: number;
+    }
+  /** What the user did with a review's findings. */
+  | { type: "review-answer"; chat?: string; maker: string; choice: "sent" | "dismissed" }
   /** The user's answer to a question about switching. */
   | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "over-quota"; choice: "keep" | "switch" | "cancel" };
 

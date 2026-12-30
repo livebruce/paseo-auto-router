@@ -69,10 +69,11 @@ export const TierSchema = z.object({
   pattern: z.string().default("").refine((value) => value === "" || isValidPattern(value), "Enter a valid regular expression"),
   entries: z.array(EntrySchema).max(MAX_ENTRIES, `A tier holds at most ${MAX_ENTRIES} models`).default([]),
   /**
-   * How a new chat picks among the tier's models: the first that can start, or the one with the
-   * most usage headroom. Either way the rest are fallbacks.
+   * How a new chat picks among the tier's models: the first that can start, or the one whose quota
+   * has the most left per day until it resets. Either way the rest are fallbacks. Tiers saved
+   * without it keep their order.
    */
-  pick: z.enum(["order", "headroom"]).default("order"),
+  pick: z.enum(["order", "balance"]).default("order"),
   /** What the tier is for, in plain words. Only the classifier model reads it. Empty uses the built-in text for Simple, Medium and Complex. */
   description: z.string().trim().max(300, "Use 300 characters or fewer").default(""),
   /** How hard the tier's work is, for routing Codex and Muse subagents. Auto reads it from the tier's name. */
@@ -108,12 +109,12 @@ export const DEFAULT_TIERS: Tier[] = [
     keywords: ["plan", "review", "architecture", "design", "refactor", "investigate", "debug", "planning", "reviewing", "refactoring", "investigating", "debugging"],
     pattern: "",
     entries: [],
-    pick: "order",
+    pick: "balance",
     description: "",
     level: "auto",
   },
-  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "order", description: "", level: "auto" },
-  { id: "simple", name: "Simple", keywords: ["typo", "typos", "rename", "format", "lint", "quick fix", "renaming", "formatting"], pattern: "", entries: [], pick: "order", description: "", level: "auto" },
+  { id: "medium", name: "Medium", keywords: [], pattern: "", entries: [], pick: "balance", description: "", level: "auto" },
+  { id: "simple", name: "Simple", keywords: ["typo", "typos", "rename", "format", "lint", "quick fix", "renaming", "formatting"], pattern: "", entries: [], pick: "balance", description: "", level: "auto" },
 ];
 
 export const RoutingValuesSchema = z
@@ -133,11 +134,18 @@ export const RoutingValuesSchema = z
     afterPlan: z.enum(["off", "ask", "auto"]).default("off"),
     /** Empty means the default tier, also when the chosen tier is removed. */
     buildTierId: z.string().default(""),
+    /** Who builds: a model of the planner's provider, in the same session, or another maker's in a new one. */
+    builder: z.enum(["same", "different"]).default("same"),
+    /** Have another maker's model review what an approved plan's build changed. */
+    review: z.enum(["off", "ask", "auto"]).default("off"),
+    /** Empty means the tier that planned, also when the chosen tier is removed. */
+    reviewTierId: z.string().default(""),
     /** Hours before asking the classifier about a follow-up; zero disables the check. */
     idleRouteHours: z.number().int().min(0).max(168).default(0),
     /** Largest handoff summary sent to a replacement delegate. */
     handoffBudgetChars: z.number().int().min(2_000).max(100_000).default(24_000),
     setupBannerDismissed: z.boolean().default(false),
+    balanceTipDismissed: z.boolean().default(false),
     classifier: ClassifierSchema.default({ mode: "keywords", provider: "", model: "" }),
     /** Tell Claude, Codex and Muse delegates to pick a subagent model by subtask, capped at the chat's model. */
     routeSubagents: z.boolean().default(true),
@@ -250,16 +258,19 @@ export function migrateV1(input: unknown): RoutingValues {
 
 /**
  * v1 (rules) becomes tiers; v2 tiers gain `pick`, which the schema defaults to "order", so a
- * migrated tier routes exactly as before.
+ * migrated tier routes exactly as before. v3's "most usage headroom" is now "balance".
  */
 export function migrate(values: unknown, fromVersion: number): unknown {
-  return fromVersion === 1 ? migrateV1(values) : values;
+  if (fromVersion === 1) return migrateV1(values);
+  const { tiers } = (values ?? {}) as { tiers?: unknown };
+  if (!Array.isArray(tiers)) return values;
+  return { ...(values as object), tiers: tiers.map((tier) => (tier?.pick === "headroom" ? { ...tier, pick: "balance" } : tier)) };
 }
 
 export const routingSettings = defineSettings({
   id: "routing",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: RoutingValuesSchema,
   migrate,
 });

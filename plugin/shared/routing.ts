@@ -2,6 +2,9 @@ import {
   describeEntry,
   modelIdOf,
   providerProblem,
+  modelOf,
+  quotaKey,
+  quotaStanding,
   quotaState,
   targetOf,
   thresholdOf,
@@ -10,6 +13,7 @@ import {
   type UsageMap,
 } from "./catalog";
 import type { ChoiceMethod } from "./activity";
+import { makerOf } from "./makers";
 import { AUTO_PROVIDER_ID, isRiskyPattern, TARGET_PATTERN, type Entry, type RoutingValues, type Tier } from "./settings";
 
 export interface Candidate {
@@ -23,7 +27,7 @@ export interface Candidate {
   /** `claude/opus (thinking: high)` */
   label: string;
   quota?: QuotaState;
-  /** Why this model came first in a "most usage headroom" tier, e.g. `most usage headroom (5-hour 22%)`. */
+  /** Why this model came first in a tier that balances quotas, e.g. `balanced: Weekly 22% used, resets in 3 days`. */
   why?: string;
 }
 
@@ -47,6 +51,10 @@ export interface PlanOptions {
   providers?: ProviderMap | null;
   usage?: UsageMap | null;
   now?: number;
+  /** Chats sent to a quota since a time, for tiers that balance quotas. */
+  sentSince?: (quota: string, at: number) => number;
+  /** A provider whose session would keep the chat's conversation, so a balanced tier tries it first. */
+  stayOn?: string;
 }
 
 export function providerOf(target: string): string {
@@ -229,7 +237,7 @@ const enabledEntries = (tier: Tier) => tier.entries.filter((entry) => entry.enab
 /**
  * Filters entries to the ones that can take this message and orders them. Entries over their
  * usage limit are skipped while another entry has room; when none has, they are tried with the
- * most headroom first.
+ * most room first.
  */
 function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry: Entry; tier: Tier }>, options: PlanOptions, reason: string): RoutePlan {
   const plan: RoutePlan = { tier, reason, candidates: [], skipped: [], notes: [] };
@@ -252,7 +260,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
-    plan.candidates = byHeadroom(fine, entries);
+    plan.candidates = byBalance(fine, entries, options);
     for (const candidate of over) {
       const peak = candidate.quota!.peak!;
       plan.skipped.push({ label: candidate.label, reason: `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
@@ -262,7 +270,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
     plan.notes.push(
       over.length === 1
         ? `${plan.candidates[0]!.label} is over its usage limit, but it is the only model left.`
-        : `Every model is over its usage limit, so Auto used the one with the most headroom.`,
+        : `Every model is over its usage limit, so Auto used the one with the most room.`,
     );
   } else if (blockedByImages > 0) {
     plan.error = `No model in ${tier.name} can read images. Turn on “Can read images” for one in Settings → Plugins → Auto router, remove the image, or use /reroute with a provider that reads images.`;
@@ -270,32 +278,57 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
   return plan;
 }
 
+/** How far back chats count towards a quota's turn. */
+export const TURNS_FOR_MS = 7 * 24 * 60 * 60_000;
+
+/** The quota a target draws on. A bare provider uses its default model's. */
+export function quotaOf(target: string, providers?: ProviderMap | null): string {
+  const provider = providerOf(target);
+  return quotaKey(provider, modelIdOf(target) || modelOf(providers?.get(provider), "")?.id || "");
+}
+
 /**
- * In a tier set to "most usage headroom", models with known usage under the limit come first,
- * lowest peak first, then models with unknown usage in list order. Ties keep list order. Runs of
+ * In a tier that balances quotas, the one with the most left per day until its reset comes first. A
+ * quota with unknown usage goes ahead of them when it had less than an equal share of the last
+ * week's chats, and last otherwise. Models on one quota, and ties, keep list order. Runs of
  * candidates from other tiers keep their order.
  */
-function byHeadroom(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tier: Tier }>): Candidate[] {
+function byBalance(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tier: Tier }>, options: PlanOptions): Candidate[] {
   const pickOf = new Map(entries.map(({ tier }) => [tier.id, tier.pick]));
   const out: Candidate[] = [];
   for (let start = 0; start < fine.length; ) {
     let end = start;
     while (end < fine.length && fine[end]!.tierId === fine[start]!.tierId) end += 1;
     const run = fine.slice(start, end);
-    if (pickOf.get(run[0]!.tierId ?? "") === "headroom") {
-      const known = run.filter((candidate) => candidate.quota?.level === "ok").sort((a, b) => a.quota!.peak!.usedPct - b.quota!.peak!.usedPct);
-      const unknown = run.filter((candidate) => candidate.quota?.level !== "ok");
-      const sorted = [...known, ...unknown];
-      const first = sorted[0]!;
-      const peak = first.quota?.peak;
-      sorted[0] = { ...first, why: peak ? `most usage headroom (${peak.label} ${Math.round(peak.usedPct)}%)` : "most usage headroom (usage unknown)" };
-      out.push(...sorted);
-    } else {
-      out.push(...run);
-    }
+    out.push(...(pickOf.get(run[0]!.tierId ?? "") === "balance" ? balance(run, options) : run));
     start = end;
   }
   return out;
+}
+
+function balance(run: Candidate[], { providers, usage, sentSince = () => 0, stayOn, now = Date.now() }: PlanOptions): Candidate[] {
+  const quotas = new Map<string, Candidate[]>();
+  for (const candidate of run) {
+    const key = quotaOf(candidate.target, providers);
+    quotas.set(key, [...(quotas.get(key) ?? []), candidate]);
+  }
+  const judged = [...quotas].map(([key, candidates]) => {
+    const { provider, target } = candidates[0]!;
+    const model = modelIdOf(target) || modelOf(providers?.get(provider), "")?.id || "";
+    return { candidates, chats: sentSince(key, now - TURNS_FOR_MS), standing: quotaStanding(usage, { provider, model }, { now, sentSince: (at) => sentSince(key, at) }) };
+  });
+  const share = judged.reduce((sum, { chats }) => sum + chats, 0) / judged.length;
+  const known = judged.filter(({ standing }) => standing).sort((a, b) => b.standing!.perDay - a.standing!.perDay);
+  const unknown = judged.filter(({ standing }) => !standing).sort((a, b) => a.chats - b.chats);
+  const order = [...unknown.filter(({ chats }) => chats < share), ...known, ...unknown.filter(({ chats }) => chats >= share)];
+  const ranked = order.flatMap(({ candidates }) => candidates);
+  const staying = stayOn ? ranked.filter((candidate) => candidate.provider === stayOn) : [];
+  if (staying.length) return [...staying, ...ranked.filter((candidate) => candidate.provider !== stayOn)];
+  if (order.length > 1) {
+    const { standing } = order[0]!;
+    ranked[0] = { ...ranked[0]!, why: standing ? `balanced: ${standing.summary}` : "balanced: its turn, usage unknown" };
+  }
+  return ranked;
 }
 
 /** Orders the entries of a tier already chosen by `matchTier`, here or on the daemon. */
@@ -339,6 +372,49 @@ export function planBuild(values: RoutingValues, provider: string, options: Plan
   );
 }
 
+/** The models that can build a plan from another maker's model, in a new session: the build tier's, in its own order. */
+export function planBuildElsewhere(values: RoutingValues, planner: string, options: PlanOptions): Candidate[] {
+  const made = makerOf(planner, options.providers);
+  const tier = buildTier(values);
+  if (!made) return [];
+  return planTier(values, tier, "plan approved", options).candidates.filter((candidate) => {
+    const maker = makerOf(candidate.target, options.providers);
+    return candidate.tierId === tier.id && maker !== null && maker !== made && candidate.quota?.level !== "over";
+  });
+}
+
+export interface ReviewPlan {
+  tier: Tier;
+  /** Models to try, best first. Empty when `problem` says why. */
+  candidates: Candidate[];
+  problem?: string;
+}
+
+/**
+ * Who reviews work by `builder`: a model of the review tier by another maker, if possible one that
+ * did not plan it either. Quota balance decides between equals, whatever the tier's own order.
+ */
+export function planReview(values: RoutingValues, work: { builder?: string; planner?: string; tierId?: string }, options: PlanOptions): ReviewPlan {
+  const tier = findTier(values, values.reviewTierId) ?? findTier(values, work.tierId) ?? defaultTier(values);
+  const built = work.builder ? makerOf(work.builder, options.providers) : null;
+  if (work.builder && !built) return { tier, candidates: [], problem: `Auto cannot tell who made ${work.builder}, so it cannot pick an independent reviewer` };
+  const planned = work.planner ? makerOf(work.planner, options.providers) : null;
+  const isIndependent = (target: string) => {
+    const maker = makerOf(target, options.providers);
+    return maker !== null && maker !== built;
+  };
+  // Dropping the others first keeps their free quota from hiding that every independent one is over its limit.
+  const entries = enabledEntries(tier).filter((entry) => isIndependent(targetOf(entry)));
+  const reviewers: Tier = { ...tier, pick: "balance", entries };
+  const independent = rank(values, reviewers, entries.map((entry) => ({ entry, tier: reviewers })), options, "review").candidates
+    .map((candidate) => ({ candidate, maker: makerOf(candidate.target, options.providers) }));
+  if (!independent.length) return { tier, candidates: [], problem: `${tier.name} has no model that can start from another maker${built ? ` than ${built}` : ""}` };
+  const roomy = independent.filter(({ candidate }) => candidate.quota?.level !== "over");
+  if (!roomy.length) return { tier, candidates: [], problem: `every other maker's model in ${tier.name} is over its usage limit` };
+  const fresh = roomy.filter(({ maker }) => maker !== planned);
+  return { tier, candidates: [...fresh, ...roomy.filter(({ maker }) => maker === planned)].map(({ candidate }) => candidate) };
+}
+
 /** Providers whose sessions can change model and keep the conversation. Each was tested live. */
 export const KEEPS_CONVERSATION: ReadonlySet<string> = new Set(["claude", "codex"]);
 
@@ -356,8 +432,8 @@ export function planNext(values: RoutingValues, current: CurrentRoute, options: 
   const tier = findTier(values, current.tierId) ?? defaultTier(values);
   const own = enabledEntries(tier);
   const at = own.findIndex((entry) => entry.id === current.entryId || targetOf(entry) === current.target);
-  // A headroom tier is ordered by usage, not position; moving the current model last is enough.
-  const rotated = at === -1 || tier.pick === "headroom" ? own : [...own.slice(at + 1), ...own.slice(0, at + 1)];
+  // A balanced tier is ordered by usage, not position; moving the current model last is enough.
+  const rotated = at === -1 || tier.pick === "balance" ? own : [...own.slice(at + 1), ...own.slice(0, at + 1)];
   const fallback = defaultTier(values);
   const ordered = [
     ...rotated.map((entry) => ({ entry, tier })),

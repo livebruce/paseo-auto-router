@@ -201,7 +201,18 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
         if (name === "then" || typeof target[name] !== "function") return target[name];
         return async (...args) => {
           const host = await connectedClient();
-          return host[name](...args);
+          // A call on a connection that dropped meanwhile gets no answer. Better a failed check than a suite that hangs.
+          let timer;
+          const late = new Promise((_, fail) => {
+            timer = setTimeout(() => {
+              fail(new Error(`The daemon did not answer ${String(name)}`));
+              void closeClient();
+            }, 15_000);
+          });
+          const answer = host[name](...args);
+          // Closing the client rejects this too, when nobody waits for it any more.
+          answer?.catch?.(() => undefined);
+          return Promise.race([answer, late]).finally(() => clearTimeout(timer));
         };
       },
     });

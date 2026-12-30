@@ -12,12 +12,13 @@ export const tryClassifier = defineRpc({
 
 /**
  * Matches a message against the tiers on the daemon, for the settings screen's Try it box. Only the
- * daemon runs tier patterns, because only it can stop one that runs too long.
+ * daemon runs tier patterns, because only it can stop one that runs too long. It also says which
+ * quotas recent chats went to, which a tier that balances quotas goes by.
  */
 export const matchRoute = defineRpc({
   name: "routing.match",
   input: z.object({ text: z.string().min(1).max(20_000), values: RoutingValuesSchema }),
-  output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()) }),
+  output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()), arrivals: z.array(z.object({ quota: z.string(), at: z.number() })) }),
 });
 
 /** The routing log's last 30 days, counted on the daemon. The entries themselves stay there. */

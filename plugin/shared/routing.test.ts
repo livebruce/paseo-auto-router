@@ -192,7 +192,7 @@ describe("quota", () => {
     const tight = { ...values, quotaThreshold: 30 };
     const plan = planRoute(tight, "Plan it", { hasImages: false, usage, now });
     expect(targets(plan)).toEqual(["codex/gpt", "claude/opus"]);
-    expect(plan.notes[0]).toMatch(/most headroom/);
+    expect(plan.notes[0]).toMatch(/most room/);
   });
 });
 
@@ -200,7 +200,7 @@ describe("Antigravity quota pools", () => {
   const neon = entry("antigravity", "gemini-4-neon");
   const opus = entry("antigravity", "claude-opus-5-5");
   const tier = RoutingValuesSchema.parse({
-    tiers: [{ id: "split", name: "Split", pick: "headroom", entries: [neon, opus, entry("codex", "gpt")] }],
+    tiers: [{ id: "split", name: "Split", pick: "balance", entries: [neon, opus, entry("codex", "gpt")] }],
     defaultTierId: "split",
   });
   const antigravityUsage = (gemini: number, thirdParty: number) => usageMap([
@@ -210,7 +210,7 @@ describe("Antigravity quota pools", () => {
       { id: "3p-5h", label: "Claude and GPT 5h", usedPct: 0 },
       { id: "3p-weekly", label: "Claude and GPT weekly", usedPct: thirdParty },
     ] },
-    { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 30 }] },
+    { providerId: "codex", windows: [{ id: "weekly", label: "Weekly", usedPct: 30 }] },
   ]);
 
   it.each([
@@ -224,8 +224,8 @@ describe("Antigravity quota pools", () => {
 
   it("ranks the models independently and uses the same quota when rerouted", () => {
     const options = { hasImages: false, usage: antigravityUsage(40, 10) };
-    expect(targets(planRoute(tier, "hello", options))).toEqual(["antigravity/claude-opus-5-5", "codex/gpt", "antigravity/gemini-4-neon"]);
-    expect(targets(planNext(tier, { target: "antigravity/claude-opus-5-5", tierId: "split", entryId: opus.id }, options))[0]).toBe("codex/gpt");
+    expect(targets(planRoute(tier, "hello", options))).toEqual(["antigravity/gemini-4-neon", "antigravity/claude-opus-5-5", "codex/gpt"]);
+    expect(targets(planNext(tier, { target: "antigravity/gemini-4-neon", tierId: "split", entryId: neon.id }, options))[0]).toBe("antigravity/claude-opus-5-5");
     expect(planExplicit("antigravity/claude-opus-5-5", options).candidates[0]?.quota?.peak?.usedPct).toBe(10);
   });
 
@@ -244,7 +244,7 @@ describe("Antigravity quota pools", () => {
   });
 });
 
-describe("most usage headroom", () => {
+describe("balancing by one kind of window", () => {
   const now = Date.parse("2026-12-02T12:00:00Z");
   const usage = usageMap([
     { providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 70 }] },
@@ -256,27 +256,27 @@ describe("most usage headroom", () => {
       {
         id: "spread",
         name: "Spread",
-        pick: "headroom",
+        pick: "balance",
         entries: [entry("claude", "opus"), entry("codex", "gpt"), entry("omp", "x"), entry("pi", "y"), entry("gemini", "z")],
       },
     ],
     defaultTierId: "spread",
   });
 
-  it("puts known headroom first, then unknown usage in list order, then models over the limit", () => {
+  it("puts quotas with more left first, then unknown usage in list order, and leaves out models over the limit", () => {
     const plan = planRoute(spread, "anything", { hasImages: false, usage, now });
     expect(targets(plan)).toEqual(["pi/y", "codex/gpt", "claude/opus", "gemini/z"]);
     expect(plan.skipped).toEqual([{ label: "omp/x", reason: "5-hour usage at 95%" }]);
     expect(routeNote(plan, plan.candidates[0]!)).toBe(
-      "Auto → Spread · pi/y · no keywords matched · most usage headroom (5-hour 20%). Skipped omp/x (5-hour usage at 95%).",
+      "Auto → Spread · pi/y · no keywords matched · balanced: 5-hour 20% used. Skipped omp/x (5-hour usage at 95%).",
     );
   });
 
   it("says when no model's usage is known", () => {
-    expect(planRoute(spread, "x", { hasImages: false, now }).candidates[0]).toMatchObject({ target: "claude/opus", why: "most usage headroom (usage unknown)" });
+    expect(planRoute(spread, "x", { hasImages: false, now }).candidates[0]).toMatchObject({ target: "claude/opus", why: "balanced: its turn, usage unknown" });
   });
 
-  it("moves a reroute to the model with the most headroom other than the current one", () => {
+  it("moves a reroute to the quota with the most left other than the current one", () => {
     const current = spread.tiers[0]!.entries[3]!;
     expect(targets(planNext(spread, { target: "pi/y", tierId: "spread", entryId: current.id }, { hasImages: false, usage, now }))).toEqual([
       "codex/gpt",
@@ -469,6 +469,13 @@ describe("settings", () => {
     const parsed = RoutingValuesSchema.parse(migrate(v2, 2));
     expect(parsed.tiers[0]).toMatchObject({ pick: "order", keywords: ["x"], entries: [{ provider: "codex" }] });
     expect(RoutingValuesSchema.parse(migrate({ defaultTarget: "codex" }, 1)).tiers[0]?.pick).toBe("order");
+  });
+
+  it("migrates v3's most usage headroom to balancing and leaves in-order tiers alone", () => {
+    const v3 = { tiers: [{ id: "a", name: "A", pick: "headroom" }, { id: "b", name: "B", pick: "order" }, { id: "c", name: "C" }], defaultTierId: "a" };
+    expect(RoutingValuesSchema.parse(migrate(v3, 3)).tiers.map((tier) => tier.pick)).toEqual(["balance", "order", "order"]);
+    expect(RoutingValuesSchema.parse({}).tiers.every((tier) => tier.pick === "balance")).toBe(true);
+    expect(migrate(undefined, 3)).toBeUndefined();
   });
 
   it("allows ten models in a tier, not eleven", () => {

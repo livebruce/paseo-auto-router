@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Text } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { quotaLabel, type ProviderMap } from "../shared/catalog";
 import { ACTIVITY_DAYS, CORRECTION_MESSAGES, type Activity } from "../shared/activity";
 import { clearActivity, readActivity } from "../shared/rpc";
 import { type Theme } from "./parts";
@@ -34,7 +35,7 @@ type Loaded = { data: Activity | null; error: string | null };
 const CONFIRM_AFTER_MS = 800;
 
 /** `revision` is that of the saved settings: tier names and order come from them. */
-export function ActivityTab({ theme, revision }: { theme: Theme; revision: unknown }) {
+export function ActivityTab({ theme, revision, providers }: { theme: Theme; revision: unknown; providers: ProviderMap | null }) {
   const read = useRpc(readActivity);
   const clear = useRpc(clearActivity);
   const [{ data, error }, setLoaded] = useState<Loaded>({ data: null, error: null });
@@ -101,7 +102,7 @@ export function ActivityTab({ theme, revision }: { theme: Theme; revision: unkno
           />
         </SettingsCard>
       </SettingsSection>
-      {data && !data.empty ? <Figures data={data} theme={theme} /> : null}
+      {data && !data.empty ? <Figures data={data} theme={theme} providers={providers} /> : null}
       {data && !data.empty ? (
         <SettingsSection title="Routing log">
           <SettingsCard>
@@ -125,7 +126,8 @@ export function ActivityTab({ theme, revision }: { theme: Theme; revision: unkno
   );
 }
 
-function Figures({ data, theme }: { data: Activity; theme: Theme }) {
+function Figures({ data, theme, providers }: { data: Activity; theme: Theme; providers: ProviderMap | null }) {
+  const chats = data.quotas.reduce((sum, item) => sum + item.chats, 0);
   const { classifier } = data;
   return (
     <>
@@ -152,6 +154,21 @@ function Figures({ data, theme }: { data: Activity; theme: Theme }) {
         </SettingsCard>
       </SettingsSection>
 
+      {data.quotas.length ? (
+        <SettingsSection title="By quota" info="Counts each chat that started on a quota or moved to it. Antigravity has two quotas.">
+          <SettingsCard>
+            {data.quotas.map((item) => (
+              <SettingsRow
+                key={item.quota}
+                label={quotaLabel(providers, item.quota)}
+                hint={`${item.chats} chat${item.chats === 1 ? "" : "s"} · ${Math.round((item.chats / chats) * 100)}%`}
+                testID={`auto-router-activity-quota-${item.quota}`}
+              />
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title="How the tier was chosen">
         <SettingsCard>
           {data.methods.map((item) => (
@@ -169,6 +186,30 @@ function Figures({ data, theme }: { data: Activity; theme: Theme }) {
         <SettingsSection title="After planning">
           <SettingsCard>
             <SettingsRow label="Plans built on the build tier" hint={String(data.builds)} testID="auto-router-activity-builds" />
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
+      {data.reviews.length || data.reviewsSkipped ? (
+        <SettingsSection title="Reviews" info="By who made the reviewing model. Sent and dismissed count what you did with the findings.">
+          <SettingsCard>
+            {data.reviews.map((item) => (
+              <SettingsRow
+                key={item.maker}
+                label={item.maker}
+                hint={[
+                  `With findings ${item.findings}`,
+                  `None found ${item.clean}`,
+                  ...(item.unclear ? [`Unclear answer ${item.unclear}`] : []),
+                  `Failed ${item.failed}`,
+                  `Sent to builder ${item.sent}`,
+                  `Dismissed ${item.dismissed}`,
+                  ...(item.typicalMs === null ? [] : [`Typical review ${duration(item.typicalMs)}`]),
+                ].join(" · ")}
+                testID={`auto-router-activity-review-${item.maker}`}
+              />
+            ))}
+            {data.reviewsSkipped ? <SettingsRow label="Not run" hint={`${data.reviewsSkipped} · The chat says why, such as no other maker's model with room`} testID="auto-router-activity-reviews-skipped" /> : null}
           </SettingsCard>
         </SettingsSection>
       ) : null}

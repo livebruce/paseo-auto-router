@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { type Arrival } from "../shared/activity";
 import { type ProviderMap, type UsageMap } from "../shared/catalog";
 import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice as FullChoice } from "../shared/routing";
 import { matchRoute, tryClassifier } from "../shared/rpc";
@@ -66,6 +67,22 @@ function useTierChoice(values: RoutingValues, message: string): { choice: TierCh
   return remote.error ? { choice: { ...local, unchecked: [] }, error: remote.error } : { choice: remote.choice, error: null };
 }
 
+/** Which quotas recent chats went to, which decides turns in tiers that balance quotas. Read once, when first needed. */
+function useArrivals(values: RoutingValues, needed: boolean): readonly Arrival[] {
+  const match = useRpc(matchRoute);
+  const [arrivals, setArrivals] = useState<readonly Arrival[]>([]);
+  useEffect(() => {
+    if (!needed) return;
+    let live = true;
+    // Without them the preview goes by usage alone.
+    match({ text: "arrivals", values }).then((answer) => live && setArrivals(answer.arrivals), () => undefined);
+    return () => {
+      live = false;
+    };
+  }, [needed]);
+  return arrivals;
+}
+
 export function Preview({ values, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
   const [message, setMessage] = useState("");
   const [hasImages, setHasImages] = useState(false);
@@ -75,18 +92,22 @@ export function Preview({ values, providers, usage, theme }: { values: RoutingVa
   const classifierOn = values.classifier.mode === "model";
   const { choice, error: matchError } = useTierChoice(values, message);
   const undecided = choice !== null && isUndecided(choice);
+  const arrivals = useArrivals(values, message.trim() !== "");
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
     if (!choice) return ["Checking patterns…"];
-    const plan = describePlan(planMatched(values, choice, { hasImages, providers, usage }));
+    const plan = describePlan(planMatched(values, choice, {
+      hasImages, providers, usage,
+      sentSince: (quota, at) => arrivals.filter((item) => item.quota === quota && item.at >= at).length,
+    }));
     if (matchError) plan.push(`Patterns were not checked: ${matchError}`);
     if (classifierOn && undecided) {
       const why = choice.alsoMatched.length ? "Several tiers matched" : "No keywords matched";
       plan.push(`${why}, so the classifier model decides this one. Press Ask to try it.`);
     }
     return plan;
-  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError]);
+  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals]);
   const runAsk = async () => {
     setAsking(true);
     const text = message.trim();

@@ -192,4 +192,21 @@ describe("Activity from the log", () => {
     log.record(event(1));
     await expect(log.flush()).resolves.toBeUndefined();
   });
+
+  it("counts chats per quota, and reviews by maker without skipped ones", async () => {
+    const at = before(1);
+    const shown = await activity(lines(
+      { at, type: "route", cause: "first-message", to: "claude/opus" },
+      { at, type: "route", cause: "thinking", from: "claude/opus", to: "claude/sonnet" },
+      { at, type: "route", cause: "build", from: "claude/opus", to: "antigravity/gemini-4-neon" },
+      { at, type: "route", cause: "reroute", from: "antigravity/gemini-4-neon", to: "antigravity/claude-opus-5-5" },
+      { at, type: "review", trigger: "build", outcome: "findings", model: "codex/gpt", maker: "OpenAI", findings: 2, ms: 60_000 },
+      { at, type: "review", trigger: "build", outcome: "failed", model: "codex/gpt", maker: "OpenAI", ms: 600_000 },
+      { at, type: "review", trigger: "command", outcome: "skipped" },
+      { at, type: "review-answer", maker: "OpenAI", choice: "sent" },
+    ));
+    expect(shown.quotas).toEqual([{ quota: "claude", chats: 1 }, { quota: "antigravity:gemini", chats: 1 }, { quota: "antigravity:3p", chats: 1 }]);
+    expect(shown.reviews).toEqual([{ maker: "OpenAI", findings: 1, clean: 0, unclear: 0, failed: 1, sent: 1, dismissed: 0, typicalMs: 60_000 }]);
+    expect(shown.reviewsSkipped).toBe(1);
+  });
 });
