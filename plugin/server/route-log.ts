@@ -25,7 +25,7 @@ export type RouteEvent =
   | {
       type: "route";
       chat?: string;
-      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "thinking" | "lost";
+      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "thinking" | "lost" | "build";
       tier?: string;
       tierId?: string;
       /** The tier the chat was on, which can be the same one. */
@@ -42,6 +42,8 @@ export type RouteEvent =
       move?: TierMove;
       /** The chat went back to a model session it had used before. */
       returned: boolean;
+      /** The same session went on with the new model and has the whole conversation. */
+      kept?: boolean;
       skipped: number;
       handoffChars?: number;
       handoffUserMessages?: number;

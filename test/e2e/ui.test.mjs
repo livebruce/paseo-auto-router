@@ -10,7 +10,7 @@ const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli and playwright-core");
 const { chromium } = await import(pathToFileURL(join(prefix, "node_modules/playwright-core/index.mjs")));
 // Four tiers, so the test can add a fifth.
-const scratch = await createScratch({ prefix, web: true, routing: { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread") } });
+const scratch = await createScratch({ prefix, web: true, keepsConversation: ["fixture-planner", "fixture-builder"], routing: { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread") } });
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 const url = `http://${scratch.endpoint}/`;
 const browser = await chromium.launch({ executablePath: process.env.PASEO_E2E_CHROME ?? "/usr/bin/google-chrome", headless: true });
@@ -257,6 +257,35 @@ try {
   assert.equal(await page.getByText(/attachments \[\]: Wait for Stop/).count(), 0);
   console.log("PASS UI: Stop ended the turn and the next message reused the delegate");
 
+  // After planning: the setting, then the extra action on a plan's card.
+  await openSettings();
+  assert.equal(await page.getByTestId("auto-router-build-tier").count(), 0, "off by default, with no build tier to choose");
+  await choose("auto-router-after-plan", "Ask on the plan");
+  await choose("auto-router-build-tier", "Quota");
+  await page.getByTestId("auto-router-build-tier").getByText("No tier has a Claude or Codex model, so this changes nothing.").waitFor();
+  // The builder is over this tier's own limit, so give the planner a second model there.
+  const settingsNow = () => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8"));
+  const withLite = await scratch.eventually(() => {
+    const now = settingsNow();
+    return now.values.afterPlan === "ask" && now.values.buildTierId === "quota" ? now : false;
+  }, "After planning to be saved");
+  withLite.values.tiers[1].entries.unshift({ id: "lite", provider: "fixture-planner", model: "fixture-lite", thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+  writeFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), JSON.stringify(withLite));
+  await page.goto(url);
+  await openWorkspace();
+  await page.getByRole("button", { name: "Update the docs", exact: true }).click();
+  await send("Outline the docs [ask-plan]");
+  const keeps = Number(scratch.version.split(".")[1]) >= 23;
+  const buildButton = page.getByRole("button", { name: "Implement on Fixture Lite", exact: true });
+  const plainButton = page.getByRole("button", { name: "Implement", exact: true });
+  await plainButton.waitFor();
+  assert.equal(await buildButton.count(), keeps ? 1 : 0);
+  await page.screenshot({ path: join(scratch.root, "plan-card.png") });
+  await (keeps ? buildButton : plainButton).click();
+  await page.getByText(`built the plan on ${keeps ? "fixture-lite" : "fixture"}`).waitFor();
+  await stop.waitFor({ state: "hidden" });
+  console.log(`PASS UI: After planning saved its build tier, and the plan's card ${keeps ? "offered that tier's model, which built it" : "stayed plain on this host"}`);
+
   await scratch.restart();
   await page.reload();
   await page.getByRole("button", { name: "Update the docs", exact: true }).click();
@@ -266,7 +295,7 @@ try {
   console.log("PASS UI: after a daemon restart the chat kept its history and its delegate");
 
   await composer.fill("/rer");
-  await page.getByText("Move this chat to the next model in its tier, another tier, or a provider, with a handoff summary").first().waitFor();
+  await page.getByText("Move this chat to the next model in its tier, another tier, or a model you name").first().waitFor();
   await send("/reroute fixture-builder/fixture Finish with the builder.");
   const builder = await reply("fixture-builder", "Finish with the builder.", { attachments: "handoff-summary" });
   await page.getByRole("button", { name: /^(Used \d+ other tools?|Ran \d+ commands?)$/ }).last().click();

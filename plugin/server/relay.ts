@@ -21,7 +21,11 @@ export class TimelineRelay {
   private compactionId: string | undefined;
   private sequence = 0;
 
-  constructor(private readonly prefix: string) {}
+  /** The last row of each tool call still running, by call ID. */
+  readonly running = new Map<string, ProviderTimelineItem>();
+
+  /** `earlier` holds rows an earlier relay left running, which their updates must still find. */
+  constructor(private readonly prefix: string, private readonly earlier?: ReadonlyMap<string, ProviderTimelineItem>) {}
 
   accept(item: DelegateItem): ProviderTimelineItem | null {
     switch (item.type) {
@@ -32,9 +36,14 @@ export class TimelineRelay {
       case "user_message":
       case "provider_switch":
         return null;
-      case "tool_call":
+      case "tool_call": {
         this.open = undefined;
-        return { ...stripUndefined(item), id: `${this.prefix}:tool:${item.callId}` } as ProviderTimelineItem;
+        const id = this.earlier?.get(item.callId)?.id ?? `${this.prefix}:tool:${item.callId}`;
+        const row = { ...stripUndefined(item), id } as ProviderTimelineItem;
+        if (item.status === "running") this.running.set(item.callId, row);
+        else this.running.delete(item.callId);
+        return row;
+      }
       case "todo":
         this.open = undefined;
         return { ...item, id: `${this.prefix}:todo` };

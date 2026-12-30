@@ -18,6 +18,10 @@ _Avoid_: Judge, router model
 A **Tier** picked by Auto itself: for a chat's first message on Auto (including after it returns from another provider), a new task, or an automatic move to a harder tier. One chat can have several.
 _Avoid_: Route, decision, chat
 
+**Build tier**:
+The **Tier** whose model builds a plan once the user approves it. A move there is neither **Auto's choice** nor a **Correction**.
+_Avoid_: Implementation tier, cheap tier
+
 ### Doing the work
 
 **Delegate**:

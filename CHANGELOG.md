@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- **A move between two Claude models or two Codex models keeps the whole conversation** on Paseo 0.23 or later. The chat's own session changes model, instead of a new one starting from a summary. This covers `/reroute`, harder-tier and new-task switches, and switches for quota, and the chat says which of the two a move did. Other moves work as before.
+- **A thinking change on those chats applies to the running session.** It used to restart the model with a summary.
+- **After planning: build an approved plan on a cheaper model.** Choose a build tier, and Auto adds a button such as "Implement on Sonnet" to a Claude or Codex plan, or switches on its own. The new model has everything the first one read and wrote. Off by default; needs Paseo 0.23 or later. Activity counts the plans built this way.
+- **Fixed: a Codex plan could not be approved in an Auto chat.** Codex ends its turn before it asks, and Auto withdrew the question with the turn. The plan now stays open until you answer it, and the turn that builds it shows in the chat. This works on every supported Paseo version.
+- A tool row left running by a withdrawn plan is closed.
+
 ## 1.4.0
 
 - **An Activity tab shows how well Auto chooses.** For the last 30 days it counts how often each tier was chosen and by what (a keyword, a pattern, the classifier or the default), failed and stopped turns, typical turn time, and the classifier's answers, failures and skipped checks. Moving a chat to another tier within 3 messages counts as a correction of Auto's choice, and the last 10 are listed with the keyword behind them. A later move to a harder tier counts as work that grew. **Clear** deletes the log.

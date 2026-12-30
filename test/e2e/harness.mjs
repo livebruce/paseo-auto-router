@@ -65,7 +65,7 @@ async function loopbackAddress() {
 }
 
 /** Starts an isolated daemon from the npm prefix holding @getpaseo/cli, with both plugins installed. */
-export async function createScratch({ prefix, web = false, expectedVersion, routing = ROUTING, enable = [] }) {
+export async function createScratch({ prefix, web = false, expectedVersion, routing = ROUTING, enable = [], keepsConversation = [] }) {
   const cli = join(prefix, "node_modules/.bin/paseo");
   const root = mkdtempSync(join(tmpdir(), "paseo-auto-router-e2e-"));
   const home = join(root, "daemon");
@@ -123,7 +123,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     const log = openSync(join(root, "daemon-console.log"), "a");
     daemon = spawn(cli, ["daemon", "run", "--home", home], {
       cwd,
-      env: { ...env, PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false" },
+      env: { ...env, PASEO_LISTEN: endpoint, PASEO_RELAY_ENABLED: "false", AUTO_ROUTER_KEEPS_CONVERSATION: keepsConversation.join(",") },
       stdio: ["ignore", log, log],
       // Its own process group, so crash() can kill the daemon and its plugin processes together.
       detached: true,
@@ -169,7 +169,9 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     await start();
   }
 
-  async function restart() {
+  /** `keeps` names providers whose sessions Auto may move to another model, from now on. */
+  async function restart(keeps = keepsConversation) {
+    keepsConversation = keeps;
     const previous = daemon.pid;
     await closeClient();
     await stop();

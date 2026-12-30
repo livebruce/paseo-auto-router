@@ -573,6 +573,90 @@ async function scenarios() {
   assert.deepEqual(delegatesOf(reopening.agentId).map(idOf), [reopened], "the chat keeps its delegate");
   console.log("PASS: Stop while the delegate's session was still opening stopped it, and the next message went to the same delegate");
 
+  {
+    // Moves inside one provider, and plans. From here both fixtures count as providers that can keep a conversation.
+    const lite = (id, provider) => ({ id, provider, model: "fixture-lite", thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+    const building = {
+      ...ROUTING,
+      afterPlan: "ask",
+      buildTierId: "lite",
+      tiers: [
+        { id: "claudish", name: "Claudish", keywords: ["novel"], entries: [{ ...lite("cl", "fixture-planner"), model: "fixture" }] },
+        { id: "codish", name: "Codish", keywords: ["poem"], entries: [{ ...lite("co", "fixture-builder"), model: "fixture" }] },
+        { id: "lite", name: "Lite", keywords: [], entries: [lite("lp", "fixture-planner"), lite("lb", "fixture-builder")] },
+      ],
+      defaultTierId: "lite",
+    };
+    setRouting(building);
+    // Earlier tests put the builder over its limit, and a build tier passes over such a model.
+    rmSync(join(scratch.home, "fixture-usage.json"), { force: true });
+    await scratch.restart(["fixture-planner", "fixture-builder"]);
+    const mover = run("Write a novel");
+    const before = onlyDelegate(mover.agentId);
+    const { key: novelKey } = answeredBy(logs(mover.agentId), "fixture-planner", "Write a novel");
+    send(mover.agentId, "/reroute lite Shorten it");
+    const after = answeredBy(logs(mover.agentId), "fixture-planner", "Shorten it");
+    await eventually(() => delegatesOf(mover.agentId).length === 1, "one delegate");
+    const moveNotes = await notes(mover.agentId);
+    if (modern) {
+      assert.deepEqual([after.key, after.attachments], [novelKey, ""], "the same session has the message, with no summary");
+      assert.equal(onlyDelegate(mover.agentId), before);
+      assert.match(moveNotes, /Auto → Lite · fixture-planner\/fixture-lite.*It has this chat's whole conversation\./);
+      const moved = await live(before);
+      assert.equal(moved.model, "fixture-lite");
+      await eventually(async () => (await live(before)).title === "Auto · fixture-planner/fixture-lite", "the delegate's new title");
+      assert.deepEqual([(await live(before)).labels["auto-router.model"], (await live(before)).labels["auto-router.tier"]], ["fixture-planner/fixture-lite", "lite"]);
+      await client.setAgentThinkingOption(mover.agentId, "high");
+      await eventually(async () => (await live(before)).thinkingOptionId === "high", "the thinking change");
+      assert.match(await notes(mover.agentId), /uses it from your next message and keeps the whole conversation/);
+      await scratch.restart();
+      send(mover.agentId, "Shorten it again");
+      const again = answeredBy(logs(mover.agentId), "fixture-planner", "Shorten it again");
+      assert.deepEqual([again.key, again.attachments], [novelKey, ""]);
+      assert.match(logs(before), /Reading the request with high thinking\.[\s\S]*Running on fixture-lite/);
+      console.log("PASS: a move inside a provider and a thinking change kept the session, its conversation and its delegate, also after a restart");
+    } else {
+      assert.notEqual(after.key, novelKey);
+      assert.equal(after.attachments, "handoff-summary");
+      assert.match(moveNotes, /It has a summary of this chat, not the whole conversation\./);
+      console.log("PASS: on this host a move inside a provider still passes a summary to a new session");
+    }
+
+    const planOf = async (chat) => (await live(chat)).pendingPermissions?.find((item) => item.kind === "plan");
+    for (const [word, provider, tier] of [["novel", "fixture-planner", "Claudish"], ["poem", "fixture-builder", "Codish"]]) {
+      const author = run(`Outline a ${word} [ask-plan]`, ["--no-wait"]);
+      const plan = await eventually(() => planOf(author.agentId), `${provider}'s plan`);
+      await new Promise((done) => setTimeout(done, 1_000));
+      assert((await planOf(author.agentId))?.id === plan.id, "the plan stays open, also once its turn has ended");
+      const offered = plan.actions.find((action) => action.id === "auto-router-build");
+      assert.equal(offered?.label, modern ? "Implement on Fixture Lite" : undefined);
+      const host = await scratch.hostClient();
+      await host.respondToPermission(author.agentId, plan.id, { behavior: "allow", selectedActionId: offered?.id ?? "implement" });
+      const model = modern ? "fixture-lite" : "fixture";
+      await eventually(() => logs(author.agentId).includes(`built the plan on ${model}`), `${provider}'s build`);
+      await eventually(async () => (await live(author.agentId)).status === "idle", "the build's turn to end");
+      assert.equal(await planOf(author.agentId), undefined);
+      assert.equal(send(author.agentId, "Add a title").status, "completed");
+      answeredBy(logs(author.agentId), provider, "Add a title");
+      const builds = logged(author.agentId, "route").filter((event) => event.cause === "build");
+      assert.deepEqual(builds.map((event) => [event.fromTier, event.tier, event.kept, event.chosenBy]), modern ? [[tier, "Lite", true, undefined]] : []);
+    }
+    console.log(`PASS: plans approved through Auto were built ${modern ? "on the build tier's model in the same session" : "by the model that planned"}, whether the build joins the turn or starts one`);
+
+    const poet = run("Outline a poem [ask-plan]", ["--no-wait"]);
+    await eventually(() => planOf(poet.agentId), "the plan");
+    assert.equal(send(poet.agentId, "Make it shorter").status, "completed");
+    answeredBy(logs(poet.agentId), "fixture-builder", "Make it shorter");
+    assert.equal(await planOf(poet.agentId), undefined, "a message instead of an answer withdraws the plan");
+    send(poet.agentId, "Outline it again [ask-plan]", ["--no-wait"]);
+    const second = await eventually(() => planOf(poet.agentId), "the second plan");
+    await (await scratch.hostClient()).respondToPermission(poet.agentId, second.id, { behavior: "deny", selectedActionId: "dismiss" });
+    await eventually(async () => !(await planOf(poet.agentId)), "the plan to be dismissed");
+    assert.equal((await live(onlyDelegate(poet.agentId))).model, "fixture");
+    assert.doesNotMatch(logs(poet.agentId), /built the plan/);
+    console.log("PASS: a plan answered with a message or dismissed was withdrawn, and the chat stayed on its model");
+  }
+
   setRouting({ tiers: [{ id: "only", name: "Only", entries: [{ id: "x", provider: "fixture-broken", model: "fixture" }] }], defaultTierId: "only" });
   const unstartable = run("Write a summary", ["--no-wait"]);
   await eventually(() => inspect(unstartable.agentId).Status.toLowerCase().includes("error"), "the start failure");

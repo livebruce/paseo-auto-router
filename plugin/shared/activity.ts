@@ -87,6 +87,8 @@ export const ActivitySchema = z.object({
     }),
   ),
   methods: z.array(z.object({ method: z.enum([...METHODS, "unrecorded"]), chosen: count, up: count, down: count })),
+  /** Approved plans that a build tier's model took over. */
+  builds: count,
   classifier: z.object({ on: z.boolean(), answered: count, failed: count, skipped: count, typicalMs: z.number().nullable(), accepted: count, declined: count }),
   corrections: z.array(
     z.object({ at: z.string(), from: z.string(), to: z.string(), direction: z.enum(["up", "down"]), method: z.enum(METHODS), keyword: z.string().optional() }),
@@ -130,10 +132,12 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   const methods = new Map(([...METHODS, "unrecorded"] as const).map((method) => [method, { method, chosen: 0, up: 0, down: 0 }]));
   const classifier: Activity["classifier"] = { on: values.classifier.mode === "model", answered: 0, failed: 0, skipped: 0, typicalMs: null, accepted: 0, declined: 0 };
   const answerTimes: number[] = [];
+  let builds = 0;
   const corrections: Array<{ at: string; from: TierActivity; to: TierActivity; direction: "up" | "down"; method: ChoiceMethod; keyword?: string }> = [];
 
   for (const entry of entries) {
     if (entry.type === "route") {
+      if (entry.cause === "build") builds += 1;
       // 1.3 did not say who chose; only these two causes were always Auto.
       const before14 = !entry.tierId && (entry.cause === "first-message" || entry.cause === "new-task");
       if (entry.tier && (entry.chosenBy === "auto" || before14)) {
@@ -171,6 +175,7 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
     since: reachesBack ? null : (entries[0]?.at ?? null),
     tiers: [...tiers.values()].map(({ times, ...tier }) => ({ ...tier, typicalMs: median(times) })),
     methods: [...methods.values()].filter((item) => item.method !== "unrecorded" || item.chosen > 0),
+    builds,
     classifier,
     corrections: corrections.slice(-RECENT_CORRECTIONS).reverse().map(({ from, to, ...rest }) => ({ ...rest, from: from.name, to: to.name })),
   };

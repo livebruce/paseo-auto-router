@@ -129,6 +129,10 @@ export const RoutingValuesSchema = z
     resumeOnQuota: z.boolean().default(false),
     /** Move a chat to a harder tier when the classifier is clearly sure a message needs it. */
     escalate: z.enum(["off", "ask", "auto"]).default("off"),
+    /** Move the chat to the build tier when a plan is approved. */
+    afterPlan: z.enum(["off", "ask", "auto"]).default("off"),
+    /** Empty means the default tier, also when the chosen tier is removed. */
+    buildTierId: z.string().default(""),
     /** Hours before asking the classifier about a follow-up; zero disables the check. */
     idleRouteHours: z.number().int().min(0).max(168).default(0),
     /** Largest handoff summary sent to a replacement delegate. */

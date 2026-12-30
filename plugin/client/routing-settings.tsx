@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { describeEntry, providerChoices, providerLabel, type ProviderMap, type UsageMap } from "../shared/catalog";
-import { defaultTier, isUnconfigured } from "../shared/routing";
+import { buildTier, defaultTier, isUnconfigured, KEEPS_CONVERSATION, planBuild } from "../shared/routing";
 import { MAX_TIERS, routingSettings, RoutingValuesSchema, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
 import { ActivityTab } from "./activity-tab";
@@ -316,6 +316,28 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 testID="auto-router-escalate"
               />
               <SettingsSelect
+                label="After planning"
+                hint="When you approve a Claude or Codex plan, a model from the build tier can build it with the whole conversation. Needs Paseo 0.23 or later."
+                value={values.afterPlan}
+                options={[
+                  { label: "Off", value: "off" },
+                  { label: "Ask on the plan", value: "ask" },
+                  { label: "Switch automatically", value: "auto" },
+                ]}
+                onValueChange={(afterPlan) => change((current) => ({ ...current, afterPlan: afterPlan as RoutingValues["afterPlan"] }))}
+                testID="auto-router-after-plan"
+              />
+              {values.afterPlan === "off" ? null : (
+                <SettingsSelect
+                  label="Build tier"
+                  hint={buildSummary(values, providers, usage)}
+                  value={buildTier(values).id}
+                  options={values.tiers.map((tier) => ({ label: tier.name, value: tier.id }))}
+                  onValueChange={(buildTierId) => change((current) => ({ ...current, buildTierId }))}
+                  testID="auto-router-build-tier"
+                />
+              )}
+              <SettingsSelect
                 label="Check for a new task after inactivity"
                 hint={
                   values.classifier.mode === "model"
@@ -390,6 +412,19 @@ function idleLabel(hours: number): string {
   if (!hours) return "Off";
   if (hours % 24 === 0) return hours === 24 ? "1 day" : `${hours / 24} days`;
   return `${hours} hours`;
+}
+
+/** Which model builds each provider's plans, for the providers the tiers use. */
+function buildSummary(values: RoutingValues, providers: ProviderMap | null, usage: UsageMap | null): string {
+  const used = [...KEEPS_CONVERSATION].filter((id) => values.tiers.some((tier) => tier.entries.some((entry) => entry.enabled && entry.provider === id)));
+  if (!used.length) return "No tier has a Claude or Codex model, so this changes nothing.";
+  return used
+    .map((id) => {
+      const build = planBuild(values, id, { hasImages: false, providers, usage });
+      const name = providerLabel(providers, id);
+      return build ? `${name} plans: ${build.label}.` : `${name} plans: no ${name} model can take them in ${buildTier(values).name}, so the model that planned builds.`;
+    })
+    .join(" ");
 }
 
 function tierSummary(tier: Tier, values: RoutingValues, providers: ProviderMap | null): string {

@@ -8,6 +8,7 @@ export interface ModelInfo {
   isSelectable?: boolean;
   legacy?: boolean;
   defaultThinkingOptionId?: string;
+  contextWindowMaxTokens?: number;
   thinkingOptions?: ReadonlyArray<{ id: string; label?: string; isDefault?: boolean }>;
 }
 
