@@ -11,7 +11,7 @@ import {
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { antigravityQuotaPool, modelIdOf, modelOf, providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { antigravityQuotaPool, modelIdOf, modelOf, providerMap, providerProblem, quotaState, thresholdOf, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -92,6 +92,9 @@ const QUOTA_RESUME_PROMPT = "The previous delegate stopped after exhausting its 
 const THINKING_REASON = "thinking changed";
 const FIRST_REQUEST_LIMIT = 4_000;
 const HOUR_MS = 60 * 60 * 1_000;
+/** How long a chat with its own permissions waits for a provider that is still loading, and how often it looks. */
+const MODES_WAIT_MS = 30_000;
+const MODES_POLL_MS = 100;
 /** Messages shorter than this skip the escalation check: "ok", "continue", "run the tests". */
 const ESCALATE_MIN_CHARS = 40;
 const ESCALATE_MIN_WORDS = 6;
@@ -217,6 +220,8 @@ export interface AutoProviderDependencies {
   readSettings(): Promise<RoutingValues>;
   /** How often a running turn with no delegate events checks on its delegate. */
   watchIntervalMs?: number;
+  /** How long to wait for a loading provider's modes. */
+  modesWaitMs?: number;
   /** Records routing decisions, without message text. */
   record?: RecordEvent;
 }
@@ -610,12 +615,53 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
+      /**
+       * The host's providers once `provider` has reported its modes. Right after the daemon starts
+       * they are still loading, and a delegate created then runs in the provider's default mode,
+       * whatever the chat's permissions say. Ask is that default, so it does not wait.
+       */
+      async function providersWithModes(api: PaseoApi, session: Session, turn: Turn, provider: string, providers: ProviderMap | null, until: number): Promise<{ providers: ProviderMap | null; blocked?: string }> {
+        const mode = session.controls.mode;
+        const loading = (map: ProviderMap | null) => {
+          const info = map?.get(provider);
+          return !info || (info.status === "loading" && !info.modes?.length);
+        };
+        if (mode === DEFAULT_MODE || !loading(providers)) return { providers };
+        const pause = () => new Promise<undefined>((done) => setTimeout(() => done(undefined), Math.max(0, Math.min(MODES_POLL_MS, until - Date.now()))));
+        let read: Promise<Awaited<ReturnType<typeof api.providers.snapshot>> | null> | undefined;
+        while (loading(providers) && Date.now() < until && current(session, turn)) {
+          read ??= api.providers.snapshot().catch(() => null);
+          // A read that hangs must not outlast the deadline or a canceled turn.
+          const snapshot = await Promise.race([read, pause()]);
+          if (snapshot === undefined) continue;
+          read = undefined;
+          if (snapshot) providers = providerMap(snapshot.entries as ProviderInfo[]);
+          if (loading(providers)) await pause();
+        }
+        // Full access and Plan would not be what was asked for without the modes.
+        if (loading(providers) && (mode === "full-access" || mode === "plan")) {
+          // Returned, not thrown: the next candidate is checked against what was read here.
+          return { providers, blocked: `${provider} has not reported its permission modes yet, so ${modeLabel(mode)} cannot be applied. Send your message again in a moment.` };
+        }
+        return { providers };
+      }
+
       async function startDelegate(api: PaseoApi, session: Session, turn: Turn, plan: RoutePlan, providers: ProviderMap | null): Promise<Started | null> {
         const failed: RoutePlan["skipped"] = [];
+        // One wait for the whole attempt, however many candidates are still loading.
+        const modesDeadline = Date.now() + (deps.modesWaitMs ?? MODES_WAIT_MS);
+        const providersAtPlan = providers;
         for (const planned of plan.candidates) {
           if (!current(session, turn)) return null;
           let candidate = planned;
           try {
+            const waited = await providersWithModes(api, session, turn, planned.provider, providers, modesDeadline);
+            providers = waited.providers;
+            if (!current(session, turn)) return null;
+            if (waited.blocked) throw new Error(waited.blocked);
+            // A wait reads the providers again, and any candidate may be unavailable by now.
+            const problem = providers === providersAtPlan ? null : providerProblem(providers, planned.provider);
+            if (problem) throw new Error(problem);
             const provider = await resolveModel(api, planned.target, providers?.get(planned.provider)?.models);
             const start = delegateConfig(session, planned, provider, providers);
             candidate = start.candidate;

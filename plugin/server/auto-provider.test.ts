@@ -154,7 +154,9 @@ async function setup({
   watchIntervalMs,
   refreshError,
   usage = [],
-}: { usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+  snapshot = () => PROVIDERS,
+  modesWaitMs,
+}: { snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -180,24 +182,24 @@ async function setup({
       },
     },
     providers: {
-      snapshot: async () => ({ entries: PROVIDERS }),
+      snapshot: async () => ({ entries: await snapshot() }),
       listUsage: async () => ({ providers: usage }),
       listModels: async () => ({ models: [] }),
     },
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
-  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}) });
+  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
   const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
   const send = (input: Record<string, unknown>) => connection.send(input as unknown as ProviderInput);
   let requests = 0;
-  const open = async (persistence?: unknown) => {
+  const open = async (persistence?: unknown, config: Record<string, unknown> = {}) => {
     await send({
       type: "session.open",
       requestId: `open-${++requests}`,
       sessionId: "s1",
-      config: { cwd: "/tmp/x", env: { [AGENT_ID_ENV]: "auto-1" }, persist: true },
+      config: { cwd: "/tmp/x", env: { [AGENT_ID_ENV]: "auto-1" }, persist: true, ...config },
       ...(persistence ? { persistence: { version: 1, data: persistence } } : {}),
     });
     await until(() => events.some((event) => event.type === "session.ready"));
@@ -1135,5 +1137,138 @@ describe("Auto provider", () => {
     await t.prompt("m1", "Hello there");
     await until(() => t.created[0]?.sent.length === 1);
     expect(t.notes()[0]).toMatch(/^Auto → Medium · codex\/gpt .*classifier claude\/opus gave no tier name, so it used the default tier/);
+  });
+});
+
+describe("a provider that has not reported its modes yet", () => {
+  // Right after the daemon starts, a provider is listed as loading, without modes.
+  const loading = () => PROVIDERS.map((entry) => ({ provider: entry.provider, label: entry.label, status: "loading", enabled: true }));
+  const fullAccess = { mode: "full-access" };
+
+  it("waits for them, so a full-access chat never starts in the provider's default mode", async () => {
+    let reads = 0;
+    const t = await setup({ snapshot: () => (++reads < 4 ? loading() : PROVIDERS) });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config).toMatchObject({ provider: "claude/opus", modeId: "bypassPermissions" });
+  });
+
+  it("fails the message instead of starting with fewer permissions when they never come", async () => {
+    const t = await setup({ snapshot: loading, modesWaitMs: 20 });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Plan it");
+    await until(() => t.turnState("m1").includes("failed"), "the failed turn");
+    expect(t.created).toHaveLength(0);
+    const failed = t.events.find((event) => event.type === "session.turn" && (event as { state: string }).state === "failed") as { error: { message: string } };
+    expect(failed.error.message).toMatch(/has not reported its permission modes yet/);
+  });
+
+  it("does not wait for a chat that asks before acting", async () => {
+    const t = await setup({ snapshot: loading });
+    await t.open();
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config).not.toHaveProperty("modeId");
+  });
+
+  const reason = (t: Awaited<ReturnType<typeof setup>>) => {
+    const failed = t.events.find((event) => event.type === "session.turn" && (event as { state: string }).state === "failed") as { error: { message: string } };
+    return failed.error.message;
+  };
+  /** Runs one message to its end and returns the chat. */
+  const attempt = async (mode: string, options: Parameters<typeof setup>[0]) => {
+    const t = await setup(options);
+    await t.open(undefined, { mode });
+    await t.prompt("m1", "Plan it");
+    await until(() => t.created[0]?.sent.length === 1 || t.turnState("m1").includes("failed"), "the end of the attempt");
+    return t;
+  };
+
+  it("waits once for all the candidates, not once for each", async () => {
+    const started = Date.now();
+    const t = await setup({ snapshot: loading, modesWaitMs: 250 });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Hello");
+    await until(() => t.turnState("m1").includes("failed") || Date.now() - started > 390, "the failed turn");
+    expect(t.turnState("m1")).toContain("failed");
+    expect(reason(t)).toContain("codex/gpt");
+    expect(reason(t)).toContain("claude/opus");
+  });
+
+  it("keeps to the deadline when reading the providers hangs", async () => {
+    let reads = 0;
+    const t = await setup({ snapshot: () => (++reads < 2 ? loading() : new Promise<never>(() => undefined)), modesWaitMs: 150 });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Plan it");
+    await until(() => t.turnState("m1").includes("failed"), "the failed turn");
+    expect(t.created).toHaveLength(0);
+    expect(reads).toBeGreaterThanOrEqual(2);
+  });
+
+  it("skips a provider that turns out unavailable once it has loaded", async () => {
+    let reads = 0;
+    const broken = () => PROVIDERS.map((entry) => (entry.provider === "claude" ? { ...entry, status: "unavailable" } : entry));
+    const t = await attempt("full-access", { snapshot: () => (++reads < 3 ? loading() : broken()) });
+    expect(t.created).toHaveLength(0);
+    expect(reason(t)).toContain("unavailable");
+  });
+
+  it("skips a later candidate that the catalog read during the wait shows as disabled", async () => {
+    let reads = 0;
+    const off = () => PROVIDERS.map((entry) => (entry.provider === "claude" ? { ...entry, enabled: false } : entry));
+    const t = await setup({
+      snapshot: () => (++reads < 3 ? loading() : off()),
+      create: async (agent) => {
+        if (String(agent.config.provider).startsWith("codex")) throw new Error("boom");
+      },
+    });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Hello");
+    await until(() => t.turnState("m1").includes("failed") || t.created.some((agent) => agent.sent.length === 1), "the end of the attempt");
+    expect(t.created.map((agent) => agent.config.provider)).not.toContain("claude/opus");
+    expect(reason(t)).toContain("provider disabled");
+  });
+
+  it("checks the next candidate against what was read while an earlier one never loaded", async () => {
+    let reads = 0;
+    const map = (claudeOn: boolean) =>
+      PROVIDERS.map((entry) =>
+        entry.provider === "codex" ? { provider: "codex", label: entry.label, status: "loading", enabled: true } : { ...entry, ...(entry.provider === "claude" ? { enabled: claudeOn } : {}) },
+      );
+    const t = await setup({ snapshot: () => map(++reads < 3), modesWaitMs: 250 });
+    await t.open(undefined, fullAccess);
+    await t.prompt("m1", "Hello");
+    await until(() => t.turnState("m1").includes("failed") || t.created.length > 0, "the end of the attempt");
+    expect(t.created).toHaveLength(0);
+    expect(reason(t)).toContain("provider disabled");
+  });
+
+  it("does not start a Plan chat when the modes never arrive", async () => {
+    const t = await attempt("plan", { snapshot: loading, modesWaitMs: 20 });
+    expect(t.created).toHaveLength(0);
+    expect(reason(t)).toContain("Plan cannot be applied");
+  });
+
+  it("starts an Accept edits chat as before when the modes never arrive", async () => {
+    const t = await attempt("accept-edits", { snapshot: loading, modesWaitMs: 20 });
+    expect(t.created).toHaveLength(1);
+    expect(t.created[0]!.config).not.toHaveProperty("modeId");
+  });
+
+  const only = (entry: Record<string, unknown>) => () => [{ provider: "claude", status: "ready", enabled: true, models: PROVIDERS[0]!.models, ...entry }];
+  for (const [chosen, offers, entry] of [
+    ["plan", "no Plan mode", { modes: [{ id: "default" }, { id: "bypassPermissions" }], defaultModeId: "default" }],
+    ["accept-edits", "no modes at all", { modes: [] }],
+  ] as const) {
+    it(`starts a ${chosen} chat on a loaded provider with ${offers}, as before`, async () => {
+      const t = await attempt(chosen, { snapshot: only(entry) });
+      expect(t.created).toHaveLength(1);
+    });
+  }
+
+  it("still steps down to a stricter mode the provider has", async () => {
+    const t = await attempt("accept-edits", { snapshot: only({ modes: [{ id: "default" }], defaultModeId: "default" }) });
+    expect(t.created[0]!.config).toMatchObject({ modeId: "default" });
   });
 });
