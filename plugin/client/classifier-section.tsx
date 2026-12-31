@@ -1,16 +1,15 @@
 import { SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { modelChoices, providerChoices, providerProblem, type ProviderMap } from "../shared/catalog";
 import { type RoutingValues } from "../shared/settings";
+import { modelForLevel } from "../shared/suggest";
 import { type SharedProps } from "./parts";
 
-/** The first model that looks fast, in the order Paseo picks its own helper model. */
+/** The first model that looks fast. */
 function fastModel(providers: ProviderMap | null): { provider: string; model: string } | null {
   const choices = providers ? providerChoices(providers) : [];
-  for (const hint of ["haiku", "mini", "flash", "fast"]) {
-    for (const provider of choices) {
-      const model = modelChoices(provider).models.find((candidate) => candidate.id.toLowerCase().includes(hint));
-      if (model) return { provider: provider.provider, model: model.id };
-    }
+  for (const provider of choices) {
+    const model = modelForLevel(provider, 1);
+    if (model) return { provider: provider.provider, model };
   }
   const first = choices.find((choice) => choice.status === "ready") ?? choices[0];
   return first ? { provider: first.provider, model: "" } : null;

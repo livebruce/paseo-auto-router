@@ -1,7 +1,7 @@
 {
   "name": "paseo-auto-router",
-  "version": "1.8.0",
-  "description": "Routes each chat to a fast or strong model by its first message, and can move it when quota runs out or the work gets harder.",
+  "version": "1.9.0",
+  "description": "Make your AI quotas last longer: small tasks go to a fast model, hard ones to a strong one, and chats can spread across your providers.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

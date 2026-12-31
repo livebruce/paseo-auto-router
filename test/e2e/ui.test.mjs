@@ -434,23 +434,16 @@ try {
   await page.getByTestId("auto-router-reset").getByRole("button", { name: "Confirm reset" }).click();
   await scratch.eventually(() => !readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8").includes("Docs"), "the reset");
   await page.reload();
-  // Opening the screen saves nothing; it offers a ready provider for the default tier.
+  // Opening the screen saves nothing; it offers the suggested models.
   const settingsPath = join(scratch.home, "plugin-settings/auto-router/routing.json");
-  await page.getByTestId("auto-router-starter").getByText(/^Auto sends every chat to fixture-\w+ \(test\) until you add models\.$/).waitFor();
+  await page.getByTestId("auto-router-starter").getByText("Auto already sorts chats by tier, using suggested models.").waitFor();
   await new Promise((done) => setTimeout(done, 1_500));
   assert(JSON.parse(readFileSync(settingsPath, "utf8")).values.tiers.every((tier) => tier.entries.length === 0), "opening the screen should not change the settings");
   await page.getByTestId("auto-router-starter-use").getByRole("button").first().click();
-  const started = await scratch.eventually(() => {
-    const values = JSON.parse(readFileSync(settingsPath, "utf8")).values;
-    return values.tiers?.find((tier) => tier.id === "medium")?.entries.length === 1 ? values : false;
-  }, "the chosen provider on Medium");
-  assert.match(started.tiers.find((tier) => tier.id === "medium").entries[0].provider, /^fixture-/, "a ready provider, never one that is still loading or unavailable");
+  await scratch.eventually(() => JSON.parse(readFileSync(settingsPath, "utf8")).values.tiers.every((tier) => tier.entries.length > 0), "the suggested models on every tier");
   await page.getByTestId("auto-router-starter").waitFor({ state: "detached" });
-  await page.getByTestId("auto-router-banner").getByText("Auto put every chat on Medium.").waitFor();
-  await page.getByTestId("auto-router-banner-dismiss").getByRole("button").first().click();
-  await page.getByTestId("auto-router-banner").waitFor({ state: "detached" });
   await page.screenshot({ path: join(scratch.root, "settings-fresh.png"), fullPage: true });
-  console.log("PASS UI: Reset asked for confirmation; a fresh screen saved nothing until its provider was chosen, then showed a dismissible banner");
+  console.log("PASS UI: Reset asked for confirmation; a fresh screen saved nothing until the suggested models were chosen");
 } catch (error) {
   await page.screenshot({ path: join(scratch.root, "ui-failure.png") }).catch(() => undefined);
   console.error(error);

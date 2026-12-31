@@ -44,6 +44,7 @@ import {
 import {
   defaultTier,
   FIRST_RUN_REASON,
+  SUGGESTED_REASON,
   findTier,
   firstRunCandidates,
   isUnconfigured,
@@ -74,6 +75,7 @@ import {
 import { arrivalOf } from "../shared/activity";
 import { makerOf } from "../shared/makers";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier, recoveryOf, type Recovery } from "../shared/settings";
+import { suggestTiers } from "../shared/suggest";
 import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
@@ -615,7 +617,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (!has("session.metrics")) return;
         const binding = session.state.binding;
         if (!binding) return;
-        const values = await deps.readSettings().catch(() => null);
+        const values = await readSettings().catch(() => null);
         const tier = values && findTier(values, binding.tierId);
         emit({ type: "session.metrics", sessionId: session.id, metrics: routeMetrics(binding, tier?.name) });
       }
@@ -829,7 +831,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       async function prewarm() {
         try {
           const api = deps.host();
-          const values = await deps.readSettings();
+          const values = await readSettings();
           if (values.classifier.mode === "model") warmClassifier(api, values, await knownProviders(api));
         } catch {
           // The question starts a helper itself.
@@ -850,7 +852,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (!binding) return;
         try {
           const api = deps.host();
-          const [refreshed, providers, values] = await Promise.all([api.agents.ref(binding.delegateId).refresh(), knownProviders(api), deps.readSettings()]);
+          const [refreshed, providers, values] = await Promise.all([api.agents.ref(binding.delegateId).refresh(), knownProviders(api), readSettings()]);
           const agent = refreshed?.agent;
           if (!agent || session.controlsChosen) return;
           const provider = providerOf(binding.target);
@@ -870,6 +872,22 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       const readings = new HostReadings();
       const knownProviders = (api: PaseoApi) => readings.providers(api);
+      /** Settings whose tiers Auto filled itself, because none of them has a model. */
+      const suggested = new WeakSet<RoutingValues>();
+      /**
+       * The saved settings. With no models in them, each tier gets suggested ones, tried in the host's
+       * order, so that routing works before anything is set up. Nothing is saved.
+       */
+      const readSettings = async (): Promise<RoutingValues> => {
+        const values = await deps.readSettings();
+        if (!isUnconfigured(values)) return values;
+        const providers = await readings.providers(deps.host()).catch(() => null);
+        const tiers = suggestTiers(values, [...(providers?.values() ?? [])]).map((tier) => ({ ...tier, pick: "order" as const }));
+        if (!tiers.some((tier) => tier.entries.length)) return values;
+        const filled = { ...values, tiers };
+        suggested.add(filled);
+        return filled;
+      };
       const currentUsage = (api: PaseoApi) => readings.usageNow(api);
 
       /** Paseo creates agents from `provider/model`; a bare provider target uses its default model. */
@@ -1551,7 +1569,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        * delegate accepts the message, so a stopped turn leaves the chat where it was.
        */
       async function resolveDelegate(api: PaseoApi, session: Session, turn: Turn, work: Work): Promise<Resolved | null> {
-        const [values, providers, usageNow] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
+        const [values, providers, usageNow] = await Promise.all([readSettings(), knownProviders(api), currentUsage(api)]);
         await ledger.ready;
         turn.onQuota = work.command || work.reroute ? "off" : recoveryOf(values);
         // Another model may not have the command, and this one would run it twice.
@@ -1755,6 +1773,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             );
           }
         }
+        if (suggested.has(values)) plan.reason = `${plan.reason} · ${SUGGESTED_REASON}`;
         // A replacement for a lost delegate thinks as hard as that one did.
         const keepsLevel = (candidate: Candidate) => Boolean(session.state.raised && previous?.entryId && !approved && !work.reroute && !restart && candidate.entryId === previous.entryId);
         plan.candidates = plan.candidates.map((candidate) => (keepsLevel(candidate) ? { ...candidate, thinking: previous?.thinking ?? "" } : candidate));
@@ -1782,7 +1801,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         });
         const route: Note = { key: "route", level: "info", message: "" };
         notes.push(route);
-        if (firstRun) notes.push({ key: "setup", level: "warning", message: "Choose where Auto sends chats in Settings → Plugins → Auto router." });
+        // Said once, when the chat gets its first model.
+        if (firstRun || (suggested.has(values) && !previous)) notes.push({ key: "setup", level: "warning", message: "Choose where Auto sends chats in Settings → Plugins → Auto router." });
 
         let handoff: Handoff | null = approved?.handoff ?? null;
         if (previous && !approved && !started.undo) {
@@ -1947,7 +1967,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       /** The model Auto offers on a plan's card: another maker's when set so and there is one, else this provider's. */
       async function findOffer(session: Session, delegate: AgentHandle, binding: Binding, card: PlanCard): Promise<{ candidate: Candidate; label: string; elsewhere: boolean } | null> {
-        const values = await deps.readSettings();
+        const values = await readSettings();
         if (values.builder === "different" && card.text) {
           const { candidates, providers } = await buildersElsewhere(session, binding, values);
           const [candidate] = candidates;
@@ -1968,7 +1988,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       /** The model that would build a plan of this delegate, if the build tier has one that can take over. */
       async function findBuild(session: Session, delegate: AgentHandle, binding: Binding, offered?: Candidate) {
         const api = deps.host();
-        const [values, providers, usage, refreshed] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api), delegate.refresh()]);
+        const [values, providers, usage, refreshed] = await Promise.all([readSettings(), knownProviders(api), currentUsage(api), delegate.refresh()]);
         const candidate = offered ?? planBuild(values, providerOf(binding.target), { hasImages: session.state.hasImages === true, providers, usage });
         if (!candidate || !refreshed) return null;
         const move = await keptMove(api, session, { handle: delegate, agent: refreshed.agent, binding }, candidate, providers, values, true);
@@ -1995,7 +2015,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const going = () => current(session, turn) && turn.dispatched;
         let started: Started | undefined;
         try {
-          const values = await deps.readSettings().catch(() => null);
+          const values = await readSettings().catch(() => null);
           const automatic = !picked && values?.afterPlan === "auto";
           if (values && going()) await beginBuild(session, turn, values, earlier.binding, card);
           const elsewhere = values && going() && card.text && (picked ? card.elsewhere : automatic && values.builder === "different");
@@ -2029,7 +2049,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         if (!started) return;
         const { binding, tierName } = turn;
-        const from = findTier(await deps.readSettings(), earlier.binding.tierId);
+        const from = findTier(await readSettings(), earlier.binding.tierId);
         void relabel(delegate, `Auto · ${binding!.target}`, routeLabels(started.model, binding!.tierId));
         void publishMetrics(session);
         record(session, {
@@ -2215,7 +2235,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       /** After an approved plan was built: reviews it, offers to, or does nothing, as the settings say. */
       async function afterBuild(session: Session) {
-        const values = await deps.readSettings().catch(() => null);
+        const values = await readSettings().catch(() => null);
         if (!values || values.review === "off" || session.review || (values.review === "ask" && !has("permission"))) return;
         let prepared: Awaited<ReturnType<typeof prepareReview>>;
         try {
@@ -2249,7 +2269,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         let prepared: Awaited<ReturnType<typeof prepareReview>> | undefined;
         try {
-          prepared = await prepareReview(session, await deps.readSettings(), "command", focus);
+          prepared = await prepareReview(session, await readSettings(), "command", focus);
         } catch (error) {
           if (!(error instanceof ChangesError)) throw error;
           if (current(session, turn)) note(session, turn, "review", "warning", skipReview(session, "command", error));
@@ -2484,7 +2504,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const idle = () => binding && sessions.get(session.id) === session && !session.active && session.state.binding?.delegateId === binding.delegateId;
         if (!binding || !idle()) return;
         const api = deps.host();
-        const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api), ledger.ready]);
+        const [values, providers, usage] = await Promise.all([readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api), ledger.ready]);
         const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage });
         const tier = findTier(values, binding.tierId);
         const plan = outage ? planAfterOutage(values, binding, options) : tier ? planAfterQuota(values, tier, binding, error, options) : "";
@@ -2615,7 +2635,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const leftAt = Date.now();
         try {
           const api = deps.host();
-          const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api)]);
+          const [values, providers, usage] = await Promise.all([readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api)]);
           if (!current(session, turn)) return;
           const tier = findTier(values, previous.tierId);
           const wanted = (offered !== undefined || recoveryOf(values) === "auto") && (outage || tier);
@@ -2880,7 +2900,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const notes: Note[] = [];
         if (!binding || !session.agentId) return { notes, thinkingRestart: session.state.thinkingRestart, binding };
         const api = deps.host();
-        const [providers, values] = await Promise.all([knownProviders(api), deps.readSettings()]);
+        const [providers, values] = await Promise.all([knownProviders(api), readSettings()]);
         const provider = providerOf(binding.target);
         const info = providers?.get(provider);
         const modes = providerModesOf(provider, info);

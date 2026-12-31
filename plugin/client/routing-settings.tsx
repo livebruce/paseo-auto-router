@@ -8,6 +8,7 @@ import { buildTier, defaultTier, findTier, isUnconfigured, KEEPS_CONVERSATION, p
 import { MAX_TIERS, recoveryOf, routingSettings, RoutingValuesSchema, withRecovery, type Recovery, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
 import { ActivityTab } from "./activity-tab";
+import { suggestTiers } from "../shared/suggest";
 import { ClassifierSelect } from "./classifier-section";
 import { Preview } from "./preview";
 import { TierTab } from "./tier-tab";
@@ -120,9 +121,10 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
     return { id: newId("entry"), provider: provider.provider, model: "", thinking: "", readsImages: true, enabled: true, quotaThreshold: null };
   }, [providers]);
 
-  // A fresh install routes every chat to the first available provider without any settings. The
-  // screen offers to put that provider on the default tier, and saves nothing until asked.
-  const starter = isUnconfigured(values) ? firstChoice(true) : null;
+  // A fresh install already routes by tier with suggested models. The screen offers to save them,
+  // and saves nothing until asked.
+  const starter = isUnconfigured(values) && providers && firstChoice(true) ? suggestTiers(values, [...providers.values()]) : null;
+  const starterNames = [...new Set(starter?.flatMap((tier) => tier.entries.map((entry) => providerLabel(providers, entry.provider))))];
 
   const resetAll = useCallback(async () => {
     setConfirmReset(false);
@@ -205,10 +207,10 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             <SettingsSection title="Getting started" testID="auto-router-starter">
               <SettingsCard>
                 <SettingsAction
-                  label={`Auto sends every chat to ${providerLabel(providers, starter.provider)} until you add models.`}
-                  hint={`Start with ${providerLabel(providers, starter.provider)} on ${fallbackTier.name}, then add models to ${otherTierNames} to route by task.`}
-                  actionLabel={`Use ${providerLabel(providers, starter.provider)}`}
-                  onPress={() => changeTier(values.defaultTierId, () => ({ entries: [starter] }))}
+                  label="Auto already sorts chats by tier, using suggested models."
+                  hint={`Save them to your tiers to change them. This adds a fast, medium or strong model from ${starterNames.join(", ")}, and tiers that balance quotas will then share new chats between them.`}
+                  actionLabel="Use suggested models"
+                  onPress={() => change((current) => ({ ...current, tiers: starter }))}
                   testID="auto-router-starter-use"
                 />
               </SettingsCard>
