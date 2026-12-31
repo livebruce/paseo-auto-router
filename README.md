@@ -48,6 +48,8 @@ The media come from a scratch daemon with real Claude Code and Codex logins and 
 
 ```sh
 paseo plugin add livebruce/auto-router
+# or the latest npm release, without Paseo's review:
+paseo plugin add paseo-auto-router
 # or the newest commit, from GitHub:
 paseo plugin add git:livebruce/paseo-auto-router:plugin
 # or a local checkout:
@@ -55,6 +57,8 @@ paseo plugin add /absolute/path/to/paseo-auto-router/plugin
 ```
 
 The first installs from the [Paseo registry](https://paseo.sh/plugins/livebruce/auto-router), which reviews each version. `paseo plugin update auto-router` then moves only to a version the registry has approved, so a new release here can take a while to reach it.
+
+The npm package is the early channel: it gets each release as soon as it is published, and Paseo has not reviewed what you install from it. `paseo plugin update auto-router` moves it to the latest version. To change between the registry and npm you have to remove the plugin first, which deletes its settings.
 
 To release, update the version in `plugin/package.json` and `plugin/package-lock.json`, merge that into `main`, then push a matching tag such as `v1.7.2`. The [publish workflow](.github/workflows/publish.yml) runs CI and publishes to npm through [trusted publishing](https://docs.npmjs.com/trusted-publishers/), with no stored token. The `livebruce/auto-router` listing stays on Git, so then [submit](https://github.com/getpaseo/plugins/issues/new?template=submit-plugin.yml) `https://github.com/livebruce/paseo-auto-router/tree/<commit>/plugin` for the tagged commit; registry users get it once that is approved. Do not switch the listing to npm: installs made from Git cannot update across the change. [Paseo publishing guide](https://paseo.sh/docs/plugins/publishing)
 
