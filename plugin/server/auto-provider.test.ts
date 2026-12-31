@@ -3217,3 +3217,25 @@ describe("moves that keep the conversation, and building a plan", () => {
     expect(other.created).toHaveLength(1);
   });
 });
+
+describe("with no models set up", () => {
+  const models = (ids: string[]) => ids.map((id) => ({ id, label: id }));
+  const snapshot = () => [
+    { provider: "claude", enabled: true, status: "ready", models: models(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]) },
+    { provider: "codex", enabled: true, status: "ready", models: models(["gpt-6-sol", "gpt-6-terra", "gpt-6-luna"]) },
+  ];
+
+  it.each([
+    ["Fix the typo in the README", "claude/claude-haiku-5-5"],
+    ["Add a button", "claude/claude-sonnet-5-5"],
+    ["Review the sync design", "claude/claude-opus-5-5"],
+  ])("routes by tier on the first provider (%s)", async (text, target) => {
+    const t = await setup({ values: RoutingValuesSchema.parse({}), snapshot });
+    await t.open();
+    await t.prompt("task", text);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe(target);
+    expect(t.notes().join("\n")).toContain("suggested models, as none are set up");
+    expect(t.notes()).toContain("Choose where Auto sends chats in Settings → Plugins → Auto router.");
+  });
+});

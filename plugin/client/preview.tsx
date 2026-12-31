@@ -4,6 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { type Arrival } from "../shared/activity";
 import { type ProviderMap, type UsageMap } from "../shared/catalog";
+import { suggestTiers } from "../shared/suggest";
 import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice as FullChoice } from "../shared/routing";
 import { matchRoute, tryClassifier } from "../shared/rpc";
 import { type RoutingValues } from "../shared/settings";
@@ -90,7 +91,14 @@ function useRecent(values: RoutingValues, needed: boolean): Recent {
   return recent;
 }
 
-export function Preview({ values, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
+export function Preview({ values: saved, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
+  // With no models set up, show what Auto does then: the suggested ones, in the host's order.
+  const values = useMemo(
+    () => (isUnconfigured(saved) && providers
+      ? { ...saved, tiers: suggestTiers(saved, [...providers.values()]).map((tier) => ({ ...tier, pick: "order" as const })) }
+      : saved),
+    [saved, providers],
+  );
   const [message, setMessage] = useState("");
   const [hasImages, setHasImages] = useState(false);
   const ask = useRpc(tryClassifier);

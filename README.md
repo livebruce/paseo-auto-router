@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml/badge.svg)](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml)
 
-A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. It can spread new chats over the quotas of every provider you have, and have another maker's model build a plan or review the work. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
+**Make your Claude and Codex quotas last longer.** A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. It can spread new chats over the quotas of every provider you have, and have another maker's model build a plan or review the work. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
 
 Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the CLI end-to-end suite on Paseo's latest and nightly releases, so a Paseo change that breaks Auto shows up there first.
 
@@ -62,12 +62,12 @@ The npm package is the early channel: it gets each release as soon as it is publ
 
 To release, update the version in `plugin/package.json` and `plugin/package-lock.json`, merge that into `main`, then push a matching tag such as `v1.7.2`. The [publish workflow](.github/workflows/publish.yml) runs CI and publishes to npm through [trusted publishing](https://docs.npmjs.com/trusted-publishers/), with no stored token. The `livebruce/auto-router` listing stays on Git, so then [submit](https://github.com/getpaseo/plugins/issues/new?template=submit-plugin.yml) `https://github.com/livebruce/paseo-auto-router/tree/<commit>/plugin` for the tagged commit; registry users get it once that is approved. Do not switch the listing to npm: installs made from Git cannot update across the change. [Paseo publishing guide](https://paseo.sh/docs/plugins/publishing)
 
-Auto works right away: until any tier has a model, it sends each new chat to the first ready provider and says so in the chat. Opening **Settings → Plugins → Auto router** changes nothing on its own; it offers **Use <provider>**, which puts that provider on the default tier.
+Auto works right away: until any tier has a model, each tier uses a suggested one, a fast, medium or strong model by the model's name, from your providers in the order Paseo lists them, so a chat goes to the first that can start. The chat says the models were suggested. Opening **Settings → Plugins → Auto router** changes nothing on its own; it offers **Use suggested models**, which saves every available provider's model on each tier.
 
 ## Quick start
 
 1. Install the plugin and pick **Auto** in the model picker. Chats already work.
-2. In **Settings → Plugins → Auto router**, press **Use <provider>**, or open a tier and **Add models**. Put a fast model on Simple and your strongest on Complex.
+2. In **Settings → Plugins → Auto router**, press **Use suggested models**, or open a tier and **Add models**. Put a fast model on Simple and your strongest on Complex.
 3. Type a message in **Try it** to see where it would go and why.
 4. In a chat, the first line of each new delegate says where it went. `/reroute` moves a chat.
 5. With several providers, let tiers [balance their quotas](#balancing-quotas). New setups do. A tier set to **First that can start** stays that way until you press **Balance quotas** on Overview or change its **Choose a model**.

@@ -155,7 +155,7 @@ async function scenarios() {
   setRouting({});
   const fresh = run("Write a summary");
   assert.equal(fresh.status, "completed");
-  assert.match(await notes(fresh.agentId), /Auto → fixture-(planner|builder)(?: \(thinking: [^)]*\))? · Auto has no models yet, so it used the first available provider/);
+  assert.match(await notes(fresh.agentId), /Auto → Medium · fixture-(planner|builder).* · suggested models, as none are set up/);
   assert.match(await notes(fresh.agentId), /Choose where Auto sends chats in Settings → Plugins → Auto router/);
   assert.match(logs(fresh.agentId), /fixture-(planner|builder) [0-9a-f-]+ received/);
   console.log("PASS: with no routes, Auto used an available provider and pointed to its settings");

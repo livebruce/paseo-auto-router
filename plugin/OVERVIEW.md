@@ -1,6 +1,8 @@
 # Auto router
 
-Auto router adds **Auto** to Paseo's model picker. Pick Auto, and each new chat goes to a model chosen from its first message: a typo fix can go to Claude Haiku, a design review to Claude Opus with high thinking. You set the tiers once instead of choosing a model for every chat.
+**Make your Claude and Codex quotas last longer.** A typo fix does not need your strongest model. Pick **Auto** in Paseo's model picker, and each new chat goes to a fast, medium or strong model chosen from its first message.
+
+It works as soon as it is installed, with suggested models from the providers you already have. Set the tiers yourself whenever you like, and Auto can also spread chats across providers and have another maker's model review the work.
 
 ## How it works
 
@@ -35,7 +37,7 @@ Auto router needs Paseo 0.19 or later, including 0.19.0-beta.1. It runs on both 
 
 It routes only to providers you have already set up and enabled in Settings → Providers, such as Claude Code, Codex or OpenCode, and uses their existing logins. It adds no accounts or tokens of its own.
 
-Configure it in **Settings → Plugins → Auto router**, or run **Configure Auto routing** from the Command Center. Until you add a model, Auto uses the first available provider and points you to the settings. Opening the settings changes nothing until you choose.
+Configure it in **Settings → Plugins → Auto router**, or run **Configure Auto routing** from the Command Center. Until you add a model, Auto picks a suggested one by tier, from your first available provider, and points you to the settings. Opening the settings changes nothing until you choose.
 
 ## Data and permissions
 

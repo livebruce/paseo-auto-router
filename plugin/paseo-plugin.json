@@ -1,7 +1,7 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "Routes each chat to a fast or strong model by its first message, balances your quotas across providers, and can have another maker's model review the work.",
+  "description": "Make your AI quotas last longer: small tasks go to a fast model, hard ones to a strong one, and chats can spread across your providers.",
   "icon": "icon.png",
   "media": [
     "media/01-hero.png",

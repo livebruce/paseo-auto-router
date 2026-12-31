@@ -525,6 +525,8 @@ export function isUnconfigured(values: RoutingValues): boolean {
 }
 
 export const FIRST_RUN_REASON = "Auto has no models yet, so it used the first available provider";
+/** Added to the reason when the tiers' models are Auto's suggestions. */
+export const SUGGESTED_REASON = "suggested models, as none are set up";
 
 /**
  * Candidates for a host where Auto has no models: every enabled provider that is not known to be
