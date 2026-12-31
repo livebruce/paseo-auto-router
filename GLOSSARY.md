@@ -30,6 +30,10 @@ _Avoid_: Usage limit (that is the point at which Auto skips a model), balance, p
 Choosing the **Quota** with the most left per day until it resets, so that none goes unused.
 _Avoid_: Load balancing, most headroom, round robin
 
+**Recovery**:
+Continuing a chat on another model in its **Tier** because the current one is over its usage limit or ran out of **Quota**, or its provider failed. It is neither **Auto's choice** nor a **Correction**.
+_Avoid_: Failover, resume, fallback (that is the next model tried when one cannot start)
+
 **Maker**:
 The company that made a model, whichever provider offers it. Claude on Antigravity is still Anthropic's.
 _Avoid_: Provider, vendor, lab

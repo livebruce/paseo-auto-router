@@ -247,7 +247,7 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
               <SettingsRow label="Thinking raised for harder messages" hint={String(data.thinkingRaised)} testID="auto-router-activity-thinking" />
             </>
           ) : (
-            <SettingsRow label="Off" hint="Choose A model under Classifier on Overview to use one." testID="auto-router-activity-classifier" />
+            <SettingsRow label="Off" hint="Pick a classifier model on Overview to use one." testID="auto-router-activity-classifier" />
           )}
         </SettingsCard>
       </SettingsSection>

@@ -14,13 +14,13 @@ const LEVEL_NAMES = { 0: "none", 1: "Simple", 2: "Medium", 3: "Complex" } as con
 export interface TierTabProps extends SharedProps {
   tier: Tier;
   index: number;
-  patternOpen: boolean;
-  onTogglePattern(): void;
+  advancedOpen: boolean;
+  onToggleAdvanced(): void;
   onRemoved(): void;
 }
 
 export function TierTab(props: TierTabProps) {
-  const { tier, index, values, errors, theme, providers, patternOpen, onTogglePattern, change, changeTier, moveTier, onRemoved } = props;
+  const { tier, index, values, errors, theme, providers, advancedOpen, onToggleAdvanced, change, changeTier, onRemoved } = props;
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -33,12 +33,19 @@ export function TierTab(props: TierTabProps) {
   const id = `auto-router-tier-${index}`;
   const path = `tiers.${index}`;
   const warning = tierProblem(tier, values, providers, props.usage);
+  /** The level of work the name gives, which subagent routing needs. */
+  const namedLevel = tierLevel({ ...tier, level: "auto" }, values);
+  const hasAdvanced = !isDefault || values.routeSubagents;
+  // A setting that needs a look is not left folded away. Decided when the tab opens, so that
+  // choosing a level or clearing a pattern does not fold the field away under the user.
+  const [needsAdvanced] = useState(() => (!isDefault && tier.pattern !== "") || (values.routeSubagents && tier.level === "auto" && namedLevel === null));
+  const unfolded = advancedOpen || needsAdvanced;
 
   return (
     <>
       <SettingsSection
         title={isDefault ? `${tier.name} · default` : tier.name}
-        info={isDefault ? "Chats that match no other tier come here." : "Tiers are checked top to bottom (left to right here). The first whose keywords match wins."}
+        info={isDefault ? "Chats that match no other tier come here." : "Tiers are checked top to bottom on Overview (left to right here). The first whose keywords match wins."}
         testID={id}
       >
         <SettingsCard>
@@ -73,16 +80,31 @@ export function TierTab(props: TierTabProps) {
               testID={`${id}-description`}
             />
           ) : null}
-          {!isDefault ? (
+          <SettingsSelect
+            label="Choose a model"
+            hint={
+              tier.pick === "balance"
+                ? "Each new chat goes to the quota with the most left per day until it resets. Quotas with unknown usage take turns."
+                : "Each new chat goes to the first model that can start."
+            }
+            value={tier.pick}
+            options={[
+              { label: "First that can start", value: "order" },
+              { label: "Balance quotas", value: "balance" },
+            ]}
+            onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
+            testID={`${id}-pick`}
+          />
+          {hasAdvanced && !needsAdvanced ? (
             <SettingsAction
-              label="Pattern"
-              hint="Advanced: a case-insensitive regular expression, checked after the keywords on the typed text."
-              actionLabel={patternOpen ? "Hide" : "Show"}
-              onPress={onTogglePattern}
-              testID={`${id}-pattern-toggle`}
+              label="Advanced"
+              hint={isDefault ? "Level of work." : values.routeSubagents ? "Pattern and level of work." : "Pattern."}
+              actionLabel={unfolded ? "Hide" : "Show"}
+              onPress={onToggleAdvanced}
+              testID={`${id}-advanced-toggle`}
             />
           ) : null}
-          {!isDefault && patternOpen ? (
+          {!isDefault && unfolded ? (
             <SettingsInput
               label="Regular expression"
               placeholder={"\\b(plan|review)\\b"}
@@ -97,28 +119,13 @@ export function TierTab(props: TierTabProps) {
               testID={`${id}-pattern`}
             />
           ) : null}
-          <SettingsSelect
-            label="Pick"
-            hint={
-              tier.pick === "balance"
-                ? "Each new chat goes to the quota with the most left per day until it resets. Quotas with unknown usage take turns."
-                : "Each new chat goes to the first model that can start."
-            }
-            value={tier.pick}
-            options={[
-              { label: "In order", value: "order" },
-              { label: "Balance quotas", value: "balance" },
-            ]}
-            onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
-            testID={`${id}-pick`}
-          />
-          {values.routeSubagents ? (
+          {values.routeSubagents && unfolded ? (
             <SettingsSelect
               label="Level of work"
               hint="Which subagent work this tier's Codex and Muse models are offered for. Set it when the name does not say, such as Frontier."
               value={tier.level}
               options={[
-                { label: `From the name (${LEVEL_NAMES[tierLevel({ ...tier, level: "auto" }, values) ?? 0]})`, value: "auto" },
+                { label: `From the name (${LEVEL_NAMES[namedLevel ?? 0]})`, value: "auto" },
                 { label: "Simple", value: "simple" },
                 { label: "Medium", value: "medium" },
                 { label: "Complex", value: "complex" },
@@ -127,10 +134,8 @@ export function TierTab(props: TierTabProps) {
               testID={`${id}-level`}
             />
           ) : null}
-          <SettingsRow label="Tier" hint={warning ? undefined : "Order decides which tier matches first."} error={warning}>
+          <SettingsRow label="Tier" hint={warning ? undefined : "Order decides which tier matches first. Reorder tiers on Overview."} error={warning}>
             <Buttons>
-              <Button label="Move left" theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`${id}-left`} />
-              <Button label="Move right" theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`${id}-right`} />
               <Button
                 label={confirmRemove ? `Remove ${tier.name} and its ${tier.entries.length} model${tier.entries.length === 1 ? "" : "s"}?` : "Remove tier"}
                 tone="danger"

@@ -73,7 +73,7 @@ import {
 } from "../shared/routing";
 import { arrivalOf } from "../shared/activity";
 import { makerOf } from "../shared/makers";
-import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier } from "../shared/settings";
+import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier, recoveryOf, type Recovery } from "../shared/settings";
 import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
@@ -266,7 +266,7 @@ interface Turn {
   staleTurnId?: string;
   permissions: Set<string>;
   routeChoice?: { id: string; resolve(choice: RouteChoice): void };
-  resumeOnQuota?: boolean;
+  onQuota?: Recovery;
   quotaWarning?: string;
   afterPlan?: RoutingValues["afterPlan"];
   /** Set until a plan's card is shown; the turn does not end before that. */
@@ -275,7 +275,7 @@ interface Turn {
   /** What the log names for this turn, when a plan's approval changed the model during it. */
   tookMessage?: { binding: Binding; tierName?: string };
   recoveryAttempted?: boolean;
-  onOutage?: RoutingValues["onOutage"];
+  onOutage?: Recovery;
   /** The model that could not finish this turn, once another one took it over. */
   moved?: { target: string; why: string };
   /** The user approved the plan that the message asked for. */
@@ -491,7 +491,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
   const outages = deps.outages ?? new Outages();
   /** What a choice between models goes by. */
   const planOptions = (values: RoutingValues, known: Pick<PlanOptions, "hasImages" | "providers" | "usage">): PlanOptions =>
-    ({ ...known, sentSince: ledger.sentSince, troubled: values.onOutage === "off" ? [] : outages.recent() });
+    ({ ...known, sentSince: ledger.sentSince, troubled: recoveryOf(values) === "off" ? [] : outages.recent() });
   return {
     id: AUTO_PROVIDER_ID,
     label: "Auto",
@@ -1384,7 +1384,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (escalation) return escalation;
         if (!current(session, turn)) return;
         // Within the hour the model has room again, and a move would cost the chat its context.
-        if (!asks || !values.askOnQuota || !quota || quota.stay || !tier) return;
+        if (!asks || recoveryOf(values) === "off" || !quota || quota.stay || !tier) return;
         const plan = planTier(values, tier, "current model is over its usage limit", options);
         const alternative = plan.candidates.find((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "ok" && !isCurrent(candidate));
         if (alternative) return { plan: { ...plan, candidates: [alternative] }, about: "over-quota", reason: quota.detail };
@@ -1553,9 +1553,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       async function resolveDelegate(api: PaseoApi, session: Session, turn: Turn, work: Work): Promise<Resolved | null> {
         const [values, providers, usageNow] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api)]);
         await ledger.ready;
-        turn.resumeOnQuota = values.resumeOnQuota && !work.command && !work.reroute;
+        turn.onQuota = work.command || work.reroute ? "off" : recoveryOf(values);
         // Another model may not have the command, and this one would run it twice.
-        turn.onOutage = work.command ? "off" : values.onOutage;
+        turn.onOutage = work.command ? "off" : recoveryOf(values);
         const previous = session.state.binding;
         const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage: usageNow });
         let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: Proposal["about"]; by?: "auto" | "user" } | undefined;
@@ -2414,7 +2414,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       /**
        * Ends a turn the delegate failed, or continues it on another model when its quota ran out or its
-       * provider had an outage. One message is moved once. After an outage Auto can also ask first.
+       * provider had an outage. One message is moved once. Auto can also ask first.
        */
       function fail(session: Session, turn: Turn, work: Work, error: string, code?: string) {
         if (!current(session, turn)) return;
@@ -2430,7 +2430,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           finish(session, turn, "failed", `${turn.moved.target} ${turn.moved.why}, and ${target}, which took over, failed too: ${error}`);
           return;
         }
-        const moves = quota ? turn.resumeOnQuota && turn.binding?.tierId : outage && turn.onOutage === "auto";
+        const choice = quota ? turn.onQuota : outage && turn.onOutage;
+        const moves = choice === "auto" && (!quota || turn.binding?.tierId);
         if (moves && target && began && !turn.recoveryAttempted) {
           turn.recoveryAttempted = true;
           turn.dispatched = false;
@@ -2440,7 +2441,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           return;
         }
         finish(session, turn, "failed", error);
-        if (outage && began && turn.onOutage === "ask") void serial(session, () => askAfterOutage(session, turn, work, error, outage)).catch(() => undefined);
+        if (choice === "ask" && began) void serial(session, () => askToRecover(session, turn, work, error, outage)).catch(() => undefined);
       }
 
       function finishDelegateTurn(session: Session, turn: Turn, work: Work, error?: string | null) {
@@ -2474,39 +2475,47 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return { ...plan, candidates: [...able.filter(({ provider }) => provider !== failed), ...able.filter(({ provider }) => provider === failed)] };
       }
 
-      /** Offers what to do about a message that an outage ended. Its turn is over, so a new message withdraws the card. */
-      async function askAfterOutage(session: Session, turn: Turn, work: Work, error: string, outage: Outage) {
+      /**
+       * Offers what to do about a message that ran out of quota or, when `outage` is set, that an outage
+       * ended. Its turn is over, so a new message withdraws the card.
+       */
+      async function askToRecover(session: Session, turn: Turn, work: Work, error: string, outage?: Outage) {
         const { binding } = turn;
         const idle = () => binding && sessions.get(session.id) === session && !session.active && session.state.binding?.delegateId === binding.delegateId;
         if (!binding || !idle()) return;
         const api = deps.host();
-        const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), currentUsage(api), ledger.ready]);
-        const plan = planAfterOutage(values, binding, planOptions(values, { hasImages: work.images.length > 0, providers, usage }));
-        if (!idle()) return;
+        const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api), ledger.ready]);
+        const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage });
+        const tier = findTier(values, binding.tierId);
+        const plan = outage ? planAfterOutage(values, binding, options) : tier ? planAfterQuota(values, tier, binding, error, options) : "";
+        // Without quota, the same model cannot try again, so there is nothing to ask.
+        if (!idle() || (!outage && typeof plan === "string")) return;
         const next = typeof plan === "string" ? undefined : plan.candidates[0]!.target;
         const name = modelLabel(providers, binding.target);
         const again = (kind: string): Turn => {
           const started: Turn = {
-            ...newTurn(`${kind}-${randomUUID()}`), binding, tierName: turn.tierName, onOutage: turn.onOutage, resumeOnQuota: turn.resumeOnQuota, builds: turn.builds, afterPlan: turn.afterPlan,
+            ...newTurn(`${kind}-${randomUUID()}`), binding, tierName: turn.tierName, onOutage: turn.onOutage, onQuota: turn.onQuota, builds: turn.builds, afterPlan: turn.afterPlan,
           };
           session.active = started;
           emit({ type: "session.turn", sessionId: session.id, turnId: started.id, state: "started" });
           return started;
         };
         showCard(
-          session, outage === "overloaded" ? `${name} is overloaded` : `${name} had a server error`,
-          next
+          session, !outage ? `${name} ran out of quota` : outage === "overloaded" ? `${name} is overloaded` : `${name} had a server error`,
+          !outage
+            ? `${next} can continue with a summary of this chat. It first checks what was already done.`
+            : next
             ? `${next} can continue with a summary of this chat, or ${binding.target} can try again with the whole conversation. Either one first checks what was already done.`
             : `${plan as string} ${binding.target} can try again with the whole conversation, and first checks what was already done.`,
           [
             ...(next ? [{ id: "continue", label: `Continue on ${modelLabel(providers, next)}` }] : []),
-            { id: "retry", label: `Try ${name} again`, ...(next ? { variant: "secondary" as const } : {}) },
+            ...(outage ? [{ id: "retry", label: `Try ${name} again`, ...(next ? { variant: "secondary" as const } : {}) }] : []),
           ], "Stop",
           (action) => {
             if (!action) return;
             if (session.active) return chatNote(session, "warning", "Nothing was sent, because the chat is working on something else.");
             if (action === "continue") {
-              const moving = again("outage");
+              const moving = again(outage ? "outage" : "quota");
               moving.recoveryAttempted = true;
               moving.planApproved = turn.planApproved;
               void serial(session, () => moveTurn(session, moving, work, error, outage, next));
@@ -2609,7 +2618,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           const [values, providers, usage] = await Promise.all([deps.readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api)]);
           if (!current(session, turn)) return;
           const tier = findTier(values, previous.tierId);
-          const wanted = outage ? offered !== undefined || values.onOutage === "auto" : values.resumeOnQuota && tier;
+          const wanted = (offered !== undefined || recoveryOf(values) === "auto") && (outage || tier);
           if (!wanted) {
             finish(session, turn, "failed", error);
             return;

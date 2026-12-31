@@ -771,6 +771,43 @@ describe("automatic quota recovery", () => {
     expect(t.turnState("task")).toEqual(["started", "completed"]);
   });
 
+  async function asked(options: Parameters<typeof begin>[0] = {}) {
+    const t = await begin({ enabled: false, ...options });
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    const answer = (selectedActionId: string | undefined) => t.send({
+      type: "session.permission", sessionId: "s1", permissionId: cards().at(-1)!.id,
+      response: selectedActionId ? { behavior: "allow", selectedActionId } : { behavior: "deny" },
+    });
+    t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your usage limit" });
+    return { ...t, cards, answer };
+  }
+
+  it("asks before continuing, and offers no retry on the model without quota", async () => {
+    const t = await asked();
+    await until(() => t.cards().length === 1);
+    expect(t.turnState("task")).toEqual(["started", "failed"]);
+    expect(t.created).toHaveLength(1);
+    expect(t.cards()[0]!.title).toContain("ran out of quota");
+    expect(t.cards()[0]!.actions!.map(({ id }) => id)).toEqual(["continue", "dismiss"]);
+    await t.answer("continue");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+  });
+
+  it("starts nothing when the user stops", async () => {
+    const t = await asked();
+    await until(() => t.cards().length === 1);
+    await t.answer(undefined);
+    await new Promise((done) => setTimeout(done, 15));
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("shows no card when no other model has known quota", async () => {
+    const t = await asked({ usage: [] });
+    await new Promise((done) => setTimeout(done, 15));
+    expect(t.cards()).toEqual([]);
+  });
+
   it("resumes on Claude's 5-hour limit", async () => {
     const t = await begin();
     t.original.emit({ type: "turn_failed", turnId: "original", error: "You've hit your 5-hour limit · resets 1:20pm (America/Los_Angeles)" });
@@ -859,7 +896,7 @@ describe("automatic quota recovery", () => {
   it.each([
     [false, "You've hit your usage limit"],
     [true, "HTTP 429: Server is temporarily limiting requests (not your usage limit)"],
-    [true, "RESOURCE_EXHAUSTED: The model is overloaded"],
+    [false, "RESOURCE_EXHAUSTED: The model is overloaded"],
   ])("preserves ordinary failures and the disabled setting (%s, %s)", async (enabled, error) => {
     const t = await begin({ enabled });
     t.original.emit({ type: "turn_failed", turnId: "original", error });
@@ -1081,7 +1118,7 @@ describe("provider outages", () => {
     ["ask", "Please log in again", "authentication_failed"],
     ["auto", "stream disconnected before completion", "responseStreamDisconnected"],
     ["auto", "HTTP 429: Server is temporarily limiting requests (not your usage limit)", undefined],
-    ["auto", "You've hit your 5-hour limit", undefined],
+    ["off", "You've hit your 5-hour limit", undefined],
   ] as const)("only fails (%s, %s)", async (mode, error, code) => {
     const t = await begin(mode);
     t.original.emit({ type: "turn_failed", turnId: "original", error, ...(code ? { code } : {}) });

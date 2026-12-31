@@ -135,7 +135,6 @@ export interface SharedProps {
   change(update: (current: RoutingValues) => RoutingValues, typed?: boolean): void;
   changeTier(tierId: string, patch: (tier: Tier) => Partial<Tier>, typed?: boolean): void;
   changeEntry(tierId: string, entryId: string, patch: Partial<Entry>): void;
-  moveTier(index: number, by: -1 | 1): void;
   /** Phones and narrow windows: row actions move into the row's edit panel. */
   compact: boolean;
 }
