@@ -124,11 +124,14 @@ export const RoutingValuesSchema = z
     defaultTierId: z.string().default("medium"),
     /** Skip an entry when any of its provider's usage windows is above this percentage. */
     quotaThreshold: z.number().int().min(1).max(100).default(90),
-    /** Ask before rerouting a follow-up when another model in the tier has quota. */
+    /**
+     * Whether Auto may move a chat when its model is over its usage limit, ran out of quota or its
+     * provider failed. Documents saved before 1.8 lack it; read it with `recoveryOf`.
+     */
+    recovery: z.enum(["off", "ask", "auto"]).optional(),
+    /** This and the next two are what 1.7 reads instead of `recovery`, and are kept in step with it. */
     askOnQuota: z.boolean().default(false),
-    /** Resume once on another quota pool after a delegate reports exhausted quota. */
     resumeOnQuota: z.boolean().default(false),
-    /** What to do with a message whose provider reported an overload or a server error. */
     onOutage: z.enum(["off", "ask", "auto"]).default("ask"),
     /** Think harder, or move a chat to a harder tier, when the classifier is clearly sure a message needs it. */
     escalate: z.enum(["off", "ask", "auto"]).default("off"),
@@ -168,6 +171,20 @@ export const RoutingValuesSchema = z
       context.addIssue({ code: "custom", path: ["classifier", "provider"], message: "Choose the classifier's provider" });
     }
   });
+
+export type Recovery = NonNullable<z.infer<typeof RoutingValuesSchema>["recovery"]>;
+
+/** The recovery choice, worked out from 1.7's three settings when the document predates it. */
+export function recoveryOf(values: Pick<RoutingValues, "recovery" | "askOnQuota" | "resumeOnQuota" | "onOutage">): Recovery {
+  if (values.recovery) return values.recovery;
+  if (values.resumeOnQuota || values.onOutage === "auto") return "auto";
+  return !values.askOnQuota && values.onOutage === "off" ? "off" : "ask";
+}
+
+/** A recovery choice, with 1.7's settings to match, so that rolling back keeps it. */
+export function withRecovery(recovery: Recovery) {
+  return { recovery, askOnQuota: recovery !== "off", resumeOnQuota: recovery === "auto", onOutage: recovery };
+}
 
 export type Entry = z.infer<typeof EntrySchema>;
 export type Tier = z.infer<typeof TierSchema>;

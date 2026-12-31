@@ -101,7 +101,7 @@ try {
   await page.getByTestId("auto-router-activity-period").getByText("Nothing recorded yet").waitFor();
   assert.equal(await page.getByTestId("auto-router-activity-clear").count(), 0, "nothing to clear");
   await page.getByTestId("auto-router-tab-overview").click();
-  await page.getByTestId("auto-router-on-outage").getByText("Ask first").waitFor();
+  await page.getByTestId("auto-router-recovery").getByText("Ask first").waitFor();
   await page.getByTestId("auto-router-overview-tier-2").getByText(/Main: fixture-planner\/fixture \(thinking: High\) \+ 1 more · 2 keywords · in order/).waitFor();
   await (await field("auto-router-preview-input")).fill("Please review this");
   await page.getByTestId("auto-router-preview-result").getByText("Planning · fixture-planner/fixture (thinking: High) · matched “review”").waitFor();
@@ -137,12 +137,13 @@ try {
   await choose("auto-router-tier-4-entry-0-thinking", "High");
   await page.getByTestId("auto-router-tier-4-entry-0-edit").click();
   await choose("auto-router-tier-4-pick", "Balance quotas");
-  await page.getByTestId("auto-router-tier-4-pattern-toggle").getByRole("button").first().click();
+  // "Tier 5" says nothing about its level of work, so its Advanced fields are already open.
   await (await field("auto-router-tier-4-pattern")).fill("(");
   await page.getByText("Enter a valid regular expression").first().waitFor();
   await page.getByText("Fix the highlighted fields to save").waitFor();
   await (await field("auto-router-tier-4-pattern")).fill("\\bchangelog\\b");
-  await page.getByTestId("auto-router-tier-4-left").click();
+  await page.getByTestId("auto-router-tab-overview").click();
+  await page.getByTestId("auto-router-overview-tier-4-up").click();
   assert.deepEqual(await tabs.allInnerTexts(), ["Overview", "Activity", "Broken first", "Quota", "Planning", "Docs", "Default"]);
 
   await page.getByTestId("auto-router-tab-overview").click();
@@ -152,7 +153,7 @@ try {
   await (await field("auto-router-preview-input")).fill("Write the changelog");
   await page.getByTestId("auto-router-preview-result").getByText(/^Docs · fixture-builder\/fixture · matched its pattern/).waitFor();
   await page.getByTestId("auto-router-overview-tier-3-open").click();
-  await choose("auto-router-tier-3-pick", "In order");
+  await choose("auto-router-tier-3-pick", "First that can start");
   await page.getByText("Saved. Changes apply to new chats.").waitFor();
   const stored = await scratch.eventually(() => {
     const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
@@ -168,18 +169,17 @@ try {
     ],
   );
   await page.screenshot({ path: join(scratch.root, "settings.png") });
-  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, Pick, a bad pattern and Move left worked; Try it showed the balanced pick and the daemon's pattern match; it all saved itself");
+  console.log("PASS UI: ＋ added a tier; the picker added two models at once; thinking, the choice of model, a bad pattern and reordering worked; Try it showed the balanced pick and the daemon's pattern match; it all saved itself");
 
   // The classifier: off by default; with a model chosen, tiers get a Description and Try it can ask it.
   await page.getByTestId("auto-router-tab-overview").click();
   assert.equal(await page.getByTestId("auto-router-classifier-ask").count(), 0, "no Ask button with keywords only");
   const idleCheck = page.getByTestId("auto-router-idle-route-hours");
   assert(await idleCheck.getByRole("button").first().isDisabled(), "the inactivity check needs a model classifier");
-  await idleCheck.getByText("Needs a model classifier. Choose A model under Classifier to use this.").waitFor();
+  await idleCheck.getByText("Needs a classifier model. Pick one above to use this.").waitFor();
   const escalate = page.getByTestId("auto-router-escalate");
   assert(await escalate.getByRole("button").first().isDisabled(), "moving to a harder tier needs a model classifier");
-  await choose("auto-router-classifier-mode", "A model");
-  await choose("auto-router-classifier-provider", "fixture-planner (test)");
+  await choose("auto-router-classifier", "fixture-planner (test) · Provider default");
   // One matching tier settles it; two leave it to the classifier, as does none.
   await (await field("auto-router-preview-input")).fill("Plan the docs");
   await page.getByText("Several tiers matched, so the classifier model decides this one. Press Ask to try it.").waitFor();
@@ -191,26 +191,27 @@ try {
   await page.getByTestId("auto-router-classifier-ask").getByText(/^Planning · classified by fixture-planner\/fixture in \d+\.\d s while it started$/).waitFor({ timeout: 20_000 });
   await page.getByTestId("auto-router-tab-tier-2").click();
   await page.getByTestId("auto-router-tier-2-description").waitFor();
+  await page.getByTestId("auto-router-tier-2-advanced-toggle").getByRole("button").first().click();
   await page.getByTestId("auto-router-tier-2-level").getByText("From the name (Complex)").waitFor();
   await choose("auto-router-tier-2-level", "Medium");
   await scratch.eventually(() => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.tiers[2].level === "medium", "the tier's level to be saved");
   await page.getByTestId("auto-router-tab-overview").click();
-  // Existing chats: both off by default. The inactivity check opens up with a model classifier.
+  // The inactivity check opens up with a model classifier.
   assert(!(await idleCheck.getByRole("button").first().isDisabled()), "the inactivity check is available with a model classifier");
   assert(!(await escalate.getByRole("button").first().isDisabled()), "moving to a harder tier is available with a model classifier");
   await choose("auto-router-idle-route-hours", "1 day");
-  await page.getByTestId("auto-router-ask-on-quota").getByRole("switch").click();
-  await choose("auto-router-classifier-mode", "Keywords only");
+  await choose("auto-router-recovery", "Switch automatically");
+  await choose("auto-router-classifier", "None (keywords only)");
   await scratch.eventually(() => {
     const values = JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values;
-    return values.classifier?.mode === "keywords" && values.classifier.provider === "fixture-planner" && values.idleRouteHours === 24 && values.askOnQuota === true;
-  }, "the classifier and existing-chat settings to be saved");
+    return values.classifier?.mode === "keywords" && values.classifier.provider === "fixture-planner" && values.idleRouteHours === 24 && values.recovery === "auto" && values.resumeOnQuota === true && values.onOutage === "auto";
+  }, "the classifier, inactivity and recovery settings to be saved");
   assert(await idleCheck.getByRole("button").first().isDisabled(), "back to keywords only, the inactivity check is off but keeps its value");
   await idleCheck.getByText("1 day").waitFor();
-  // Later chats here should run as before, so the quota choice goes off again.
-  await page.getByTestId("auto-router-ask-on-quota").getByRole("switch").click();
-  await scratch.eventually(() => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.askOnQuota === false, "the quota choice to be turned off");
-  console.log("PASS UI: choosing a classifier model showed tier descriptions and an Ask button that ran the model and named its tier; the inactivity check needs that model and the existing-chat settings saved");
+  // Later chats here should not be asked or moved, so recovery goes off.
+  await choose("auto-router-recovery", "Off");
+  await scratch.eventually(() => JSON.parse(readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8")).values.askOnQuota === false, "recovery to be turned off");
+  console.log("PASS UI: choosing a classifier model showed tier descriptions and an Ask button that ran the model and named its tier; the inactivity check needs that model and the inactivity and recovery settings saved");
 
   assert.equal((await page.goto(url))?.status(), 200);
   await openWorkspace();
@@ -324,7 +325,7 @@ try {
   // The Docs chat was also stopped once and then moved to a named model, which corrects nothing.
   await row("tier-3").getByText(/Chosen 1 · Corrected up 0, down 0 · Work grew 0 · Failed turns 0 · Stopped turns 1 · Typical turn/).waitFor();
   await row("method-keyword").getByText("Chosen 2 · Corrected up 0, down 1").waitFor();
-  await row("classifier").getByText("Choose A model under Classifier on Overview to use one.").waitFor();
+  await row("classifier").getByText("Pick a classifier model on Overview to use one.").waitFor();
   await row("correction-0").getByText("Planning → Default").waitFor();
   await row("correction-0").getByText("Down · Auto chose Planning by the keyword “review”").waitFor();
   await page.screenshot({ path: join(scratch.root, "activity.png"), fullPage: true });

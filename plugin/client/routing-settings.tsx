@@ -5,10 +5,10 @@ import { ScrollView, SettingsAction, SettingsCard, SettingsInput, SettingsRow, S
 import { describeEntry, providerChoices, providerLabel, targetOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import { makerOf } from "../shared/makers";
 import { buildTier, defaultTier, findTier, isUnconfigured, KEEPS_CONVERSATION, planBuild, planBuildElsewhere, planReview, quotaOf } from "../shared/routing";
-import { MAX_TIERS, routingSettings, RoutingValuesSchema, type Entry, type RoutingValues, type Tier } from "../shared/settings";
+import { MAX_TIERS, recoveryOf, routingSettings, RoutingValuesSchema, withRecovery, type Recovery, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
 import { ActivityTab } from "./activity-tab";
-import { ClassifierSection } from "./classifier-section";
+import { ClassifierSelect } from "./classifier-section";
 import { Preview } from "./preview";
 import { TierTab } from "./tier-tab";
 import { useCatalog } from "./use-catalog";
@@ -31,7 +31,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const [generation, setGeneration] = useState(0);
   const [pending, setPending] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [openPatterns, setOpenPatterns] = useState<ReadonlySet<string>>(new Set());
+  const [openAdvanced, setOpenAdvanced] = useState<ReadonlySet<string>>(new Set());
   const [confirmReset, setConfirmReset] = useState(false);
   /** "overview", ACTIVITY_TAB or a tier ID. Kept only while the screen is open; the screen opens on Overview. */
   const [tab, setTab] = useState("overview");
@@ -164,7 +164,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
     setTab(id);
   };
   const moveTier = (index: number, by: -1 | 1) => change((current) => ({ ...current, tiers: move(current.tiers, index, by) }));
-  const shared = { values, errors, theme, providers, usage, change, changeTier, changeEntry, moveTier, compact };
+  const shared = { values, errors, theme, providers, usage, change, changeTier, changeEntry, compact };
 
   return (
     <View key={generation} style={{ gap: 20 }} testID="auto-router-settings">
@@ -189,8 +189,8 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
         {settings.saveError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{settings.saveError}</Text> : null}
       </View>
       {openTier ? (
-        <TierTab key={openTier.id} {...shared} tier={openTier} index={tierIndex} onRemoved={() => setTab("overview")} patternOpen={openPatterns.has(openTier.id) || openTier.pattern !== ""} onTogglePattern={() =>
-          setOpenPatterns((current) => {
+        <TierTab key={openTier.id} {...shared} tier={openTier} index={tierIndex} onRemoved={() => setTab("overview")} advancedOpen={openAdvanced.has(openTier.id)} onToggleAdvanced={() =>
+          setOpenAdvanced((current) => {
             const next = new Set(current);
             if (next.has(openTier.id)) next.delete(openTier.id);
             else next.add(openTier.id);
@@ -279,7 +279,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             </SettingsCard>
           </SettingsSection>
 
-          <SettingsSection title="Routing">
+          <SettingsSection title="Choosing a tier">
             <SettingsCard>
               <SettingsSelect
                 label="Chats that match no keywords go to"
@@ -289,58 +289,13 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 error={errors.get("defaultTierId")}
                 testID="auto-router-default-tier"
               />
-              <SettingsSelect
-                label="Skip a model when its usage is above"
-                hint="Uses the usage windows in Settings → Usage. A model whose usage is unknown is never skipped."
-                value={String(values.quotaThreshold)}
-                options={THRESHOLDS.map((value) => ({ label: value === 100 ? "Never skip" : `${value}%`, value: String(value) }))}
-                onValueChange={(value) => change((current) => ({ ...current, quotaThreshold: Number(value) }))}
-                testID="auto-router-quota"
-              />
-              {catalogError ? <SettingsRow label="Providers" error={`Could not load providers: ${catalogError}`} /> : null}
-            </SettingsCard>
-          </SettingsSection>
-
-          <ClassifierSection values={values} providers={providers} errors={errors} change={change} />
-
-          <SettingsSection title="Existing chats">
-            <SettingsCard>
-              <SettingsSwitch
-                label="Suggest switching when over quota"
-                hint="Ask before sending a follow-up if another model in the same tier has quota. Not when the limit resets within the hour."
-                value={values.askOnQuota}
-                onValueChange={(askOnQuota) => change((current) => ({ ...current, askOnQuota }))}
-                testID="auto-router-ask-on-quota"
-              />
-              <SettingsSwitch
-                label="Resume automatically after quota exhaustion"
-                hint="Try one model in the same tier with known quota. It gets a history summary and checks what work remains."
-                value={values.resumeOnQuota}
-                onValueChange={(resumeOnQuota) => change((current) => ({ ...current, resumeOnQuota }))}
-                testID="auto-router-resume-on-quota"
-              />
-              <SettingsSelect
-                label="When a provider is overloaded"
-                hint={
-                  values.onOutage === "off"
-                    ? "The message fails, as with any other error."
-                    : "Also after a server error. Another model in the same tier can continue from a summary, once per message. The provider then goes last for 10 minutes."
-                }
-                value={values.onOutage}
-                options={[
-                  { label: "Off", value: "off" },
-                  { label: "Ask first", value: "ask" },
-                  { label: "Switch automatically", value: "auto" },
-                ]}
-                onValueChange={(onOutage) => change((current) => ({ ...current, onOutage: onOutage as RoutingValues["onOutage"] }))}
-                testID="auto-router-on-outage"
-              />
+              <ClassifierSelect values={values} providers={providers} errors={errors} change={change} />
               <SettingsSelect
                 label="Move to a harder tier when a message needs it"
                 hint={
                   values.classifier.mode === "model"
                     ? "The classifier checks longer messages and acts only when it is clearly sure. Claude and Codex chats first think harder, up to High, when Thinking is on Auto. Tiers higher in the list count as harder."
-                    : "Needs a model classifier. Choose A model under Classifier to use this."
+                    : "Needs a classifier model. Pick one above to use this."
                 }
                 value={values.escalate}
                 options={[
@@ -352,6 +307,58 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 disabled={values.classifier.mode !== "model"}
                 testID="auto-router-escalate"
               />
+              <SettingsSelect
+                label="Check for a new task after inactivity"
+                hint={
+                  values.classifier.mode === "model"
+                    ? "After this long without a message, the classifier compares the next one with the chat's task. Auto asks before switching models."
+                    : "Needs a classifier model. Pick one above to use this."
+                }
+                value={String(values.idleRouteHours)}
+                options={[...new Set([...IDLE_ROUTE_HOURS, values.idleRouteHours])].sort((a, b) => a - b).map((hours) => ({ label: idleLabel(hours), value: String(hours) }))}
+                onValueChange={(value) => change((current) => ({ ...current, idleRouteHours: Number(value) }))}
+                disabled={values.classifier.mode !== "model"}
+                testID="auto-router-idle-route-hours"
+              />
+              {catalogError ? <SettingsRow label="Providers" error={`Could not load providers: ${catalogError}`} /> : null}
+            </SettingsCard>
+          </SettingsSection>
+
+          <SettingsSection title="Quota and outages">
+            <SettingsCard>
+              <SettingsSelect
+                label="Skip a model when its usage is above"
+                hint="Uses the usage windows in Settings → Usage. A model whose usage is unknown is never skipped."
+                value={String(values.quotaThreshold)}
+                options={THRESHOLDS.map((value) => ({ label: value === 100 ? "Never skip" : `${value}%`, value: String(value) }))}
+                onValueChange={(value) => change((current) => ({ ...current, quotaThreshold: Number(value) }))}
+                testID="auto-router-quota"
+              />
+              <SettingsSelect
+                label="When a model runs out or is overloaded"
+                hint={
+                  recoveryOf(values) === "off"
+                    ? "Chats stay on their model, and a failed message stays failed."
+                    : `${
+                        recoveryOf(values) === "ask"
+                          ? "Auto asks before another model in the same tier takes over."
+                          : "A message that fails moves to another model in the same tier by itself, once."
+                      } Before a follow-up to a model over its usage limit, Auto asks, unless the limit resets within the hour. After an overload or server error, the provider goes last for 10 minutes.`
+                }
+                value={recoveryOf(values)}
+                options={[
+                  { label: "Off", value: "off" },
+                  { label: "Ask first", value: "ask" },
+                  { label: "Switch automatically", value: "auto" },
+                ]}
+                onValueChange={(choice) => change((current) => ({ ...current, ...withRecovery(choice as Recovery) }))}
+                testID="auto-router-recovery"
+              />
+            </SettingsCard>
+          </SettingsSection>
+
+          <SettingsSection title="Plan and review">
+            <SettingsCard>
               <SettingsSelect
                 label="After planning"
                 hint="When you approve a plan, a model from the build tier can build it."
@@ -415,34 +422,6 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 onValueChange={(reviewTierId) => change((current) => ({ ...current, reviewTierId }))}
                 testID="auto-router-review-tier"
               />
-              <SettingsSelect
-                label="Check for a new task after inactivity"
-                hint={
-                  values.classifier.mode === "model"
-                    ? "After this long without a message, the classifier compares the next one with the chat's task. Auto asks before switching models."
-                    : "Needs a model classifier. Choose A model under Classifier to use this."
-                }
-                value={String(values.idleRouteHours)}
-                options={[...new Set([...IDLE_ROUTE_HOURS, values.idleRouteHours])].sort((a, b) => a - b).map((hours) => ({ label: idleLabel(hours), value: String(hours) }))}
-                onValueChange={(value) => change((current) => ({ ...current, idleRouteHours: Number(value) }))}
-                disabled={values.classifier.mode !== "model"}
-                testID="auto-router-idle-route-hours"
-              />
-            </SettingsCard>
-          </SettingsSection>
-
-          <SettingsSection
-            title="Subagents"
-            info="Claude, Codex and Muse chats pick a model for each subagent by its subtask, never stronger than the chat's own model. Other providers' subagents use the chat's model."
-          >
-            <SettingsCard>
-              <SettingsSwitch
-                label="Route subagents by task"
-                hint="Applies when a chat's model starts, so a running chat picks it up after a restart or /reroute."
-                value={values.routeSubagents}
-                onValueChange={(routeSubagents) => change((current) => ({ ...current, routeSubagents }))}
-                testID="auto-router-subagents"
-              />
             </SettingsCard>
           </SettingsSection>
 
@@ -451,13 +430,20 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           <SettingsSection title="Advanced">
             <SettingsCard>
               <SettingsAction
-                label="Handoff size and reset"
+                label="Subagents, handoff size and reset"
                 actionLabel={showAdvanced ? "Hide" : "Show"}
                 onPress={() => setShowAdvanced((value) => !value)}
                 testID="auto-router-advanced"
               />
               {showAdvanced ? (
                 <>
+                  <SettingsSwitch
+                    label="Route subagents by task"
+                    hint="Claude, Codex and Muse chats pick a model for each subagent by its subtask, never stronger than the chat's own. Applies when a chat's model starts, so a running chat picks it up after a restart or /reroute."
+                    value={values.routeSubagents}
+                    onValueChange={(routeSubagents) => change((current) => ({ ...current, routeSubagents }))}
+                    testID="auto-router-subagents"
+                  />
                   <SettingsInput
                     label="Handoff size"
                     hint="Characters of chat history a replacement model receives (2,000–100,000)."
