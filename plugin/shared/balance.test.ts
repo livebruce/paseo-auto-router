@@ -42,6 +42,30 @@ describe("balancing quotas", () => {
     expect(plan.candidates[1]!.why).toBeUndefined();
   });
 
+  describe("a short window that fills fast", () => {
+    const reports = (usedPct: number, resetsIn = 0.1): UsageInfo[] => [
+      { providerId: "claude", fetchedAt: read, windows: [five("five_hour", "Session", usedPct, inDays(resetsIn)), week("weekly", "Weekly", 5, inDays(1))] },
+      { providerId: "codex", fetchedAt: read, windows: [five("five_hour", "5-hour", 10, inDays(0.1)), week("weekly", "Weekly", 60, inDays(6))] },
+    ];
+    const perHour = (pace: Record<string, number>) => (quota: string, window: string) => (window === "five_hour" ? pace[quota] : undefined);
+    const plan = (usedPct: number, pace: Record<string, number>, resetsIn?: number) => planTier(values, medium, "x", options(reports(usedPct, resetsIn), { perHour: perHour(pace) })).candidates;
+
+    it("goes behind a quota that lasts, and the reason says so", () => {
+      const candidates = plan(50, { claude: 100, codex: 20 });
+      expect(candidates.map(({ target }) => target)).toEqual(["codex/gpt-6.2-sol", "claude/claude-sonnet-5-6"]);
+      expect(candidates[0]!.why).toMatch(/^balanced: Weekly 60% used.*; .*laude \(Session\) would run out in about 30 min$/);
+    });
+
+    it.each([
+      ["the pace is not known", 50, {}, undefined],
+      ["it lasts more than an hour", 50, { claude: 40 }, undefined],
+      ["it resets first", 50, { claude: 100 }, 0.01],
+      ["no quota would last", 50, { claude: 100, codex: 200 }, undefined],
+    ] as const)("keeps its place when %s", (_, usedPct, pace, resetsIn) => {
+      expect(plan(usedPct, pace, resetsIn)[0]!.target).toBe("claude/claude-sonnet-5-6");
+    });
+  });
+
   it("does not let a quota with little left win because it resets soon", () => {
     const nearly: UsageInfo[] = [
       { providerId: "claude", fetchedAt: read, windows: [week("weekly", "Weekly", 89, inDays(1 / 24))] },

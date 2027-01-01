@@ -15,7 +15,7 @@ The optional model that picks a **Tier** when keywords leave it open.
 _Avoid_: Judge, router model
 
 **Auto's choice**:
-A **Tier** picked by Auto itself: for a chat's first message on Auto (including after it returns from another provider), a new task, or an automatic move to a harder tier. One chat can have several.
+A **Tier** picked by Auto itself: for a chat's first message on Auto (including after it returns from another provider), a new task, or an automatic move to a harder tier. An easier tier after a pause is only ever offered, so it is the user's choice. One chat can have several.
 _Avoid_: Route, decision, chat
 
 **Build tier**:
@@ -27,7 +27,7 @@ An allowance of use that a provider gives, which one or more models draw on. Ant
 _Avoid_: Usage limit (that is the point at which Auto skips a model), balance, pool
 
 **Balancing**:
-Choosing the **Quota** with the most left per day until it resets, so that none goes unused.
+Choosing the **Quota** with the most left per day until it resets, so that none goes unused. One whose short window would soon be full goes last.
 _Avoid_: Load balancing, most headroom, round robin
 
 **Recovery**:
@@ -53,7 +53,7 @@ An agent on a model by another **Maker** than the builder's, which reads a copy 
 _Avoid_: Judge, critic, delegate
 
 **Cross-review**:
-One pass of a **Reviewer** over a set of changes, after an approved plan was built or when the user asks.
+One pass of a **Reviewer** over a set of changes, after an approved plan was built, after a long turn when the user accepts the offer, or when the user asks.
 _Avoid_: Audit, second round
 
 ### Judging a choice

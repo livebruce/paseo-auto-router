@@ -276,6 +276,41 @@ function windowDays({ id, label, durationSeconds }: UsageWindowInfo): number | u
   return undefined;
 }
 
+/** A window no longer than this can fill up within one sitting. */
+const SHORT_WINDOW_DAYS = 1;
+type KnownWindow = UsageWindowInfo & { usedPct: number };
+const isShort = (window: UsageWindowInfo): window is KnownWindow => typeof window.usedPct === "number" && (windowDays(window) ?? Infinity) <= SHORT_WINDOW_DAYS;
+
+/** A provider's short usage windows, each with the quota it limits. */
+export function shortWindows(provider: string, { windows }: Pick<UsageInfo, "windows">): Array<{ quota: string; window: KnownWindow }> {
+  // Any model of a pool stands for it.
+  const models = provider === "antigravity" ? ["gemini-", "claude-"] : [""];
+  return models.flatMap((model) => quotaWindows(windows, provider, model).filter(isShort).map((window) => ({ quota: quotaKey(provider, model), window })));
+}
+
+/** Percent of a quota's window used per hour while it is in use, when known. */
+export type PerHour = (quota: string, window: string) => number | undefined;
+/** A short window that would be full sooner than this is no place for a new chat. */
+const LASTS_HOURS = 1;
+
+/** The short window that would fill up within the hour at the quota's usual pace, before it resets. */
+export function runsOutSoon(
+  usage: UsageMap | null | undefined,
+  { provider, model }: Pick<Entry, "provider" | "model">,
+  perHour: PerHour,
+  now = Date.now(),
+): { label: string; minutes: number } | null {
+  const quota = quotaKey(provider, model);
+  for (const window of quotaWindows(usage?.get(provider)?.windows ?? [], provider, model).filter(isShort)) {
+    const resets = window.resetsAt ? (Date.parse(window.resetsAt) - now) / 3_600_000 : Infinity;
+    const pace = perHour(quota, window.id);
+    if (!pace || resets <= 0) continue;
+    const hours = Math.max(0, 100 - window.usedPct) / pace;
+    if (hours < LASTS_HOURS && hours < resets) return { label: window.label, minutes: Math.round(hours * 60) };
+  }
+  return null;
+}
+
 export interface QuotaStanding {
   /** Percent left per day until the reset. The higher, the more would go unused. */
   perDay: number;

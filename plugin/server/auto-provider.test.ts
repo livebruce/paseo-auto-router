@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeClassifiers } from "./classifier";
 import { Outages } from "./outages";
 import { createPatternTester } from "./pattern";
@@ -17,6 +17,12 @@ import contribute from "../index.server";
 
 // The classifier keeps a warm helper between calls; each test starts without one.
 beforeEach(() => closeClassifiers());
+afterEach(() => void vi.restoreAllMocks());
+/** Moves the clock on, without waiting. */
+function later(ms: number) {
+  const now = Date.now.bind(Date);
+  vi.spyOn(Date, "now").mockImplementation(() => now() + ms);
+}
 
 type Listener = (payload: { event: Record<string, unknown> }) => void;
 
@@ -640,6 +646,47 @@ describe("tier escalation", () => {
     expect(t.recorded.filter((event) => event.type === "classify" && event.outcome === "stay")).toHaveLength(5);
   });
 
+  it("goes on checking every message when the checks fail, and after a pause that lasted half an hour", async () => {
+    const plain = "Please also update the wording of the third button label";
+    const talk = async (t: Awaited<ReturnType<typeof chat>>, from: number, to: number) => {
+      for (let index = from; index <= to; index++) {
+        await settle();
+        await t.prompt(`p${index}`, plain);
+        await until(() => t.delegate.sent.length === index);
+        t.delegate.emit({ type: "turn_started", turnId: `t${index}` });
+        t.delegate.emit({ type: "turn_completed", turnId: `t${index}` });
+      }
+    };
+    const outcomes = (t: Awaited<ReturnType<typeof chat>>) => t.recorded.flatMap((event) => (event.type === "classify" ? [event.outcome] : []));
+    const failing = await chat("auto", "no idea");
+    await talk(failing, 1, 5);
+    expect(outcomes(failing)).toEqual(Array(5).fill("failed"));
+    expect(failing.recorded[0]).toMatchObject({ failure: "bad-reply" });
+    closeClassifiers();
+    const resting = await chat("auto", '{"escalate":false}');
+    await talk(resting, 1, 4);
+    expect(outcomes(resting)).toEqual(["stay", "stay", "stay", "paused"]);
+    later(31 * 60_000);
+    // The helper that waited is too old now; a look at the chat starts a new one.
+    await resting.prompt("p5", plain);
+    await until(() => resting.delegate.sent.length === 5);
+    expect(outcomes(resting).at(-1)).not.toBe("paused");
+  });
+
+  it("checks even a short message that has a harder tier's keyword", async () => {
+    const t = await chat("auto", yes);
+    await t.prompt("next", "plan this first");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    closeClassifiers();
+    const stays = await chat("auto", '{"escalate":false}');
+    await stays.prompt("next", "plan this first");
+    await until(() => stays.delegate.sent.length === 1);
+    expect(stays.recorded).toEqual([expect.objectContaining({ type: "classify", outcome: "stay" })]);
+    // The classifier saw the keyword and said no, so there is no hint to move by hand.
+    expect(stays.notes().join("\n")).not.toContain("/reroute");
+  });
+
   async function chat(escalate: "off" | "ask" | "auto", reply: string) {
     const values = RoutingValuesSchema.parse({
       ...VALUES, escalate, classifier: { mode: "model", provider: "claude", model: "opus" },
@@ -1172,6 +1219,118 @@ describe("provider outages", () => {
     expect(t.turnState("task")).toEqual(["started", "failed"]);
     expect(t.created).toHaveLength(2);
     expect(t.events.filter((event) => event.type === "session.turn").at(-1)).toMatchObject({ error: { message: "codex/gpt ran out of quota, and claude/opus, which took over, failed too: Claude run failed" } });
+  });
+});
+
+describe("an easier tier after a pause", () => {
+  const HOUR = 3_600_000;
+  const SHORT = "Fix the typo in the readme";
+  const easier = '{"easier":"Medium","why":"a typo"}';
+  const levels = [{ id: "medium" }, { id: "high" }];
+  const MODELS = PROVIDERS.map((provider) => (provider.provider === "claude" ? { ...provider, models: [{ id: "opus", isDefault: true, thinkingOptions: levels }, { id: "sonnet", thinkingOptions: levels }] } : provider));
+
+  async function chat({ reply = easier, idle = 2 * HOUR, state = {}, medium = "claude", escalate = "auto", modern = true, usage = [] }: { reply?: string; idle?: number; state?: object; medium?: string; escalate?: string; modern?: boolean; usage?: UsageInfo[] } = {}) {
+    const values = RoutingValuesSchema.parse({
+      escalate, classifier: { mode: "model", provider: "codex", model: "gpt" }, defaultTierId: "medium",
+      tiers: [
+        { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus" }] },
+        { id: "medium", name: "Medium", entries: [{ id: "m1", provider: medium, model: medium === "claude" ? "sonnet" : "gpt" }] },
+      ],
+    });
+    const t = await setup({ values, classifierReply: reply, modern, snapshot: () => MODELS, usage });
+    const delegate = new FakeAgent("existing", { provider: "claude/opus", modeId: "default", thinkingOptionId: "high" });
+    delegate.modern = modern;
+    t.agents.set(delegate.id, delegate);
+    await t.open({
+      key: "chat", binding: { target: "claude/opus", reason: "harder message", delegateId: delegate.id, tierId: "complex", entryId: "c1" },
+      choice: { tierId: "complex", tier: "Complex", method: "classifier", messages: 9 },
+      lastActivityAt: Date.now() - idle, firstRequest: "Design the sync engine", lastRequest: "Test it", ...state,
+    });
+    await new Promise((done) => setTimeout(done, 5));
+    const card = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : [])).at(-1);
+    const choose = (selectedActionId: string) => t.send({ type: "session.permission", sessionId: "s1", permissionId: card()!.id, response: { behavior: "allow", selectedActionId } });
+    return { ...t, delegate, card, choose, data: () => t.persisted()!.persistence.data };
+  }
+
+  it("asks, also in automatic mode, and moves down with the whole conversation", async () => {
+    const t = await chat();
+    await t.prompt("next", SHORT);
+    await until(() => Boolean(t.card()));
+    expect(t.card()).toMatchObject({ title: "This looks like Medium work", description: expect.stringContaining("with the whole conversation") });
+    expect(t.delegate.sent).toEqual([]);
+    await t.choose("switch");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.created).toEqual([]);
+    expect(t.delegate.config.provider).toBe("claude/sonnet");
+    expect(t.data().binding).toMatchObject({ target: "claude/sonnet", tierId: "medium" });
+    expect(t.recorded).toContainEqual(expect.objectContaining({ type: "choice", about: "easier-tier", choice: "switch" }));
+    expect(t.recorded).toContainEqual(expect.objectContaining({ type: "route", cause: "easier-tier", tier: "Medium", kept: true }));
+  });
+
+  it("does not ask about that tier again once the user stays", async () => {
+    const t = await chat();
+    await t.prompt("one", SHORT);
+    await until(() => Boolean(t.card()));
+    await t.choose("keep");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.data().escalationDeclined).toEqual(["easier:medium"]);
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    later(2 * HOUR);
+    await t.prompt("two", SHORT);
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.events.filter((event) => event.type === "session.permission")).toHaveLength(1);
+  });
+
+  it("asks after the model summed up the conversation, once", async () => {
+    const t = await chat({ idle: 0 });
+    await t.prompt("one", SHORT);
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.card()).toBeUndefined();
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "timeline", turnId: "t1", item: { type: "compaction", status: "completed", trigger: "auto" } });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.data().compacted === true);
+    await t.prompt("two", SHORT);
+    await until(() => Boolean(t.card()));
+    await t.choose("keep");
+    await until(() => t.delegate.sent.length === 2 && t.data().compacted === undefined);
+  });
+
+  it.each([
+    ["the chat was not idle", { idle: 60_000 }, SHORT],
+    ["the message is an approval", {}, "Yes, go ahead"],
+    ["the classifier says stay", { reply: '{"escalate":false}' }, SHORT],
+    ["the user named the tier", { state: { named: true } }, SHORT],
+    ["the tier has no model of the same provider", { medium: "codex" }, SHORT],
+    ["the conversation could not be kept", { modern: false }, SHORT],
+    ["moves are off", { escalate: "off" }, SHORT],
+  ] as const)("stays without asking when %s", async (_, options, text) => {
+    const t = await chat(options as Parameters<typeof chat>[0]);
+    await t.prompt("next", text);
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.card()).toBeUndefined();
+    expect(t.delegate.config.provider).toBe("claude/opus");
+  });
+
+  it("remembers that the user named a tier, but not one that Auto proposed", async () => {
+    const t = await chat();
+    await t.command("move", "reroute", "medium go on");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.data().named).toBe(true);
+    const offered = await chat();
+    await offered.prompt("next", SHORT);
+    await until(() => Boolean(offered.card()));
+    await offered.choose("switch");
+    await until(() => offered.delegate.sent.length === 1);
+    expect(offered.data().named).toBeUndefined();
+  });
+
+  it("asks another model when the classifier's quota is used up", async () => {
+    const t = await chat({ usage: [{ providerId: "codex", windows: [{ id: "5h", label: "5-hour", usedPct: 99 }] }] });
+    await t.prompt("next", SHORT);
+    await until(() => Boolean(t.card()));
+    expect(t.recorded.find((event) => event.type === "classify")).toMatchObject({ outcome: "answered", model: "claude/sonnet" });
   });
 });
 
@@ -1892,6 +2051,55 @@ async function launchEnv(created: Record<string, unknown> | null, opened: { env?
   dispose();
   return launched!.env as Record<string, string>;
 }
+
+it("records a chat the user moves from Auto to another provider, also after a restart", async () => {
+  const home = mkdtempSync(join(tmpdir(), "auto-router-home-"));
+  const before = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  try {
+    const path = join(home, "plugin-data", "auto-router", "routing.jsonl");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), type: "route", cause: "first-message", chat: "old", to: "claude/opus" })}\n`);
+    type Hook = (input: { request: object }, context: object) => Promise<unknown>;
+    const hooks = new Map<string, Hook>();
+    const dispose = contribute({
+      registerSettings: () => ({ read: async () => ({ status: "invalid", error: "unused" }), subscribe: () => () => undefined }),
+      addHook: (name: string, handler: Hook) => (hooks.set(name, handler), () => undefined),
+      handle: () => undefined,
+      registerProvider: () => undefined,
+    } as never);
+    const open = (agentId: string, provider: string, purpose = "interactive") =>
+      hooks.get("agent.open.before")!({ request: { agentId, provider, purpose, title: null, env: {}, metadata: {}, labels: {} } }, { paseo: { agents: { list: async () => ({ entries: [] }) } } });
+    await open("new", "auto-router");
+    await open("new", "codex");
+    await open("new", "codex");
+    await open("old", "claude");
+    await open("never", "codex");
+    const left = () => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((event) => event.type === "left").map(({ chat, to }) => [chat, to]);
+    await until(() => left().length >= 2);
+    expect(left()).toEqual([["new", "codex"], ["old", "claude"]]);
+    dispose();
+  } finally {
+    if (before === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = before;
+  }
+});
+
+it("records each model's part of a turn that moved", async () => {
+  const t = await setup({ values: RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true }), usage: [{ providerId: "claude", windows: [{ id: "5h", label: "Session", usedPct: 10 }] }] });
+  await t.open();
+  await t.prompt("task", "Add the second migration step");
+  await until(() => t.created[0]?.sent.length === 1);
+  t.created[0]!.emit({ type: "turn_started", turnId: "one" });
+  t.created[0]!.emit({ type: "turn_failed", turnId: "one", error: "You've hit your usage limit" });
+  await until(() => t.created[1]?.sent.length === 1);
+  t.created[1]!.emit({ type: "turn_started", turnId: "two" });
+  t.created[1]!.emit({ type: "turn_completed", turnId: "two" });
+  await until(() => t.recorded.some((event) => event.type === "turn"));
+  expect(t.recorded.find((event) => event.type === "turn")).toMatchObject({
+    outcome: "completed", model: "claude/opus", models: [{ model: "codex/gpt", ms: expect.any(Number) }, { model: "claude/opus", ms: expect.any(Number) }],
+  });
+});
 
 describe("the chat's own instructions and tools", () => {
   const NOTES = { type: "stdio", command: "notes-mcp", args: [] };
@@ -3035,6 +3243,50 @@ describe("moves that keep the conversation, and building a plan", () => {
       const reviews = () => t.recorded.filter((event) => event.type === "review");
       return { ...t, d, cwd, reviewsDir, seen, opened, write, build, said, own, choose, reviews };
     }
+
+    /** A turn that runs `ms` and edits files with its tools, without a plan. */
+    async function long(t: Awaited<ReturnType<typeof reviewed>>, { ms = 11 * 60_000, files = 5, dir = t.cwd } = {}) {
+      for (let index = 0; index < files; index++) {
+        t.write(`edit${index}.txt`);
+        t.d.emit({ type: "timeline", turnId: "d-first", item: { type: "tool_call", callId: `c${index}`, name: "Edit", status: "completed", error: null, detail: { type: "edit", filePath: join(dir, `edit${index}.txt`) } } });
+      }
+      later(ms);
+      t.d.emit({ type: "turn_completed", turnId: "d-first" });
+      await until(() => t.turnState("first").includes("completed"));
+    }
+
+    it.each(["ask", "auto"])("offers a review after a long turn that edited many files, and starts it only when asked (%s)", async (review) => {
+      const t = await reviewed({ review });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      expect(t.own()!.request.description).toContain("5 files changed");
+      expect(t.reviewers).toEqual([]);
+      await t.choose("review");
+      await until(() => t.said().includes("It is wrong."));
+      expect(t.reviews()).toEqual([expect.objectContaining({ trigger: "turn", outcome: "findings", files: 5 })]);
+    });
+
+    it("does not offer one again in a chat where the user skipped it", async () => {
+      const t = await reviewed({ review: "ask" });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      await t.choose("dismiss");
+      await until(() => saved(t).reviewDeclined === true);
+      expect(t.reviewers).toEqual([]);
+    });
+
+    it.each([
+      ["reviews are off", { review: "off" }, {}],
+      ["the turn was short", { review: "ask" }, { ms: 60_000 }],
+      ["few files were edited", { review: "ask" }, { files: 4 }],
+      ["the files are outside the workspace", { review: "ask" }, { dir: "/tmp/elsewhere" }],
+    ])("offers nothing after a turn when %s", async (_, settings, turn) => {
+      const t = await reviewed(settings);
+      await long(t, turn);
+      await new Promise((done) => setTimeout(done, 150));
+      expect(t.own()).toBeUndefined();
+      expect(t.reviews()).toEqual([]);
+    });
 
     it("reviews a build in a copy, shows the findings and sends them to the builder when asked", async () => {
       const t = await reviewed({ review: "auto" }, { prepare: (agent) => writeFileSync(join(String(agent.config.cwd), "old.txt"), "the reviewer's edit") });

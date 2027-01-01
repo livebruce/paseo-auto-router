@@ -6,7 +6,7 @@
 import { appendFile, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { parseLog, type ChoiceMethod, type LogEntry, type TierMove } from "../shared/activity";
+import { parseLog, type ChoiceMethod, type ClassifyFailure, type LogEntry, type TierMove } from "../shared/activity";
 import type { ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { Outage } from "./outages";
 
@@ -15,8 +15,11 @@ export type RouteEvent =
   | {
       type: "classify";
       chat?: string;
+      /** `harder-tier` covers every check of a running chat's tier, also one that could name an easier tier. */
       purpose: "first-message" | "new-task" | "harder-tier";
       outcome: "answered" | "stay" | "failed" | "not-ready" | "paused" | "slow";
+      /** Why it failed. */
+      failure?: ClassifyFailure;
       model?: string;
       tier?: string;
       ms?: number;
@@ -26,7 +29,7 @@ export type RouteEvent =
   | {
       type: "route";
       chat?: string;
-      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "over-quota" | "quota-exhausted" | "outage" | "thinking" | "more-thinking" | "lost" | "build";
+      cause: "first-message" | "reroute" | "new-task" | "harder-tier" | "easier-tier" | "over-quota" | "quota-exhausted" | "outage" | "thinking" | "more-thinking" | "lost" | "build";
       tier?: string;
       tierId?: string;
       /** The tier the chat was on, which can be the same one. */
@@ -66,6 +69,8 @@ export type RouteEvent =
       model?: string;
       /** From when a model accepted the message to the end. */
       ms?: number;
+      /** Each model's part of that time, when the turn moved from one to another. */
+      models?: Array<{ model: string; ms: number }>;
       /** As the provider reports it, which may cover a request, the turn or the whole session. */
       usage?: ProviderUsage;
     }
@@ -73,7 +78,7 @@ export type RouteEvent =
   | {
       type: "review";
       chat?: string;
-      trigger: "build" | "command";
+      trigger: "build" | "turn" | "command";
       outcome: "findings" | "clean" | "unclear" | "failed" | "skipped";
       model?: string;
       maker?: string;
@@ -84,7 +89,11 @@ export type RouteEvent =
   /** What the user did with a review's findings. */
   | { type: "review-answer"; chat?: string; maker: string; choice: "sent" | "dismissed" }
   /** The user's answer to a question about switching. */
-  | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "more-thinking" | "over-quota"; choice: "keep" | "switch" | "cancel" };
+  | { type: "choice"; chat?: string; about: "new-task" | "harder-tier" | "easier-tier" | "more-thinking" | "over-quota"; choice: "keep" | "switch" | "cancel" }
+  /** The user moved the chat from Auto to another provider. */
+  | { type: "left"; chat: string; to: string }
+  /** A quota's short window filled by `rose` percent in `ms`, for balancing. */
+  | { type: "usage"; quota: string; window: string; rose: number; ms: number };
 
 export type RecordEvent = (event: RouteEvent) => void;
 

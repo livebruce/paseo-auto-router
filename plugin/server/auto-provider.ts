@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   negotiateProviderCapabilities,
   ProviderEventSchema,
@@ -76,7 +76,7 @@ import { arrivalOf } from "../shared/activity";
 import { makerOf } from "../shared/makers";
 import { AUTO_PROVIDER_ID, type Entry, type RoutingValues, type Tier, recoveryOf, type Recovery } from "../shared/settings";
 import { suggestTiers } from "../shared/suggest";
-import { classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
+import { CLASSIFIER_TIMEOUT_MS, classifierFor, classifierReady, classifierSlow, classifierTiers, classify, warmClassifier, type Verdict } from "./classifier";
 import {
   AGENT_ID_ENV,
   antigravityQuotaWarning,
@@ -99,6 +99,7 @@ import {
 import { changesBetween, ChangesError, copyTo, openRepository, pendingChanges, snapshot, type Changes, type Repository } from "./changes";
 import { buildHandoff, handoffIsFull, type HandoffEntry } from "./handoff";
 import { QuotaLedger } from "./ledger";
+import { QuotaPace } from "./pace";
 import { describeOutage, outageOf, Outages, type Outage } from "./outages";
 import { HostReadings } from "./readings";
 import { TimelineRelay } from "./relay";
@@ -123,6 +124,8 @@ const OUTAGE_RESUME_PROMPT = "The previous delegate stopped because its provider
 const RETRY_PROMPT = "Your last turn stopped early because the provider had an outage. Look at what you already did, then finish the request below. Do not repeat actions that already ran.";
 /** In the declined list with the tiers: the user did not want more thinking. */
 const MORE_THINKING = "+thinking";
+/** In the declined list with the tiers a chat could move up to: one it could move down to. */
+const easierKey = (tier: Tier) => `easier:${tier.id}`;
 const THINKING_REASON = "thinking changed";
 const KEPT_NOTE = "It has this chat's whole conversation.";
 /** The share of a model's context window a conversation may fill and still move there: the rest is for its answer. */
@@ -146,6 +149,15 @@ const ESCALATE_TIMEOUT_MS = 4_000;
 /** After this many checks in a row that changed nothing, only every few messages are checked. */
 const ESCALATE_STAYS = 3;
 const ESCALATE_PAUSE = 5;
+/** Every message is checked again after this long. */
+const ESCALATE_PAUSE_MS = 30 * 60_000;
+/** After this long the provider has dropped the conversation from its cache, so a move costs no more than staying. */
+const PAUSE_MS = HOUR_MS;
+/** A message shorter than this, such as "yes, go ahead", says nothing about an easier tier. */
+const EASIER_MIN_WORDS = 4;
+/** A turn that ran this long and edited this many files is offered a review. */
+const REVIEW_MIN_MS = 10 * 60_000;
+const REVIEW_MIN_FILES = 5;
 const REROUTE_COMMAND: ProviderCommand = {
   name: "reroute",
   description: "Move this chat to the next model in its tier, another tier, or a model you name",
@@ -202,7 +214,13 @@ const PersistedSchema = z.object({
   /** Auto made the chat's model think harder than its tier says. */
   raised: z.boolean().optional(),
   /** Harder-tier checks in a row that kept the model, and messages left to pass unchecked. */
-  escalationPace: z.object({ stays: z.number(), skip: z.number() }).optional(),
+  escalationPace: z.object({ stays: z.number(), skip: z.number(), until: z.number().optional() }).optional(),
+  /** The model summed up its conversation since the last message, so little is left for another model to read. */
+  compacted: z.boolean().optional(),
+  /** The user named this tier or model with /reroute, so Auto does not offer an easier one. */
+  named: z.boolean().optional(),
+  /** The user skipped the offer to review a long turn. */
+  reviewDeclined: z.boolean().optional(),
   /** Archived delegates this chat ran on before, newest first, so a move back keeps their history. */
   parked: z.array(ParkedSchema).optional(),
   /** The last tier Auto picked itself, to tell the user's first move away from it. */
@@ -239,6 +257,8 @@ type Persisted = z.infer<typeof PersistedSchema>;
 type Input<T extends ProviderInput["type"]> = Extract<ProviderInput, { type: T }>;
 
 type RouteChoice = "keep" | "switch" | "cancel";
+/** Why now is a good time to move a chat down: it was idle, or its conversation was summed up. */
+type Pause = "idle" | "compacted";
 
 interface Turn {
   id: string;
@@ -255,6 +275,14 @@ interface Turn {
   /** When a model first had the message: it accepted it, or its first event for the turn came sooner. */
   sentAt?: number;
   usage?: ProviderUsage;
+  /** The models that had the turn before the one that has it now. */
+  legs?: Array<{ model: string; ms: number }>;
+  /** When the model that has it now got it, if another had it before. */
+  legSince?: number;
+  /** Files of the workspace the delegate edited with its edit tools. */
+  edited: Set<string>;
+  /** The classifier judged this message, so a keyword hint would only repeat or contradict it. */
+  judged?: boolean;
   sawStart: boolean;
   /** Stopped, by the user or because nothing follows it any more: a delegate that takes the message later is stopped too. */
   canceled: boolean;
@@ -328,7 +356,7 @@ interface RunningReview {
 
 /** Changes ready for a reviewer, and the models that may review them. */
 interface PreparedReview {
-  trigger: "build" | "command";
+  trigger: "build" | "turn" | "command";
   repository: Repository;
   changes: Changes;
   candidates: Candidate[];
@@ -404,6 +432,8 @@ export interface AutoProviderDependencies {
   record?: RecordEvent;
   /** Which quotas chats went to lately. */
   ledger?: QuotaLedger;
+  /** How fast quotas' short windows fill. */
+  pace?: QuotaPace;
   /** Which providers had an outage lately. */
   outages?: Outages;
   /** Where workspaces are kept for reviews. Without it there are none. */
@@ -437,10 +467,10 @@ interface Running {
 interface Proposal {
   plan: RoutePlan;
   reason: string;
-  about: "new-task" | "harder-tier" | "more-thinking" | "over-quota";
+  about: "new-task" | "harder-tier" | "easier-tier" | "more-thinking" | "over-quota";
   /** Made without asking. */
   automatic?: boolean;
-  /** The harder tier, for `harder-tier`. */
+  /** The other tier, for `harder-tier` and `easier-tier`. */
   tier?: Tier;
   /** For `more-thinking`. */
   raise?: MoreThinking;
@@ -481,6 +511,7 @@ function newTurn(id: string): Turn {
     sawStart: false,
     canceled: false,
     permissions: new Set(),
+    edited: new Set(),
     unshownKinds: new Set(),
     lastEventAt: Date.now(),
     idleChecks: 0,
@@ -490,10 +521,11 @@ function newTurn(id: string): Turn {
 export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegistration {
   const keepers = deps.keepsConversation ?? KEEPS_CONVERSATION;
   const ledger = deps.ledger ?? new QuotaLedger();
+  const pace = deps.pace ?? new QuotaPace();
   const outages = deps.outages ?? new Outages();
   /** What a choice between models goes by. */
   const planOptions = (values: RoutingValues, known: Pick<PlanOptions, "hasImages" | "providers" | "usage">): PlanOptions =>
-    ({ ...known, sentSince: ledger.sentSince, troubled: recoveryOf(values) === "off" ? [] : outages.recent() });
+    ({ ...known, sentSince: ledger.sentSince, perHour: pace.perHour, troubled: recoveryOf(values) === "off" ? [] : outages.recent() });
   return {
     id: AUTO_PROVIDER_ID,
     label: "Auto",
@@ -713,9 +745,18 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return turn;
       }
 
+      /** Notes how long the turn's current model had it, when it ends or another model takes over. */
+      function endLeg(turn: Turn) {
+        if (turn.sentAt === undefined || !turn.binding) return;
+        const now = Date.now();
+        (turn.legs ??= []).push({ model: turn.binding.target, ms: now - (turn.legSince ?? turn.sentAt) });
+        turn.legSince = now;
+      }
+
       async function recordTurn(session: Session, turn: Turn, outcome: "completed" | "failed" | "stopped") {
         const { sentAt, delegate, planned } = turn;
         const { binding, tierName } = turn.tookMessage ?? turn;
+        endLeg(turn);
         const event: RouteEvent = {
           type: "turn",
           outcome,
@@ -723,6 +764,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             ? { ...(tierName && binding.tierId ? { tier: tierName, tierId: binding.tierId } : {}), model: binding.target, ms: Date.now() - sentAt }
             // None of the tier's models could take the message, which is that tier's failure.
             : outcome === "failed" && planned ? { tier: planned.name, tierId: planned.id } : {}),
+          ...(turn.legs && turn.legs.length > 1 ? { models: turn.legs } : {}),
         };
         let { usage } = turn;
         // Codex, ACP agents and plugin providers report usage apart from the turn's end, and Paseo keeps
@@ -769,7 +811,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const show = session.whenIdle;
         session.whenIdle = undefined;
         show?.();
-        if (state === "completed" && turn.builds && !session.openPlan) void afterBuild(session);
+        if (state !== "completed" || session.openPlan) return;
+        if (turn.builds) void afterBuild(session);
+        else if (turn.sentAt !== undefined && Date.now() - turn.sentAt >= REVIEW_MIN_MS && turn.edited.size >= REVIEW_MIN_FILES && !turn.follow?.work.quiet) void offerReview(session);
       }
 
       function open(input: Input<"session.open">) {
@@ -832,7 +876,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         try {
           const api = deps.host();
           const values = await readSettings();
-          if (values.classifier.mode === "model") warmClassifier(api, values, await knownProviders(api));
+          if (values.classifier.mode !== "model") return;
+          const providers = await knownProviders(api);
+          // Opening a chat is no reason to ask for usage.
+          warmClassifier(api, classifierFor(values, providers, readings.lastUsage), providers);
         } catch {
           // The question starts a helper itself.
         }
@@ -870,7 +917,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
       }
 
-      const readings = new HostReadings();
+      const readings = new HostReadings((usage) => {
+        for (const { quota, window, rose, ms } of pace.add(usage)) deps.record?.({ type: "usage", quota, window, rose, ms });
+      });
       const knownProviders = (api: PaseoApi) => readings.providers(api);
       /** Settings whose tiers Auto filled itself, because none of them has a model. */
       const suggested = new WeakSet<RoutingValues>();
@@ -1376,18 +1425,23 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           (candidate.provider === providerOf(binding.target) && (
             modelIdOf(candidate.target) || modelOf(options.providers?.get(candidate.provider), "")?.id
           ) === currentModel);
+        const judge = classifierFor(values, options.providers ?? null, options.usage ?? null);
         const { lastActivityAt, lastRequest, taskRequest, firstRequest } = session.state;
+        let paused: Pause | undefined = lastActivityAt !== undefined && Date.now() - lastActivityAt >= PAUSE_MS ? "idle" : session.state.compacted ? "compacted" : undefined;
+        if (session.state.compacted) patch.compacted = undefined;
         if (
           asks && values.idleRouteHours > 0 && values.classifier.mode === "model" && lastRequest &&
           lastActivityAt !== undefined && Date.now() - lastActivityAt >= values.idleRouteHours * HOUR_MS &&
-          !skipSlow(session, values, "new-task")
+          !skipSlow(session, judge, "new-task")
         ) {
           const verdict = await classify({
-            api, values, providers: options.providers ?? null, text: work.text,
+            api, values: judge, providers: options.providers ?? null, text: work.text,
             resume: { task: taskRequest ?? firstRequest ?? lastRequest, lastRequest },
           });
-          recordVerdict(session, values, "new-task", verdict);
+          recordVerdict(session, judge, "new-task", verdict);
           if (!current(session, turn)) return;
+          // One answer about where this message belongs is enough.
+          if (verdict.answered) paused = undefined;
           if (verdict.tier) {
             patch.taskRequest = work.text.slice(0, FIRST_REQUEST_LIMIT);
             const plan = planTier(values, verdict.tier, `new task after inactivity · ${verdict.reason}`, options);
@@ -1398,7 +1452,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           }
         }
         const tier = findTier(values, binding.tierId);
-        const escalation = await proposeEscalation(api, session, turn, work, values, options, running, tier, asks, patch);
+        const escalation = await proposeEscalation(api, session, turn, work, values, judge, options, running, tier, asks, paused, patch);
         if (escalation) return escalation;
         if (!current(session, turn)) return;
         // Within the hour the model has room again, and a move would cost the chat its context.
@@ -1437,7 +1491,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        * it can, and only a later message moves the chat; a chat on the top tier can only think harder.
        * Short messages, chats with nowhere to go and what the user declined skip the classifier call.
        * So does a message that would have to wait for a helper to start, and, after several checks in
-       * a row that changed nothing, most messages unless they match a harder tier's own keywords.
+       * a row that changed nothing, most messages for a while. A harder tier's own keywords have even
+       * a short message checked.
+       *
+       * After a pause, when the conversation must be read again in any case or was just summed up, the
+       * same question can also name an easier tier. Auto then always asks, and only offers a move that
+       * keeps the conversation.
        */
       async function proposeEscalation(
         api: PaseoApi,
@@ -1445,10 +1504,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn: Turn,
         work: Work,
         values: RoutingValues,
+        /** The same settings with the classifier to ask. */
+        judge: RoutingValues,
         options: PlanOptions,
         running: Running,
         tier: Tier | undefined,
         asks: boolean,
+        paused: Pause | undefined,
         patch: Partial<Persisted>,
       ): Promise<Proposal | undefined> {
         if (values.escalate === "off" || values.classifier.mode !== "model" || !tier) return;
@@ -1456,47 +1518,68 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const { binding } = running;
         const text = work.text.trim();
         const size = messageSize(text);
-        if (size.chars < ESCALATE_MIN_CHARS || size.words < ESCALATE_MIN_WORDS) return;
+        const long = size.chars >= ESCALATE_MIN_CHARS && size.words >= ESCALATE_MIN_WORDS;
         const rank = values.tiers.findIndex((candidate) => candidate.id === tier.id);
         const usable = new Set(classifierTiers(values).map((candidate) => candidate.id));
         const declined = new Set(session.state.escalationDeclined ?? []);
         // Tiers are listed hardest first, so the ones above this chat's tier are the harder ones.
         const above = values.tiers.slice(0, rank).filter((candidate) => usable.has(candidate.id));
-        const harder = above.filter((candidate) => !declined.has(candidate.id));
+        const open = above.filter((candidate) => !declined.has(candidate.id));
+        const named = open.some((candidate) => tierMatches(values, candidate, text));
+        const harder = long || named ? open : [];
         const top = above.length === 0;
-        if (!top && harder.length === 0) return;
+        const provider = providerOf(binding.target);
+        // A tier the user named is not Auto's to lower. One Auto proposed and the user accepted is.
+        const lowers = paused && asks && size.words >= EASIER_MIN_WORDS && !session.state.named && keepers.has(provider) && canConfigure(running.handle);
+        const easier = lowers
+          ? values.tiers.slice(rank + 1).filter((candidate) => usable.has(candidate.id) && !declined.has(easierKey(candidate)) &&
+              candidate.entries.some((entry) => entry.enabled && entry.provider === provider && entry.model !== running.agent.model))
+          : [];
+        if (!easier.length && (top ? !long : harder.length === 0)) return;
         // Below the top tier, thinking rises once; the next hard message moves the chat.
-        const more = declined.has(MORE_THINKING) || (!top && session.state.raised)
+        const more = (top ? !long : harder.length === 0) || declined.has(MORE_THINKING) || (!top && session.state.raised)
           ? null : await moreThinking(api, session, running, tier, options.providers ?? null, values);
-        if (!current(session, turn) || (top && !more)) return;
-        const pace = session.state.escalationPace ?? { stays: 0, skip: 0 };
-        if (pace.skip > 0 && !(top ? [tier] : harder).some((candidate) => tierMatches(values, candidate, text))) {
-          patch.escalationPace = { ...pace, skip: pace.skip - 1 };
+        if (!current(session, turn) || (top && !more && !easier.length)) return;
+        const checks = session.state.escalationPace ?? { stays: 0, skip: 0 };
+        const resting = checks.skip > 0 && (checks.until === undefined || Date.now() < checks.until);
+        if (resting && !easier.length && !(top ? [tier] : harder).some((candidate) => tierMatches(values, candidate, text))) {
+          patch.escalationPace = { ...checks, skip: checks.skip - 1 };
           record(session, { type: "classify", purpose: "harder-tier", outcome: "paused" });
           return;
         }
-        if (skipSlow(session, values, "harder-tier")) return;
-        if (!classifierReady(api, values, options.providers ?? null)) {
+        if (skipSlow(session, judge, "harder-tier")) return;
+        // After a long pause no helper is waiting, and this is the moment to ask, so the message waits for one.
+        const waits = paused === "idle" && easier.length > 0;
+        if (!waits && !classifierReady(api, judge, options.providers ?? null)) {
           record(session, { type: "classify", purpose: "harder-tier", outcome: "not-ready" });
           return;
         }
         const { lastRequest } = session.state;
         const verdict = await classify({
-          api, values, providers: options.providers ?? null, text,
-          escalate: { current: tier, harder, ...(lastRequest ? { previousRequest: lastRequest } : {}) },
-          timeoutMs: ESCALATE_TIMEOUT_MS, coldTimeoutMs: ESCALATE_TIMEOUT_MS,
+          api, values: judge, providers: options.providers ?? null, text,
+          escalate: { current: tier, harder, ...(easier.length ? { easier, thinking: Boolean(more) } : {}), ...(lastRequest ? { previousRequest: lastRequest } : {}) },
+          timeoutMs: waits ? CLASSIFIER_TIMEOUT_MS : ESCALATE_TIMEOUT_MS, coldTimeoutMs: waits ? CLASSIFIER_TIMEOUT_MS : ESCALATE_TIMEOUT_MS,
         });
-        recordVerdict(session, values, "harder-tier", verdict);
+        recordVerdict(session, judge, "harder-tier", verdict);
         if (!current(session, turn)) return;
+        turn.judged = verdict.answered;
         if (!verdict.tier) {
-          const stays = pace.stays + 1;
-          patch.escalationPace = { stays, skip: stays >= ESCALATE_STAYS ? ESCALATE_PAUSE : 0 };
+          // A failure says nothing about the chat's work.
+          if (!verdict.answered) return;
+          const stays = checks.stays + 1;
+          patch.escalationPace = stays >= ESCALATE_STAYS ? { stays, skip: ESCALATE_PAUSE, until: Date.now() + ESCALATE_PAUSE_MS } : { stays, skip: 0 };
           return;
         }
         patch.escalationPace = undefined;
         const target = verdict.tier;
         const automatic = values.escalate === "auto";
         const why = verdict.why ? ` (${verdict.why})` : "";
+        if (easier.includes(target)) {
+          const plan = planTier(values, target, `easier task · ${verdict.why || verdict.reason}`, staying(options, binding));
+          const best = plan.candidates.find((candidate) => candidate.tierId === target.id && candidate.provider === provider && candidate.quota?.level !== "over");
+          if (!best || !(await keptMove(api, session, running, best, options.providers ?? null, values).catch(() => null))) return;
+          return { plan: { ...plan, candidates: [best], skipped: [], notes: [] }, about: "easier-tier", tier: target, reason: `This message looks like ${target.name} work${why}.` };
+        }
         if (more && (top || target === above.at(-1))) {
           return {
             plan: { tier, reason: `harder message · ${verdict.why || verdict.reason}`, candidates: [more.candidate], skipped: [], notes: [] },
@@ -1532,6 +1615,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           type: "classify",
           purpose,
           outcome: verdict.tier ? "answered" : verdict.answered ? "stay" : "failed",
+          ...(verdict.failure ? { failure: verdict.failure } : {}),
           model: model ? `${provider}/${model}` : provider,
           ...(verdict.tier ? { tier: verdict.tier.name } : {}),
           ms: verdict.ms,
@@ -1623,7 +1707,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (!current(session, turn)) return null;
             if (proposal) {
               const target = proposal.plan.candidates[0]!.target;
-              const { raise, tier: harder, automatic } = proposal;
+              const { raise, tier: other, automatic } = proposal;
+              const here = findTier(values, previous.tierId)?.name;
+              const easier = proposal.about === "easier-tier";
               const keeps = raise ? raise.move : await keptMove(api, session, mine, proposal.plan.candidates[0]!, providers, values).catch(() => null);
               if (!current(session, turn)) return null;
               const how = keeps ? "with the whole conversation" : "with a chat summary";
@@ -1636,16 +1722,16 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                       description: `${proposal.reason} Raise thinking on ${previous.target} from ${raise.from} to ${raise.to}, or send it as it is. Either way the chat keeps its whole conversation.`,
                       keep: `Stay on ${raise.from}`,
                       switchLabel: `Use ${raise.to}`,
-                    } : harder && {
-                      title: `This task looks harder than ${findTier(values, previous.tierId)?.name ?? "this tier"}`,
-                      description: `${proposal.reason} Switch to ${harder.name} (${target}) ${how}, or send it to ${previous.target}.`,
-                      keep: `Stay on ${findTier(values, previous.tierId)?.name ?? previous.target}`,
-                      switchLabel: `Switch to ${harder.name}`,
+                    } : other && {
+                      title: easier ? `This looks like ${other.name} work` : `This task looks harder than ${here ?? "this tier"}`,
+                      description: `${proposal.reason} Switch to ${other.name} (${target}) ${how}, or send it to ${previous.target}.${easier ? " Auto does not ask about this tier again in this chat if you stay." : ""}`,
+                      keep: `Stay on ${here ?? previous.target}`,
+                      switchLabel: `Switch to ${other.name}`,
                     },
                   );
               if (!current(session, turn)) return null;
               if (!automatic) record(session, { type: "choice", about: proposal.about, choice });
-              const refused = raise ? MORE_THINKING : harder?.id;
+              const refused = raise ? MORE_THINKING : other && (easier ? easierKey(other) : other.id);
               if (choice === "keep" && refused) patch.escalationDeclined = [...(session.state.escalationDeclined ?? []), refused].slice(-10);
               if (choice === "cancel") {
                 finish(session, turn, "canceled");
@@ -1676,7 +1762,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                   }
                   approved = { plan: proposal.plan, started, handoff, cause: proposal.about,
                     // More thinking and a move away from a used-up limit say nothing about the tier, so nobody chose it.
-                    ...(proposal.about === "over-quota" || raise ? {} : { by: harder && !automatic ? "user" as const : "auto" as const }) };
+                    ...(proposal.about === "over-quota" || raise ? {} : { by: other && !automatic ? "user" as const : "auto" as const }) };
                 }
               }
             }
@@ -1699,7 +1785,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                   message: `${provider} is disabled in Settings → Providers. This chat keeps using its running ${previous.target} chat; /reroute moves it elsewhere.`,
                 });
               }
-              const hint = work.command || work.quiet ? null : tierHint(session, values, previous, work.text);
+              const hint = work.command || work.quiet || turn.judged ? null : tierHint(session, values, previous, work.text);
               if (hint) {
                 notes.push(hint.note);
                 patch.hinted = hint.hinted;
@@ -1754,8 +1840,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           matched &&
           isUndecided(matched)
         ) {
-          const verdict = await classify({ api, values, providers, text: work.text, fallback: undecidedFallback(matched) });
-          recordVerdict(session, values, "first-message", verdict);
+          const judge = classifierFor(values, providers, usageNow);
+          const verdict = await classify({ api, values: judge, providers, text: work.text, fallback: undecidedFallback(matched) });
+          recordVerdict(session, judge, "first-message", verdict);
           if (!current(session, turn)) return null;
           if (verdict.tier) by = { method: "classifier" };
           plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, options) : { ...plan, reason: verdict.reason };
@@ -1831,6 +1918,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           patch: {
             ...patch, binding, thinkingRestart: undefined, escalationPace: undefined,
             raised: approved?.cause === "more-thinking" || keepsLevel(candidate) || undefined,
+            named: work.reroute?.names ? true : approved && approved.cause !== "more-thinking" ? undefined : session.state.named,
           },
         };
       }
@@ -1882,6 +1970,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (stopped(event.turnId)) return;
             const item = relay.accept(event.item);
             if (item) {
+              if (item.type === "compaction" && item.status === "completed") session.state = { ...session.state, compacted: true };
+              const edited = item.type === "tool_call" && item.status === "completed" && (item.detail.type === "edit" || item.detail.type === "write") ? resolve(session.cwd, item.detail.filePath) : undefined;
+              if (edited?.startsWith(`${resolve(session.cwd)}/`)) turn.edited.add(edited);
               if (item.type === "assistant_message" && turn.sawStart && ours(event.turnId) && providerOf(turn.binding?.target ?? "") === "antigravity") {
                 turn.quotaWarning = antigravityQuotaWarning(item.text);
               }
@@ -2201,7 +2292,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const { binding } = session.state;
         const agent = binding && (await api.agents.ref(binding.delegateId).refresh().catch(() => null))?.agent;
         const builder = binding && (agent?.model ? `${providerOf(binding.target)}/${agent.model}` : binding.target);
-        const built = session.state.built?.tree && session.state.built.store && existsSync(session.state.built.store) ? session.state.built : undefined;
+        // A long turn is judged by what it left uncommitted, not by an earlier plan.
+        const built = trigger !== "turn" && session.state.built?.tree && session.state.built.store && existsSync(session.state.built.store) ? session.state.built : undefined;
         const { candidates, problem } = planReview(values, {
           ...(builder ? { builder } : {}),
           ...(built ? { planner: built.planner } : {}),
@@ -2256,6 +2348,37 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           [{ id: "review", label: `Review with ${reviewer}` }], "Skip",
           (action) => {
             if (action === "review") startReview(session, prepared);
+          },
+        );
+      }
+
+      /** After a long turn that edited many files without an approved plan: offers a review, and never starts one. */
+      async function offerReview(session: Session) {
+        const values = await readSettings().catch(() => null);
+        if (!values || values.review === "off" || session.review || session.state.reviewDeclined || !has("permission")) return;
+        const prepare = () => prepareReview(session, values, "turn");
+        // No changes left to review, or no one to do it: nobody asked, so nothing is said.
+        const prepared = await prepare().catch(() => null);
+        if (!prepared) return;
+        // The card can stay open for long, so the changes are read again when it is answered.
+        forget(prepared);
+        if (sessions.get(session.id) !== session || session.review || session.active || session.card) return;
+        const target = prepared.candidates[0]!.target;
+        const reviewer = modelLabel(prepared.providers, target);
+        showCard(
+          session, `Have ${reviewer} review this work?`,
+          `${count(prepared.changes.files.length, "file")} changed in ${prepared.scope}. The changes and your last request go to ${target}, which reads a copy of this workspace and cannot change your files. Skip also stops these offers in this chat.`,
+          [{ id: "review", label: `Review with ${reviewer}` }], "Skip",
+          (action) => {
+            if (action !== "review") {
+              session.state = { ...session.state, reviewDeclined: true };
+              persist(session);
+              return;
+            }
+            void prepare().then(
+              (fresh) => (sessions.get(session.id) === session && !session.review ? startReview(session, fresh) : forget(fresh)),
+              (error: unknown) => chatNote(session, "info", skipReview(session, "turn", error)),
+            );
           },
         );
       }
@@ -2398,7 +2521,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ...(candidate.thinking ? { thinking: candidate.thinking } : {}),
         };
         // Claude builds in the turn that planned, whose message went to the planning model.
-        if (!ownTurn) turn.tookMessage ??= { binding: turn.binding!, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
+        if (!ownTurn) {
+          turn.tookMessage ??= { binding: turn.binding!, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
+          endLeg(turn);
+        }
         turn.binding = binding;
         turn.tierName = tier?.name;
         const { choice } = session.state;
@@ -2714,6 +2840,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         let accepted = false;
         try {
           if (!current(session, turn)) return;
+          // Another model already had this message: it failed, or planned what this one builds.
+          if (turn.moved || turn.tookMessage) endLeg(turn);
           turn.delegate = delegate;
           turn.binding = resolved.binding;
           turn.tierName = resolved.tierName;

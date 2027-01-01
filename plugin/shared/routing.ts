@@ -7,8 +7,10 @@ import {
   quotaKey,
   quotaStanding,
   quotaState,
+  runsOutSoon,
   targetOf,
   thresholdOf,
+  type PerHour,
   type ProviderMap,
   type QuotaState,
   type UsageMap,
@@ -54,6 +56,8 @@ export interface PlanOptions {
   now?: number;
   /** Chats sent to a quota since a time, for tiers that balance quotas. */
   sentSince?: (quota: string, at: number) => number;
+  /** How fast a quota's short window fills, for tiers that balance quotas. */
+  perHour?: PerHour;
   /** A provider whose session would keep the chat's conversation, so a balanced tier tries it first. */
   stayOn?: string;
   /** Providers that had an outage lately, which go last. */
@@ -303,7 +307,8 @@ export function quotaOf(target: string, providers?: ProviderMap | null): string 
 /**
  * In a tier that balances quotas, the one with the most left per day until its reset comes first. A
  * quota with unknown usage goes ahead of them when it had less than an equal share of the last
- * week's chats, and last otherwise. Models on one quota, and ties, keep list order. Runs of
+ * week's chats, and last otherwise. A quota whose short window would be full within the hour at its
+ * usual pace goes behind those that last. Models on one quota, and ties, keep list order. Runs of
  * candidates from other tiers keep their order.
  */
 function byBalance(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tier: Tier }>, options: PlanOptions): Candidate[] {
@@ -319,7 +324,7 @@ function byBalance(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tie
   return out;
 }
 
-function balance(run: Candidate[], { providers, usage, sentSince = () => 0, stayOn, now = Date.now() }: PlanOptions): Candidate[] {
+function balance(run: Candidate[], { providers, usage, sentSince = () => 0, perHour = () => undefined, stayOn, now = Date.now() }: PlanOptions): Candidate[] {
   const quotas = new Map<string, Candidate[]>();
   for (const candidate of run) {
     const key = quotaOf(candidate.target, providers);
@@ -328,18 +333,22 @@ function balance(run: Candidate[], { providers, usage, sentSince = () => 0, stay
   const judged = [...quotas].map(([key, candidates]) => {
     const { provider, target } = candidates[0]!;
     const model = modelIdOf(target) || modelOf(providers?.get(provider), "")?.id || "";
-    return { candidates, chats: sentSince(key, now - TURNS_FOR_MS), standing: quotaStanding(usage, { provider, model }, { now, sentSince: (at) => sentSince(key, at) }) };
+    return { candidates, chats: sentSince(key, now - TURNS_FOR_MS), standing: quotaStanding(usage, { provider, model }, { now, sentSince: (at) => sentSince(key, at) }), soon: runsOutSoon(usage, { provider, model }, perHour, now) };
   });
   const share = judged.reduce((sum, { chats }) => sum + chats, 0) / judged.length;
   const known = judged.filter(({ standing }) => standing).sort((a, b) => b.standing!.perDay - a.standing!.perDay);
   const unknown = judged.filter(({ standing }) => !standing).sort((a, b) => a.chats - b.chats);
-  const order = [...unknown.filter(({ chats }) => chats < share), ...known, ...unknown.filter(({ chats }) => chats >= share)];
+  const byRoom = [...unknown.filter(({ chats }) => chats < share), ...known, ...unknown.filter(({ chats }) => chats >= share)];
+  // When none would last, the one with the most room is still the best there is.
+  const order = [...byRoom.filter(({ soon }) => !soon), ...byRoom.filter(({ soon }) => soon)];
   const ranked = order.flatMap(({ candidates }) => candidates);
   const staying = stayOn ? ranked.filter((candidate) => candidate.provider === stayOn) : [];
   if (staying.length) return [...staying, ...ranked.filter((candidate) => candidate.provider !== stayOn)];
   if (order.length > 1) {
     const { standing } = order[0]!;
-    ranked[0] = { ...ranked[0]!, why: standing ? `balanced: ${standing.summary}` : "balanced: its turn, usage unknown" };
+    const passed = byRoom[0] !== order[0] ? byRoom[0] : undefined;
+    const because = passed?.soon ? `; ${providerLabel(providers, passed.candidates[0]!.provider)} (${passed.soon.label}) would run out in about ${Math.max(1, passed.soon.minutes)} min` : "";
+    ranked[0] = { ...ranked[0]!, why: `${standing ? `balanced: ${standing.summary}` : "balanced: its turn, usage unknown"}${because}` };
   }
   return ranked;
 }

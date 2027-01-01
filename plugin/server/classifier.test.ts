@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RoutingValuesSchema } from "../shared/settings";
-import { classifierPrompt, classifierReady, classifierSlow, classify, closeClassifiers, escalationPrompt, parseVerdict, SLOW_PAUSE_MS, sweepClassifiers, WARM_FOR_MS, WARM_PROMPT, warmClassifier } from "./classifier";
+import { usageMap } from "../shared/catalog";
+import { RoutingValuesSchema, type Tier } from "../shared/settings";
+import { classifierFor, classifierPrompt, classifierReady, classifierSlow, classify, closeClassifiers, escalationPrompt, parseVerdict, SLOW_PAUSE_MS, sweepClassifiers, WARM_FOR_MS, WARM_PROMPT, warmClassifier } from "./classifier";
 import type { PaseoApi } from "./types";
 
 const values = RoutingValuesSchema.parse({
@@ -401,5 +402,97 @@ describe("parseVerdict", () => {
     expect(parseVerdict("**Medium**", tiers)?.id).toBe("medium");
     expect(parseVerdict("Complex or Simple", tiers)).toBeNull();
     expect(parseVerdict('{"tier":"Huge"}', tiers)).toBeNull();
+  });
+});
+
+describe("a classifier without quota", () => {
+  const other = { provider: "codex", status: "ready", enabled: true, modes: [{ id: "auto" }], defaultModeId: "auto", models: [{ id: "mini", isDefault: true }, { id: "gpt" }] };
+  const both = new Map<string, any>([...providers, ["codex", other]]);
+  // Tiers are listed hardest first.
+  const mixed = RoutingValuesSchema.parse({
+    ...values,
+    tiers: [
+      { id: "complex", name: "Complex", entries: [{ id: "c", provider: "codex", model: "gpt" }] },
+      { id: "simple", name: "Simple", entries: [{ id: "s", provider: "claude", model: "haiku" }, { id: "s2", provider: "codex", model: "mini" }] },
+    ],
+    defaultTierId: "simple",
+  });
+  const usage = (claude: number, codex = 10) => usageMap([
+    { providerId: "claude", windows: [{ id: "five_hour", label: "Session", usedPct: claude }] },
+    { providerId: "codex", windows: [{ id: "five_hour", label: "5-hour", usedPct: codex }] },
+  ]);
+  const chosen = (input: Parameters<typeof classifierFor>) => `${classifierFor(...input).classifier.provider}/${classifierFor(...input).classifier.model}`;
+
+  it("is replaced by the easiest tier's model on another quota", () => {
+    expect(chosen([mixed, both, usage(97)])).toBe("codex/mini");
+    expect(classifierFor(mixed, both, usage(20))).toBe(mixed);
+    expect(classifierFor(mixed, both, null)).toBe(mixed);
+  });
+
+  it("is asked all the same when nothing else has quota or is ready", () => {
+    expect(classifierFor(mixed, both, usage(97, 99))).toBe(mixed);
+    expect(classifierFor(mixed, providers as never, usage(97))).toBe(mixed);
+  });
+
+  it("is replaced after it refused a question, before usage shows it", async () => {
+    const { api } = fakeApi(async () => ({ status: "error", lastMessage: null, error: "You've hit your usage limit. Try again later." }));
+    const verdict = await classify({ api, values: mixed, providers: both, text: "Redesign the sync engine" });
+    expect(verdict).toMatchObject({ tier: null, answered: false, failure: "quota" });
+    expect(chosen([mixed, both, usage(20)])).toBe("codex/mini");
+  });
+});
+
+describe("why a question failed", () => {
+  const ask = (reply: Parameters<typeof fakeApi>[0], extra: object = {}) => {
+    closeClassifiers();
+    return classify({ api: fakeApi(reply).api, values, providers, text: "Redesign the sync engine", ...extra });
+  };
+  const escalate = { current: values.tiers[1]!, harder: [values.tiers[2]!] };
+
+  it.each([
+    ["an empty reply", "", "no-reply"],
+    ["a reply without a tier", "I would rather not say", "bad-reply"],
+    ["a refusal as text", "You've hit your usage limit", "quota"],
+  ])("tells %s", async (_, lastMessage, failure) => {
+    expect(await ask(async () => ({ status: "idle", lastMessage }))).toMatchObject({ answered: false, failure });
+    expect(await ask(async () => ({ status: "idle", lastMessage }), { escalate })).toMatchObject({ answered: false, failure });
+  });
+
+  it("tells a timeout and a provider error", async () => {
+    expect(await ask(() => new Promise(() => undefined), { timeoutMs: 5, coldTimeoutMs: 5 })).toMatchObject({ failure: "timeout" });
+    expect(await ask(async () => ({ status: "error", lastMessage: null, error: "boom" }))).toMatchObject({ failure: "error" });
+  });
+
+  it("takes an answer about a usage limit as an answer", async () => {
+    const reply = '{"escalate":true,"tier":"Complex","why":"You\'ve hit your usage limit handling"}';
+    const verdict = await ask(async () => ({ status: "idle", lastMessage: reply }), { escalate });
+    expect(verdict.tier?.id).toBe("complex");
+    expect(verdict.failure).toBeUndefined();
+  });
+});
+
+describe("the question after a pause", () => {
+  const [simple, medium, complex] = values.tiers as [Tier, Tier, Tier];
+  const ask = (lastMessage: string, context: object = {}) => {
+    closeClassifiers();
+    return classify({ api: fakeApi(async () => ({ status: "idle", lastMessage })).api, values, providers, text: "Fix the typo", escalate: { current: medium, harder: [complex], easier: [simple], ...context } });
+  };
+
+  it("names tiers on both sides, and says what the chat's own one is", () => {
+    const prompt = escalationPrompt("Fix the typo", { current: medium, harder: [complex], easier: [simple] });
+    expect(prompt).toContain("The chat's tier is Medium");
+    expect(prompt).toMatch(/Easier tiers:\n- Simple[\s\S]*Harder tiers:\n- Complex/);
+    expect(escalationPrompt("Fix the typo", { current: complex, harder: [], easier: [simple], thinking: false })).not.toContain('"escalate":true');
+  });
+
+  it("takes an easier tier, a harder one or neither", async () => {
+    expect((await ask('{"easier":"simple","why":"typo"}')).tier?.id).toBe("simple");
+    expect((await ask('{"escalate":true,"tier":"Complex"}')).tier?.id).toBe("complex");
+    expect(await ask('{"escalate":false}')).toMatchObject({ tier: null, answered: true });
+  });
+
+  it("does not take a tier from the wrong side, or more thinking that is not on offer", async () => {
+    expect((await ask('{"easier":"Complex"}')).tier).toBeNull();
+    expect((await ask('{"escalate":true}', { current: complex, harder: [], thinking: false })).tier).toBeNull();
   });
 });

@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- **The classifier moves off a quota that ran out.** When its model is over your usage limit, or its provider has just refused a question, the first model of your easiest tier on another quota answers instead, until there is room again. Before, its checks failed for as long as the quota was used up.
+- **Balancing sees a 5-hour limit that fills fast.** Auto learns how quickly each short limit fills from the usage readings it already takes. A quota whose short limit would be full within the hour, and before it resets, goes behind those that last, and the chat's note says so. Auto asks for usage no more often than before.
+- **Auto can offer an easier tier after a break.** When a chat was idle for an hour, or its model has just summed up the conversation, the harder-tier check can also name an easier tier. Auto always asks first, also when set to switch automatically, and only offers a model that keeps the whole conversation (Claude or Codex, Paseo 0.23 or later). It never does in a chat you moved with `/reroute <tier>` or to a model by name, and a tier you decline is not offered again there.
+- **A failed check no longer counts as "no harder tier needed".** Only real answers lead to the pause in which messages are not checked, and that pause now ends after 30 minutes at the latest.
+- **A harder tier's keyword gets a short message checked too.** Messages under 40 characters or 6 words used to skip the check even then. When the classifier has judged a message, the `/reroute` hint is left out.
+- **Auto offers a review after a long turn.** With **Review after building** on, a turn of 10 minutes or more that edited 5 or more files gets a card that offers a review by another maker's model, even without an approved plan. It never starts one itself. **Skip** ends these offers in that chat.
+- **Activity says more:** why classifier checks failed, which providers you moved chats to from Auto and how many came back, and offers of an easier tier. The routing log also holds how fast quotas fill, and each model's time in a turn that moved.
+
+## 1.9.0
+
+- **Auto sorts chats before you set anything up.** With no models in any tier, it uses suggested ones from the providers you have, so a small task and a hard one already go to different models. Nothing is saved until you choose: **Use suggested models** fills the tiers, and the chat says once where to do it.
+- **Listing:** the description now leads with making your quotas last longer.
+
+## 1.8.0
+
+- **Simpler settings.** Overview is grouped by what you want to do: Tiers, Choosing a tier, Quota and outages, Plan and review, Try it, and Advanced.
+- **One setting for recovery.** **When a model runs out or is overloaded** (Off, Ask first, or Switch automatically) replaces three settings for quota and outages. What you had set before carries over.
+- **Clearer names:** a tier's order is now **Choose a model**, with **First that can start** as the alternative to balancing, and the classifier is one list of models.
+- **On npm.** Each version is also published there from its Git tag.
+
+## 1.7.1
+
+- **Secret files stay out of reviews.** Files with common secret names, such as `.env` and private keys, are left out of the reviewer's copy and of the diff, even when staged or committed.
+- **Antigravity's own quota warning is recognized.** "Individual quota reached", which ends a turn as if it had completed, now counts as running out of quota.
+
 ## 1.7.0
 
 - **Antigravity's third-party usage limit can resume the turn.** Auto recognizes the warning even when Antigravity sends it as assistant text and reports the turn as complete. With automatic quota resume enabled, a Gemini model in the same tier can pick up the work when a recent usage reading shows room.
