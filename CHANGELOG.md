@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.0
 
 - **The classifier moves off a quota that ran out.** When its model is over your usage limit, or its provider has just refused a question, the first model of your easiest tier on another quota answers instead, until there is room again. Before, its checks failed for as long as the quota was used up.
 - **Balancing sees a 5-hour limit that fills fast.** Auto learns how quickly each short limit fills from the usage readings it already takes. A quota whose short limit would be full within the hour, and before it resets, goes behind those that last, and the chat's note says so. Auto asks for usage no more often than before.
