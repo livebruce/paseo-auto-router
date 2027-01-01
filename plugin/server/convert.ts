@@ -157,30 +157,7 @@ export function describeError(error: unknown): string {
  * those names ("session", then "5-hour"), so any name is accepted except the limits that are not a
  * plan's: a rate, one request's size, or fast mode.
  */
-const ANTIGRAVITY_THIRD_PARTY_LIMIT = /^(?:\d+-hour|weekly) third-party usage limit reached\b/i;
-const QUOTA_FAILURES = [
-  /^you['’]ve (?:hit|reached) your (?!(?:[\w'’.-]+ ){0,4}(?:rate|fast|context|tokens?|requests?|concurren\w+|turns?|length) )(?:[\w'’.-]+ ){0,5}limit\b/i,
-  /^(?:you['’]re|your org(?:anization)? is) out of (?:extra )?usage\b/i,
-  /^(?:\d+-(?:hour|day)|session|weekly) limit reached\b/i,
-  ANTIGRAVITY_THIRD_PARTY_LIMIT,
-  /^(?:model |individual )?quota (?:limit )?(?:reached|exceeded|exhausted)\b/i,
-  /^usage[_ ]limit[_ ](?:reached|exceeded)\b/i,
-  /^your AI credits balance is too low to continue\b/i,
-];
-
-/** Only explicit quota failures. An HTTP status or a temporary rate limit is not enough. */
-export function isQuotaExhaustion(error: string | undefined): boolean {
-  const message = error && quotaMessage(error);
-  return !!message && QUOTA_FAILURES.some((pattern) => pattern.test(message));
-}
-
-function quotaMessage(error: string): string {
-  return error.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED):\s*|⚠\ufe0f?\s*)+/i, "");
-}
-
-export function isAntigravityThirdPartyLimit(error: string): boolean {
-  return ANTIGRAVITY_THIRD_PARTY_LIMIT.test(quotaMessage(error));
-}
+export { isAntigravityThirdPartyLimit, isQuotaExhaustion } from "./quota-failure";
 
 /** Antigravity can end the turn successfully with this CLI warning as its last line. */
 export function antigravityQuotaWarning(text: string): string | undefined {

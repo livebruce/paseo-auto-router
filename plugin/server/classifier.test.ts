@@ -244,7 +244,7 @@ describe("a waiting helper over time", () => {
     const { api, created } = fakeApi(ok);
     warmClassifier(api, values, providers);
     await vi.advanceTimersByTimeAsync(WARM_FOR_MS - 1_000);
-    expect(classifierReady(api, values, providers)).toBe(true);
+    expect(classifierReady(api, values, providers)).toBe("ready");
     await vi.advanceTimersByTimeAsync(2_000);
     const verdict = await classify({ api, values, providers, text: "a" });
     expect(verdict).toMatchObject({ cold: true, answered: true, reason: expect.stringMatching(/ while it started$/) });
@@ -276,10 +276,29 @@ describe("a waiting helper over time", () => {
     expect(created).toHaveLength(4);
     expect(created.every((helper) => helper.archived)).toBe(true);
     working = true;
-    expect(classifierReady(api, values, providers)).toBe(false);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    warmClassifier(api, values, providers);
     await vi.advanceTimersByTimeAsync(1);
-    expect(classifierReady(api, values, providers)).toBe(true);
+    expect(classifierReady(api, values, providers)).toBe("ready");
     expect(created).toHaveLength(5);
+  });
+
+  it("lets a question wait for a helper, but not after one failed to start", async () => {
+    let working = true;
+    const { api, created } = fakeApi(async () => (working ? ok() : { status: "error", lastMessage: null, error: "offline" }), [], 1_000);
+    expect(classifierReady(api, values, null)).toBe("wait");
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    expect(created).toEqual([]);
+    warmClassifier(api, values, providers);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(classifierReady(api, values, providers)).toBe("ready");
+    await vi.advanceTimersByTimeAsync(WARM_FOR_MS);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    working = false;
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(classifierReady(api, values, providers)).toBe("skip");
   });
 
   it("gives up on a helper that hangs while starting", async () => {

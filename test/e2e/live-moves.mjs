@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkAgent, createScratch } from "./harness.mjs";
+import { checkAgent, createScratch, liveChecks } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -112,14 +112,15 @@ async function buildsAPlan(provider) {
 }
 
 try {
-  const results = await Promise.allSettled(["claude", "codex"].flatMap((provider) => [movesInside(provider), buildsAPlan(provider)]));
-  for (const { reason } of results.filter((result) => result.status === "rejected")) {
-    console.error(reason);
-    process.exitCode = 1;
-  }
+  const checks = liveChecks();
+  await Promise.all(["claude", "codex"].flatMap((provider) => [
+    checks.check(`${provider} moves inside one session`, [provider], () => movesInside(provider)),
+    checks.check(`${provider}'s plan`, [provider], () => buildsAPlan(provider)),
+  ]));
+  checks.finish();
   const log = readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   console.log(log.filter((event) => event.type === "route").map((event) => `${event.cause} ${event.from ?? "-"} → ${event.to}${event.kept ? " kept" : ""}`).join("\n"));
-  if (process.exitCode) console.error(scratch.failureContext());
+  if (checks.counts.failed) console.error(scratch.failureContext());
 } finally {
   await scratch.stop();
 }

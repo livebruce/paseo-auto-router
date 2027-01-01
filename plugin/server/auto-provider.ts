@@ -288,6 +288,14 @@ interface Turn {
   /** The classifier judged this message, so a keyword hint would only repeat or contradict it. */
   judged?: boolean;
   sawStart: boolean;
+  /** Aborts when the turn ends, so nothing keeps the chat waiting for a stopped message. */
+  ended: AbortController;
+  /** The classifier was asked about this message, which takes time. */
+  asked?: boolean;
+  /** A question about this message got no answer in time, so it does not wait for another one. */
+  waited?: boolean;
+  /** The delegate's stream was restored before the delegate had taken the message. */
+  restored?: boolean;
   /** Stopped, by the user or because nothing follows it any more: a delegate that takes the message later is stopped too. */
   canceled: boolean;
   /** Ended because Paseo closed the session, which says nothing about the turn. */
@@ -517,6 +525,7 @@ function newTurn(id: string): Turn {
     dispatched: false,
     sent: false,
     sawStart: false,
+    ended: new AbortController(),
     canceled: false,
     permissions: new Set(),
     edited: new Set(),
@@ -791,6 +800,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       function finish(session: Session, turn: Turn, state: "completed" | "canceled" | "failed", message?: string, metrics: ProviderMetric[] = []) {
         if (session.active !== turn) return;
         session.active = undefined;
+        turn.ended.abort();
         session.lastFinished = turn.id;
         if (turn.delegateTurnId && turn.delegate) {
           session.endedTurnId = turnKey(turn.delegate, turn.delegateTurnId);
@@ -949,6 +959,16 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return filled;
       };
       const currentUsage = (api: PaseoApi) => readings.usageNow(api);
+      const freshUsage = (api: PaseoApi, values: RoutingValues, providers: ProviderMap | null) =>
+        readings.usageFresh(
+          api,
+          new Set(
+            values.tiers
+              .flatMap((tier) => tier.entries)
+              .filter((entry) => entry.enabled && providerProblem(providers, entry.provider) === null)
+              .map((entry) => entry.provider),
+          ),
+        );
 
       /** Paseo creates agents from `provider/model`; a bare provider target uses its default model. */
       async function resolveModel(
@@ -1446,12 +1466,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           lastActivityAt !== undefined && Date.now() - lastActivityAt >= values.idleRouteHours * HOUR_MS &&
           !skipSlow(session, judge, "new-task")
         ) {
+          turn.asked = true;
           const verdict = await classify({
-            api, values: judge, providers: options.providers ?? null, text: work.text,
+            api, values: judge, providers: options.providers ?? null, text: work.text, signal: turn.ended.signal,
             resume: { task: taskRequest ?? firstRequest ?? lastRequest, lastRequest },
           });
-          recordVerdict(session, judge, "new-task", verdict);
           if (!current(session, turn)) return;
+          recordVerdict(session, judge, "new-task", verdict);
+          turn.waited = verdict.failure === "timeout" || verdict.failure === "unavailable";
           // One answer about where this message belongs is enough.
           if (verdict.answered) {
             turn.judged = true;
@@ -1470,10 +1492,20 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const escalation = await proposeEscalation(api, session, turn, work, values, judge, options, running, tier, asks, paused, patch);
         if (escalation) return escalation;
         if (!current(session, turn)) return;
+        if (readings.lastUsage && readings.lastUsage !== options.usage) {
+          options = { ...options, usage: readings.lastUsage };
+          quota = quotaNote(session, values, binding, currentModel, readings.lastUsage);
+        }
         // Within the hour the model has room again, and a move would cost the chat its context.
         if (!asks || recoveryOf(values) === "off" || !quota || quota.stay || !tier) return;
-        const plan = planTier(values, tier, "current model is over its usage limit", options);
-        const alternative = plan.candidates.find((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "ok" && !isCurrent(candidate));
+        let plan = planTier(values, tier, "current model is over its usage limit", options);
+        let alternative = plan.candidates.find((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "ok" && !isCurrent(candidate));
+        if (!alternative && plan.candidates.some((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "unknown" && !isCurrent(candidate))) {
+          const fresh = await freshUsage(api, values, options.providers ?? null);
+          if (!current(session, turn)) return;
+          plan = planTier(values, tier, "current model is over its usage limit", { ...options, usage: fresh });
+          alternative = plan.candidates.find((candidate) => candidate.tierId === tier.id && candidate.quota?.level === "ok" && !isCurrent(candidate));
+        }
         if (alternative) return { plan: { ...plan, candidates: [alternative] }, about: "over-quota", reason: quota.detail };
       }
 
@@ -1505,8 +1537,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        * ranked above the chat's own, propose it. One tier up, the chat's model first thinks harder if
        * it can, and only a later message moves the chat; a chat on the top tier can only think harder.
        * Short messages, chats with nowhere to go and what the user declined skip the classifier call.
-       * So does a message that would have to wait for a helper to start, and, after several checks in
-       * a row that changed nothing, most messages for a while. A harder tier's own keywords have even
+       * So does a message when the classifier's helper could not start, and, after several checks in a
+       * row that changed nothing, most messages for a while. A harder tier's own keywords have even
        * a short message checked.
        *
        * After a pause, when the conversation must be read again in any case or was just summed up, the
@@ -1566,20 +1598,23 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           return;
         }
         if (skipSlow(session, judge, "harder-tier")) return;
-        // After a long pause no helper is waiting, and this is the moment to ask, so the message waits for one.
-        const waits = paused === "idle" && easier.length > 0;
-        if (!waits && !classifierReady(api, judge, options.providers ?? null)) {
+        // With no helper ready, as after a quiet hour or a restart, the message waits a little for one.
+        // After a long pause it is asked in any case, since that is the moment for an easier tier.
+        const helper = classifierReady(api, judge, options.providers ?? null);
+        const waits = !turn.waited && (helper === "wait" || (paused === "idle" && easier.length > 0));
+        if (!waits && helper !== "ready") {
           record(session, { type: "classify", purpose: "harder-tier", outcome: "not-ready" });
           return;
         }
         const { lastRequest } = session.state;
+        turn.asked = true;
         const verdict = await classify({
-          api, values: judge, providers: options.providers ?? null, text,
+          api, values: judge, providers: options.providers ?? null, text, signal: turn.ended.signal,
           escalate: { current: tier, harder, ...(easier.length ? { easier, thinking: Boolean(more) } : {}), ...(lastRequest ? { previousRequest: lastRequest } : {}) },
           timeoutMs: waits ? CLASSIFIER_TIMEOUT_MS : ESCALATE_TIMEOUT_MS, coldTimeoutMs: waits ? CLASSIFIER_TIMEOUT_MS : ESCALATE_TIMEOUT_MS,
         });
-        recordVerdict(session, judge, "harder-tier", verdict);
         if (!current(session, turn)) return;
+        recordVerdict(session, judge, "harder-tier", verdict);
         turn.judged ||= verdict.answered;
         if (!verdict.tier) {
           // A failure says nothing about the chat's work.
@@ -1720,11 +1755,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           const refreshed = await handle.refresh();
           if (refreshed && !refreshed.agent.archivedAt) {
             const currentModel = refreshed.agent.model || modelIdOf(previous.target);
-            const quota = quotaNote(session, values, previous, currentModel, usageNow);
+            const usage = readings.lastUsage ?? usageNow;
+            let quota = quotaNote(session, values, previous, currentModel, usage);
             previousModel = modelNow(previous, refreshed.agent.model);
-            const staleTurnId = refreshed.agent.activeTurn?.turnId;
+            let staleTurnId = refreshed.agent.activeTurn?.turnId;
             const mine: Running = { handle, agent: refreshed.agent, binding: previous };
-            const proposal = staleTurnId ? undefined : await proposeRoute(api, session, turn, work, values, options, mine, currentModel, quota, patch);
+            const proposal = staleTurnId ? undefined : await proposeRoute(api, session, turn, work, values, { ...options, usage }, mine, currentModel, quota, patch);
             if (!current(session, turn)) return null;
             if (proposal) {
               const target = proposal.plan.candidates[0]!.target;
@@ -1790,6 +1826,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               }
             }
             if (!approved) {
+              // Something else can have started on the delegate while the classifier thought.
+              if (turn.asked) staleTurnId = (await handle.refresh().catch(() => null))?.agent.activeTurn?.turnId;
+              if (!current(session, turn)) return null;
+              if (readings.lastUsage && readings.lastUsage !== usage) {
+                quota = quotaNote(session, values, previous, currentModel, readings.lastUsage);
+              }
               if (quota) {
                 notes.push(quota.note);
                 patch.quotaWarned = quota.warned;
@@ -1865,9 +1907,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           isUndecided(matched)
         ) {
           const judge = classifierFor(values, providers, usageNow);
-          const verdict = await classify({ api, values: judge, providers, text: work.text, fallback: undecidedFallback(matched) });
-          recordVerdict(session, judge, "first-message", verdict);
+          const verdict = await classify({ api, values: judge, providers, text: work.text, signal: turn.ended.signal, fallback: undecidedFallback(matched) });
           if (!current(session, turn)) return null;
+          recordVerdict(session, judge, "first-message", verdict);
           if (verdict.tier) by = { method: "classifier" };
           plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, options) : { ...plan, reason: verdict.reason };
         }
@@ -2481,7 +2523,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (approvalContext) {
             // Refresh eligibility without substituting a different recipient for the approved one.
             const api = deps.host();
-            const [values, catalog, usage] = await Promise.all([readSettings(), knownProviders(api), readings.usageFresh(api)]);
+            const [values, catalog] = await Promise.all([readSettings(), knownProviders(api)]);
+            const usage = await freshUsage(api, values, catalog);
             providers = catalog;
             const eligible = planReview(values, approvalContext, planOptions(values, { hasImages: false, providers, usage }));
             const approved = candidates[0]!;
@@ -2697,7 +2740,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const idle = () => binding && sessions.get(session.id) === session && !session.active && session.state.binding?.delegateId === binding.delegateId;
         if (!binding || !idle()) return;
         const api = deps.host();
-        const [values, providers, usage] = await Promise.all([readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api), ledger.ready]);
+        const [values, providers] = await Promise.all([readSettings(), knownProviders(api), ledger.ready]);
+        const usage = await (outage ? currentUsage(api) : freshUsage(api, values, providers));
         const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage });
         const tier = findTier(values, binding.tierId);
         const plan = outage ? planAfterOutage(values, binding, options) : tier ? planAfterQuota(values, tier, binding, error, options) : "";
@@ -2745,6 +2789,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
+      /** A gap in the stream can swallow a turn's start. What runs now is this turn, unless it is an earlier one still ending. */
+      function adoptStart(session: Session, turn: Turn, delegate: AgentHandle, turnId: string | undefined) {
+        if (turn.sawStart || !turnId || turnId === turn.staleTurnId || turnKey(delegate, turnId) === session.endedTurnId || session.stoppedTurnIds.has(turnKey(delegate, turnId))) return;
+        turn.sawStart = true;
+        turn.delegateTurnId ??= turnId;
+      }
+
       async function recover(session: Session, turn: Turn, delegate: AgentHandle, work: Work) {
         const refreshed = await delegate.refresh().catch(() => null);
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
@@ -2753,12 +2804,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           finishDelegateTurn(session, turn, work, agent.lastError);
           return;
         }
-        // The gap can have swallowed the turn's start. What runs now is this turn, unless it is an earlier one still ending.
-        const turnId = agent?.activeTurn?.turnId;
-        if (turn.sent && !turn.sawStart && turnId && turnId !== turn.staleTurnId && turnKey(delegate, turnId) !== session.endedTurnId && !session.stoppedTurnIds.has(turnKey(delegate, turnId))) {
-          turn.sawStart = true;
-          turn.delegateTurnId ??= turnId;
-        }
+        if (turn.sent) adoptStart(session, turn, delegate, agent?.activeTurn?.turnId);
+        else turn.restored = true;
         note(session, turn, `restored:${randomUUID()}`, "warning", "Auto reconnected to the delegate. Some output may be missing here; the delegate chat has all of it.");
       }
 
@@ -2834,7 +2881,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const leftAt = Date.now();
         try {
           const api = deps.host();
-          const [values, providers, usage] = await Promise.all([readSettings(), knownProviders(api), outage ? currentUsage(api) : readings.usageFresh(api)]);
+          const [values, providers] = await Promise.all([readSettings(), knownProviders(api)]);
+          const usage = await (outage ? currentUsage(api) : freshUsage(api, values, providers));
           if (!current(session, turn)) return;
           const tier = findTier(values, previous.tierId);
           const wanted = (offered !== undefined || recoveryOf(values) === "auto") && (outage || tier);
@@ -2952,6 +3000,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           turn.sent = true;
           turn.sentAt ??= Date.now();
           if (current(session, turn) && turn.dispatched) watch(session, turn, delegate, work);
+          if (turn.restored && !turn.sawStart) {
+            void delegate.refresh().then((refreshed) => {
+              if (current(session, turn) && turn.delegate === delegate) adoptStart(session, turn, delegate, refreshed?.agent.activeTurn?.turnId);
+            }, () => undefined);
+          }
           // Keep the accepted binding even when the user stopped the turn during send().
           session.state = {
             ...session.state,

@@ -43,7 +43,7 @@ export function outageOf(error: string | undefined, code?: unknown): Outage | un
   const known = OUTAGE_CODES[name];
   if (known) return known;
   if (!VAGUE_CODES.has(name)) return undefined;
-  const lines = (error ?? "").split("\n").map((line) => line.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED|UNAVAILABLE):?\s*)+/i, ""));
+  const lines = (error ?? "").split("\n").map((line) => line.trim().replace(/^(?:(?:API Error|Error|RESOURCE_EXHAUSTED|UNAVAILABLE)(?: \(code \d{3}\))?:?\s*|INTERNAL(?: \(code \d{3}\))?:\s*)+/i, ""));
   const says = (patterns: readonly RegExp[]) => lines.some((line) => patterns.some((pattern) => pattern.test(line)));
   return says(OVERLOADED) ? "overloaded" : says(SERVER_ERROR) ? "server-error" : undefined;
 }

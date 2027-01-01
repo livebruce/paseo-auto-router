@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkAgent, configuredProviders, openBrowser } from "./harness.mjs";
+import { checkAgent, configuredProviders, liveChecks, openBrowser, outOfUsage } from "./harness.mjs";
 
 test("a plan wait propagates the terminal provider error without retries", () => {
   assert.throws(() => checkAgent({ status: "error", lastError: "login expired" }, "plan"), { fatal: true, message: "plan: login expired" });
@@ -36,4 +36,34 @@ test("page setup preserves its error and closes Chrome even when daemon cleanup 
   const browser = { newPage: async () => { throw new Error("page failed"); }, close: async () => { closed = true; } };
   await assert.rejects(openBrowser(scratch, { launch: async () => browser }), /page failed/);
   assert.equal(closed, true);
+});
+
+test("only a usage limit counts as out of usage", () => {
+  for (const text of ["You’ve hit your usage limit. Try again at 1:39 PM.", "You've hit your 5-hour limit", "RESOURCE_EXHAUSTED: quota"]) assert(outOfUsage(new Error(text)), text);
+  for (const text of ["Timed out waiting for codex's plan", "expected a move to codex/gpt", "login expired"]) assert(!outOfUsage(new Error(text)), text);
+});
+
+test("a provider out of usage blocks its checks, and the others still run", async () => {
+  const before = process.exitCode;
+  const lines = [];
+  const checks = liveChecks({ log: (line) => lines.push(line), error: () => undefined });
+  const ran = [];
+  const run = (name, error) => async () => {
+    ran.push(name);
+    if (error) throw new Error(error);
+  };
+  try {
+    assert.equal(await checks.check("first", ["codex"], run("first", "You’ve hit your usage limit")), false);
+    assert.equal(await checks.check("second", ["claude", "codex"], run("second")), false);
+    assert.equal(await checks.check("third", ["claude"], run("third")), true);
+    checks.finish();
+    assert.equal(process.exitCode, 3, "a blocked run is not a pass");
+    await checks.check("fourth", ["claude"], run("fourth", "wrong answer"));
+    checks.finish();
+    assert.equal(process.exitCode, 1);
+  } finally {
+    process.exitCode = before;
+  }
+  assert.deepEqual(ran, ["first", "third", "fourth"]);
+  assert.deepEqual(lines.map((line) => line.split(":")[0]), ["BLOCKED", "BLOCKED", "FAIL"]);
 });

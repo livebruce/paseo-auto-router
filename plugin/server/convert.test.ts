@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { antigravityQuotaWarning, isQuotaExhaustion } from "./convert";
+import { antigravityQuotaWarning, isAntigravityThirdPartyLimit, isQuotaExhaustion } from "./convert";
 
 const thirdPartyLimit = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h48m20s.";
 
@@ -24,6 +24,8 @@ describe("isQuotaExhaustion", () => {
     "API Error: Usage limit reached",
     "usage_limit_reached",
     "RESOURCE_EXHAUSTED: Model quota limit exceeded",
+    "RESOURCE_EXHAUSTED (code 429): Model quota limit exceeded",
+    "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription.",
     "Individual quota reached. Please upgrade your subscription.",
     "Your AI credits balance is too low to continue",
   ])("accepts %j", (error) => expect(isQuotaExhaustion(error)).toBe(true));
@@ -34,6 +36,8 @@ describe("isQuotaExhaustion", () => {
     "HTTP 429: Server is temporarily limiting requests (not your usage limit)",
     "API Error: 429 rate_limit_error",
     "RESOURCE_EXHAUSTED: The model is overloaded",
+    "RESOURCE_EXHAUSTED (code 429): The model is overloaded",
+    "RESOURCE_EXHAUSTED (code 429): HTTP 429: temporarily limiting requests",
     "You've hit your rate limit. Please slow down.",
     "You've hit your API request rate limit",
     "You've hit your fast limit",
@@ -43,6 +47,12 @@ describe("isQuotaExhaustion", () => {
     "Subagent nesting limit reached",
     "The tool printed: You've hit your 5-hour limit",
   ])("rejects %j", (error) => expect(isQuotaExhaustion(error)).toBe(false));
+});
+
+describe("isAntigravityThirdPartyLimit", () => {
+  it("recognizes third-party limit errors with an ACP status-code prefix", () => {
+    expect(isAntigravityThirdPartyLimit("RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached. Switch to Gemini models.")).toBe(true);
+  });
 });
 
 describe("antigravityQuotaWarning", () => {

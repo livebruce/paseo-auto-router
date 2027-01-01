@@ -13,6 +13,18 @@ const USAGE_GIVE_UP_MS = 20_000;
 /** The provider list changes rarely; a chat's turns reuse one reading for this long. */
 const PROVIDERS_TTL_MS = 10_000;
 
+function coveredBy(have: true | Set<string> | undefined, want: boolean | ReadonlySet<string>): boolean {
+  if (!want) return true;
+  if (have === true) return true;
+  if (!have || want === true) return false;
+  return [...want].every((id) => have.has(id));
+}
+
+function mergeManual(existing: true | Set<string> | undefined, added: true | ReadonlySet<string>): true | Set<string> {
+  if (existing === true || added === true) return true;
+  return new Set([...(existing ?? []), ...added]);
+}
+
 export class HostReadings {
   /** `onUsage` gets each new reading. */
   constructor(private readonly onUsage: (usage: UsageMap) => void = () => undefined) {}
@@ -20,6 +32,11 @@ export class HostReadings {
   private providersCache: { at: number; value: ProviderMap } | undefined;
   private usage: { at: number; value: UsageMap | null } | undefined;
   private usageLoad: Promise<UsageMap | null> | undefined;
+  private freshAt: number | undefined;
+  private freshManual: true | Set<string> | undefined;
+  private freshLoad: { manual: true | Set<string>; promise: Promise<UsageMap | null> } | undefined;
+  private usageSeq = 0;
+  private appliedSeq = 0;
 
   /** The host's providers, or the last reading when the host cannot answer; null when there is none. */
   async providers(api: PaseoApi): Promise<ProviderMap | null> {
@@ -49,7 +66,7 @@ export class HostReadings {
   usageNow(api: PaseoApi): Promise<UsageMap | null> {
     const usage = this.usage;
     if (usage && Date.now() - usage.at < (usage.value ? USAGE_TTL_MS : USAGE_RETRY_MS)) return Promise.resolve(usage.value);
-    const load = this.loadUsage(api);
+    const load = this.freshLoad?.promise ?? (this.usageLoad ??= this.startLoad(api, false));
     if (usage) return Promise.resolve(usage.value);
     return Promise.race([load, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
   }
@@ -57,28 +74,68 @@ export class HostReadings {
   /**
    * Like `usageNow`, but waits for the new reading instead of using an old one. A turn can run for
    * hours, so the reading from its start says nothing about which model has room when it ends.
+   * When `refreshManual` is passed, manual usage sources that are missing or stale are refreshed.
    */
-  usageFresh(api: PaseoApi): Promise<UsageMap | null> {
+  usageFresh(api: PaseoApi, refreshManual: boolean | ReadonlySet<string> = true): Promise<UsageMap | null> {
     const usage = this.usage;
-    if (usage && Date.now() - usage.at < USAGE_RETRY_MS) return Promise.resolve(usage.value);
-    return this.loadUsage(api);
+    if (usage && this.freshAt !== undefined && Date.now() - this.freshAt < USAGE_RETRY_MS && coveredBy(this.freshManual, refreshManual)) {
+      return Promise.resolve(usage.value);
+    }
+    if (this.freshLoad && coveredBy(this.freshLoad.manual, refreshManual)) {
+      return this.freshLoad.promise;
+    }
+    const manual: true | Set<string> = !refreshManual
+      ? new Set()
+      : this.freshLoad
+        ? mergeManual(this.freshLoad.manual, refreshManual)
+        : refreshManual === true
+          ? true
+          : new Set(refreshManual);
+    const promise = this.startLoad(api, refreshManual);
+    const current = { manual, promise };
+    this.freshLoad = current;
+    void promise.finally(() => {
+      if (this.freshLoad === current) this.freshLoad = undefined;
+    });
+    return promise;
   }
 
-  private loadUsage(api: PaseoApi): Promise<UsageMap | null> {
-    this.usageLoad ??= Promise.race([
-      hostUsage(api).then((entries) => {
+  private startLoad(api: PaseoApi, refreshManual: boolean | ReadonlySet<string>): Promise<UsageMap | null> {
+    const seq = ++this.usageSeq;
+    const promise = Promise.race([
+      hostUsage(api, refreshManual ? { refreshManual } : undefined).then((entries) => {
         const usage = usageMap(entries, this.usage?.value);
-        this.onUsage(usage);
-        return usage;
+        if (seq >= this.appliedSeq) {
+          const now = Date.now();
+          this.appliedSeq = seq;
+          this.usage = { at: now, value: usage };
+          this.onUsage(usage);
+          if (refreshManual) {
+            const expired = this.freshAt === undefined || now - this.freshAt >= USAGE_RETRY_MS;
+            this.freshAt = now;
+            this.freshManual = expired ? mergeManual(undefined, refreshManual) : mergeManual(this.freshManual, refreshManual);
+          }
+        }
+        return this.usage?.value ?? usage;
       }),
       new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
     ])
-      .catch(() => this.usage?.value ?? null)
-      .then((value) => {
-        this.usage = { at: Date.now(), value };
-        this.usageLoad = undefined;
+      .catch(() => {
+        const value = this.usage?.value ?? null;
+        if (seq >= this.appliedSeq) {
+          const now = Date.now();
+          this.appliedSeq = seq;
+          this.usage = { at: now, value };
+          if (refreshManual) {
+            this.freshAt = now;
+            this.freshManual = refreshManual === true ? true : new Set(refreshManual);
+          }
+        }
         return value;
+      })
+      .finally(() => {
+        if (!refreshManual && this.usageLoad === promise) this.usageLoad = undefined;
       });
-    return this.usageLoad;
+    return promise;
   }
 }

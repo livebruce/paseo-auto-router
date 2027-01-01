@@ -147,6 +147,17 @@ async function makersAndBalance() {
   assert.doesNotMatch(readFileSync(join(scratch.home, "plugin-data/auto-router/routing.jsonl"), "utf8"), /built-by|Build it|the ending|asking got/);
   for (const name of readdirSync(scratch.cwd)) if (!before.includes(name)) rmSync(join(scratch.cwd, name));
   console.log("PASS: /cross-review took uncommitted changes, a crash in the middle of a review left nothing behind, and the log holds none of what a review said");
+
+  if (modern) {
+    writeFileSync(join(scratch.home, "fixture-usage.json"), JSON.stringify({ "fixture-builder": { usedPct: 20 }, "fixture-spare": { usedPct: 95 }, "fixture-planner": { usedPct: 15 } }));
+    await scratch.restart();
+    setRouting({ tiers: [{ id: "manual", name: "Manual", entries: [of("mb", "fixture-builder", "gpt-fixture"), of("ms", "fixture-spare", "gpt-fixture"), of("mp", "fixture-planner", "gemini-fixture")] }], defaultTierId: "manual", resumeOnQuota: true }, 4);
+    const manualResume = run("Finish the manual check [exhaust-after-send]");
+    assert.equal(manualResume.status, "completed");
+    assert.match(await notes(manualResume.agentId), /fixture-builder\/gpt-fixture exhausted its quota\. Resuming on fixture-planner\/gemini-fixture/);
+    rmSync(join(scratch.home, "fixture-usage.json"), { force: true });
+    console.log("PASS: quota recovery refreshed a manual usage source that had not been fetched yet");
+  }
 }
 
 async function scenarios() {

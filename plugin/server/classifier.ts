@@ -186,13 +186,16 @@ function decision(reply: string, tail: RegExp): Record<string, unknown> | null {
 function escalationVerdict(reply: string, { current, harder, easier = [], thinking = true }: EscalationContext): { tier: Tier; why: string } | "stay" | null {
   const result = decision(reply, /^[^{]*$/);
   if (!result || typeof (result.why ?? "") !== "string") return null;
-  const among = (tiers: readonly Tier[], name: unknown) =>
-    typeof name === "string" ? tiers.find((candidate) => candidate.name.toLowerCase() === name.trim().toLowerCase()) : undefined;
+  const named = (name: unknown) => (typeof name === "string" ? name.trim().toLowerCase() : "");
+  const among = (tiers: readonly Tier[], name: unknown) => tiers.find((candidate) => candidate.name.toLowerCase() === named(name));
   const up = result.escalate === true;
   if (up && result.easier) return null;
   const tier = !up ? among(easier, result.easier) : harder.length ? among(harder, result.tier) : thinking ? current : undefined;
-  if (tier) return { tier, why: typeof result.why === "string" ? result.why.trim().slice(0, 120) : "" };
-  return result.escalate === false ? "stay" : null;
+  if (!tier && result.escalate !== false) return null;
+  // A tier next to the answer may repeat it, but not name another one.
+  const other = among([...harder, current, ...easier], result.tier);
+  if (up ? named(result.tier) && other !== tier : other && other !== (tier ?? current)) return null;
+  return tier ? { tier, why: typeof result.why === "string" ? result.why.trim().slice(0, 120) : "" } : "stay";
 }
 
 /** A new task moves the chat without asking, so nothing but a code fence may follow the answer. */
@@ -250,6 +253,8 @@ interface Helper {
   /** When a warmed helper finished its warm-up, so its question gets the short deadline. */
   warmedAt?: number;
   retired: boolean;
+  /** It could not start, rather than being replaced meanwhile. */
+  failed?: boolean;
 }
 /** Started helpers waiting for their one question, at most one per purpose. */
 const spares = new Map<Purpose, Helper>();
@@ -257,6 +262,12 @@ const spares = new Map<Purpose, Helper>();
 const live = new Set<Helper>();
 /** The next try at a waiting helper that failed to start, and how many tries failed in a row. */
 const retries = new Map<Purpose, { key: string; failures: number; timer?: ReturnType<typeof setTimeout> }>();
+
+/** Helpers that could not start and providers that did not finish loading, so messages do not wait for them for a while. */
+const broken = new Map<string, number>();
+const isBroken = (key: string) => (broken.get(key) ?? 0) > Date.now();
+const loadingKey = (values: RoutingValues) => `loading ${values.classifier.provider}`;
+const BROKEN_FOR_MS = 10 * 60_000;
 
 /** Timeouts in a row on the current classifier model, and until when its optional checks are skipped. */
 let slow = { model: "", timeouts: 0, until: 0 };
@@ -385,7 +396,10 @@ function start(api: PaseoApi, target: Target, warm: boolean): Helper {
     () => {
       if (warm) helper.warmedAt = Date.now();
     },
-    () => retire(helper),
+    () => {
+      helper.failed = !helper.retired;
+      retire(helper);
+    },
   );
   return helper;
 }
@@ -405,9 +419,11 @@ function replenish(api: PaseoApi, target: Target, purpose: Purpose) {
   retries.set(purpose, { key: target.key, failures });
   helper.ready.then(
     () => {
+      broken.delete(target.key);
       if (retries.get(purpose)?.key === target.key) cancelRetry(purpose);
     },
     () => {
+      if (helper.failed) broken.set(target.key, Date.now() + BROKEN_FOR_MS);
       const state = retries.get(purpose);
       // Taken for a question, replaced or stopped meanwhile: whoever did that sees to the next one.
       if (!state || state.key !== target.key || state.timer || spares.has(purpose)) return;
@@ -432,14 +448,18 @@ function take(api: PaseoApi, target: Target, purpose: Purpose): Helper {
 }
 
 /** Asks one question with a deadline, then removes the helper whatever the outcome. */
-async function ask(helper: Helper, prompt: string, timeoutMs: number): Promise<RunResult | "timeout"> {
+async function ask(helper: Helper, prompt: string, timeoutMs: number, signal?: AbortSignal): Promise<RunResult | "timeout" | "stopped"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"timeout">((done) => {
     timer = setTimeout(() => done("timeout"), timeoutMs);
   });
+  const stopped = new Promise<"stopped">((done) => {
+    if (signal?.aborted) done("stopped");
+    signal?.addEventListener("abort", () => done("stopped"), { once: true });
+  });
   try {
     // The run gets a little longer than the deadline, so Auto's own timeout always decides first.
-    return await Promise.race([helper.ready.then((handle) => handle.run(prompt, { timeoutMs: timeoutMs + RUN_SLACK_MS })), deadline]);
+    return await Promise.race([helper.ready.then((handle) => handle.run(prompt, { timeoutMs: timeoutMs + RUN_SLACK_MS })), deadline, stopped]);
   } finally {
     clearTimeout(timer);
     retire(helper);
@@ -465,16 +485,19 @@ export function warmClassifier(api: PaseoApi, values: RoutingValues, providers: 
 }
 
 /**
- * True when a warmed-up helper can take a question now. If not, one is started for the next
- * question, so a check that is only nice to have can be skipped instead of holding up a message.
+ * Whether a check that is only nice to have should be asked now. "ready": a warmed-up helper waits.
+ * "wait": one is starting or has to, as after a quiet hour or a daemon restart, so this message waits
+ * a little and the next one finds a helper ready. "skip": the classifier cannot run, or a helper just
+ * failed to start, so no message is held up for it.
  */
-export function classifierReady(api: PaseoApi, values: RoutingValues, providers: ProviderMap | null): boolean {
+export function classifierReady(api: PaseoApi, values: RoutingValues, providers: ProviderMap | null): "ready" | "wait" | "skip" {
   const target = targetOf(values, providers);
-  if (typeof target === "string") return false;
+  if (typeof target === "string") return target.endsWith("still loading") && !isBroken(loadingKey(values)) ? "wait" : "skip";
   const spare = spares.get("route");
-  if (spare && spare.key === target.key && isWarm(spare)) return true;
+  if (spare && !spare.retired && spare.key === target.key && isWarm(spare)) return "ready";
+  if (!isBroken(target.key)) return "wait";
   replenish(api, target, "route");
-  return false;
+  return "skip";
 }
 
 /** Helpers looked up and removed at a time. */
@@ -516,6 +539,7 @@ async function sweep(api: PaseoApi, includeArchived: boolean): Promise<void> {
 /** Removes every helper, when the plugin stops. */
 export function closeClassifiers(): void {
   slow = { model: "", timeouts: 0, until: 0 };
+  broken.clear();
   spent.clear();
   for (const purpose of [...retries.keys()]) cancelRetry(purpose);
   for (const helper of [...live]) retire(helper);
@@ -531,6 +555,8 @@ export async function classify(input: {
   escalate?: EscalationContext;
   timeoutMs?: number;
   coldTimeoutMs?: number;
+  /** Aborts when the message was stopped, so the chat does not wait for an answer nobody needs. */
+  signal?: AbortSignal;
   /** What a new chat does without an answer, for the reason. */
   fallback?: string;
 }): Promise<Verdict> {
@@ -550,12 +576,16 @@ export async function classify(input: {
   let target = targetOf(values, providers);
   // Right after the daemon starts, the provider may still be loading; wait for it within the deadline.
   const loadingLimit = input.coldTimeoutMs ?? CLASSIFIER_COLD_TIMEOUT_MS;
-  while (typeof target === "string" && target.endsWith("still loading") && Date.now() - started < loadingLimit - LOADING_POLL_MS) {
+  while (!input.signal?.aborted && typeof target === "string" && target.endsWith("still loading") && Date.now() - started < loadingLimit - LOADING_POLL_MS) {
     await new Promise((done) => setTimeout(done, LOADING_POLL_MS));
     const snapshot = await api.providers.snapshot().catch(() => null);
     target = targetOf(values, snapshot ? providerMap(snapshot.entries as ProviderInfo[]) : null);
   }
-  if (typeof target === "string") return fail(target, "unavailable");
+  if (input.signal?.aborted) return fail("was stopped", "error");
+  if (typeof target === "string") {
+    if (target.endsWith("still loading")) broken.set(loadingKey(values), Date.now() + BROKEN_FOR_MS);
+    return fail(target, "unavailable");
+  }
   const helper = take(api, target, input.purpose ?? "route");
   // A helper still starting gets the longer deadline, since its start counts against it.
   cold = !isWarm(helper);
@@ -565,7 +595,8 @@ export async function classify(input: {
     const prompt = input.escalate
       ? escalationPrompt(text, input.escalate)
       : input.resume ? resumePrompt(values, text, input.resume) : classifierPrompt(values, text);
-    const result = await ask(helper, prompt, Math.max(1, timeoutMs - (Date.now() - started)));
+    const result = await ask(helper, prompt, Math.max(1, timeoutMs - (Date.now() - started)), input.signal);
+    if (result === "stopped") return fail("was stopped", "error");
     if (result === "timeout" || result.status === "timeout") {
       if (input.purpose !== "try") noteTimeout(values);
       return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`, "timeout");

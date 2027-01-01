@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkAgent, createScratch } from "./harness.mjs";
+import { checkAgent, createScratch, liveChecks } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -121,8 +121,6 @@ async function buildsAndReviews() {
 execFileSync("git", ["--version"]);
 const only = process.argv[3];
 const wanted = [...Object.keys(REVIEWERS), "plan"].filter((name) => !only || only === name);
-const results = await Promise.allSettled(wanted.map((name) => (name === "plan" ? buildsAndReviews() : reviewerCannotEdit(name))));
-for (const { reason } of results.filter((result) => result.status === "rejected")) {
-  console.error(reason);
-  process.exitCode = 1;
-}
+const checks = liveChecks();
+await Promise.all(wanted.map((name) => checks.check(name === "plan" ? "a plan built and reviewed by other makers" : `${name}'s reviewer`, [], () => (name === "plan" ? buildsAndReviews() : reviewerCannotEdit(name)))));
+checks.finish();

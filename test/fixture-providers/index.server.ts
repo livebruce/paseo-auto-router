@@ -34,6 +34,25 @@ export default function contribute(server: PluginServerContext) {
       },
     });
   }
+  server.registerUsageSource({
+    id: "fixture-planner",
+    label: "fixture-planner (manual test)",
+    providers: ["fixture-planner"],
+    refresh: "manual",
+    input: z.object({}),
+    async discover() {
+      const { usedPct } = usageOverride("fixture-planner");
+      return usedPct === undefined ? [] : [{ key: "fixture", label: "Fixture account", provider: "fixture-planner", input: {} }];
+    },
+    async fetch() {
+      const { usedPct = 15, resetsAt } = usageOverride("fixture-planner");
+      return {
+        status: "available",
+        planLabel: "Fixture",
+        windows: [{ id: "five_hour", label: "5-hour", shortLabel: "5h", usedPct, remainingPct: 100 - usedPct, durationSeconds: 18_000, ...(resetsAt ? { resetsAt } : {}) }],
+      };
+    },
+  });
   // Stands in for a plugin that rewrites every delegate to Auto while `fixture-rewrite` exists.
   // It stops after a few, so a missing guard fails the test instead of flooding the daemon.
   let rewrites = 0;

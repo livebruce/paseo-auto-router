@@ -16,6 +16,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { liveChecks, outOfUsage } from "./harness.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
@@ -82,7 +83,7 @@ const routeNotes = async (id) => (await timeline(id)).filter((item) => item.type
 
 const created = [];
 let workspace;
-const failures = [];
+const checks = liveChecks();
 
 async function turn(id, text, { fresh = false } = {}) {
   if (!fresh) json("send", id, "--no-wait", text);
@@ -94,8 +95,8 @@ async function turn(id, text, { fresh = false } = {}) {
     if (agent.PendingPermissions?.length) throw Object.assign(new Error(`unexpected permission ${JSON.stringify(agent.PendingPermissions)}`), { fatal: true });
     const status = agent.Status.toLowerCase();
     if (status.includes("error")) {
-      const error = items.slice(start + 1).filter((item) => (/error/i.test(item.type) || item.level === "error" || item.type === "notification") && !/^Auto → /.test(item.message ?? "")).map((item) => item.message ?? item.text ?? JSON.stringify(item)).join(" | ");
-      throw Object.assign(new Error(`turn failed: ${error || JSON.stringify(agent.LastError ?? agent.Status)}`), { fatal: true });
+      const said = items.slice(start + 1).filter((item) => (/error/i.test(item.type) || item.level === "error" || item.type === "notification") && !/^Auto → /.test(item.message ?? "")).map((item) => item.message ?? item.text ?? JSON.stringify(item)).join(" | ");
+      throw Object.assign(new Error(`turn failed: ${(await client.fetchAgent({ agentId: id })).agent.lastError || said || agent.Status}`), { fatal: true });
     }
     if (status !== "idle") return false;
     const reply = items.slice(start + 1).filter((item) => item.type === "assistant_message").map((item) => item.text).join("");
@@ -115,6 +116,29 @@ function opening(values, tier, body) {
   return values.classifier?.mode === "model" ? `/reroute ${tier.name} ${body}` : body;
 }
 
+/**
+ * Starts a chat on the tier. When the model it got is out of usage, that is reported and the chat is
+ * started on another of the tier's models by name, so that the rest of the tier is still checked.
+ */
+async function openChat(values, tier, entries, body, flags = []) {
+  const names = [undefined, ...entries];
+  for (const named of names) {
+    if (named && checks.spent(named.provider)) continue;
+    const text = named ? `/reroute ${targetOf(named)} ${body}` : opening(values, tier, body);
+    const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", ...flags, "--no-wait", text).agentId;
+    created.push(id);
+    try {
+      return { id, text, reply: await turn(id, text, { fresh: true }), byTier: !named };
+    } catch (error) {
+      if (!outOfUsage(error)) throw error;
+      const note = (await routeNotes(id)).at(-1) ?? "";
+      const used = named ?? entries.find((entry) => note.includes(` ${targetOf(entry)}`));
+      checks.report(`${tier.name}: first message${used ? ` → ${targetOf(used)}` : ""}`, error, used?.provider);
+    }
+  }
+  return null;
+}
+
 async function checkTier(values, tier) {
   const entries = tier.entries.filter((entry) => entry.enabled !== false);
   if (!entries.length) return console.log(`SKIP: ${tier.name} has no enabled models`);
@@ -126,13 +150,12 @@ async function checkTier(values, tier) {
     return;
   }
   const word = `${tier.name.toUpperCase().replace(/[^A-Z]/g, "")}ONE`;
-  const text = opening(values, tier, `Reply with exactly the word ${word}`);
-  const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--no-wait", text).agentId;
-  created.push(id);
-  const reply = await turn(id, text, { fresh: true });
+  const chat = await openChat(values, tier, entries, `Reply with exactly the word ${word}`);
+  if (!chat) return;
+  const { id, text, reply, byTier } = chat;
   const [note] = await routeNotes(id);
-  assert.match(note, new RegExp(`^Auto → ${tier.name} · `), `"${text}" should route to ${tier.name}: ${note}`);
-  const chosen = entries.find((entry) => note.includes(` · ${targetOf(entry)}`));
+  if (byTier) assert.match(note, new RegExp(`^Auto → ${tier.name} · `), `"${text}" should route to ${tier.name}: ${note}`);
+  const chosen = entries.find((entry) => note.includes(` ${targetOf(entry)}`));
   assert(chosen, `the route should be one of ${tier.name}'s models: ${note}`);
   assert.match(reply, new RegExp(word, "i"), `${targetOf(chosen)} replied: ${reply}`);
   console.log(`PASS: ${tier.name}: "${text.split(":")[0]}…" → ${targetOf(chosen)} answered (${note.replace(/^Auto → /, "")})`);
@@ -144,15 +167,14 @@ async function checkTier(values, tier) {
     const ask = `Which exact word did you reply with in your first answer in this chat? Answer with that word only.`;
     const rerouteText = first && entries.length === 2 ? `/reroute ${ask}` : `/reroute ${target} ${ask}`;
     first = false;
-    try {
+    const passed = await checks.check(`${tier.name} → ${target}`, [entry.provider], async () => {
       const moved = await turn(id, rerouteText);
       const last = (await routeNotes(id)).at(-1);
       assert(last.includes(target), `expected a move to ${target}: ${last}`);
       assert.match(moved, new RegExp(word, "i"), `${target} should answer from the handoff: ${moved}`);
       console.log(`PASS: ${tier.name}: ${rerouteText.startsWith(`/reroute ${target}`) ? "/reroute " + target : "/reroute"} → ${target} answered "${moved.trim().slice(0, 40)}" from the handoff`);
-    } catch (error) {
-      failures.push(`${tier.name} → ${target}: ${error.message.split("\n")[0]}`);
-      console.log(`FAIL: ${tier.name} → ${target}: ${error.message.split("\n")[0]}`);
+    });
+    if (!passed) {
       if (inspect(id).Status.toLowerCase().includes("running")) command(["agent", "stop", id]);
     }
   }
@@ -170,10 +192,9 @@ async function checkControls(values, tier) {
   if (!entries.length) return;
   const keyword = tier.keywords[0];
   if (!keyword && tier.id !== values.defaultTierId) return;
-  const text = opening(values, tier, "Reply with exactly the word READY");
-  const id = json("run", "--workspace", workspace, "--provider", "auto-router/auto", "--mode", "plan", "--thinking", "high", "--no-wait", text).agentId;
-  created.push(id);
-  await turn(id, text, { fresh: true });
+  const chat = await openChat(values, tier, entries, "Reply with exactly the word READY", ["--mode", "plan", "--thinking", "high"]);
+  if (!chat) return;
+  const { id } = chat;
   await client.setAgentOptions(id, { speed: "fast" });
   const checkDelegate = async (target) => {
     const delegates = json("agent", "ls", "--global").map((agent) => inspect(idOf(agent))).filter((agent) => agent.ParentAgentId === id);
@@ -191,26 +212,16 @@ async function checkControls(values, tier) {
     console.log(`PASS: ${tier.name} in Plan/High/Fast → ${target} runs mode ${agent.currentModeId}, thinking ${agent.thinkingOptionId}, options ${JSON.stringify(agent.options ?? {})}`);
   };
   const startNote = (await routeNotes(id))[0];
-  const chosen = entries.find((entry) => startNote?.includes(` · ${targetOf(entry)}`));
-  if (!chosen) {
-    failures.push(`${tier.name} controls: the first message did not route to one of its models: ${startNote}`);
-    console.log(`FAIL: ${tier.name} controls: the first message did not route to one of its models: ${startNote}`);
-    return;
-  }
-  try {
-    await checkDelegate(targetOf(chosen));
-  } catch (error) {
-    failures.push(`${tier.name} controls → ${targetOf(chosen)}: ${error.message.split("\n")[0]}`);
-    console.log(`FAIL: ${tier.name} controls → ${targetOf(chosen)}: ${error.message.split("\n")[0]}`);
-  }
+  const chosen = entries.find((entry) => startNote?.includes(` ${targetOf(entry)}`));
+  assert(chosen, `the first message did not route to one of its models: ${startNote}`);
+  await checks.check(`${tier.name} controls → ${targetOf(chosen)}`, [chosen.provider], () => checkDelegate(targetOf(chosen)));
   for (const entry of entries.filter((candidate) => candidate !== chosen)) {
     const target = targetOf(entry);
-    try {
+    const passed = await checks.check(`${tier.name} controls → ${target}`, [entry.provider], async () => {
       await turn(id, `/reroute ${target} Reply with exactly the word MOVED`);
       await checkDelegate(target);
-    } catch (error) {
-      failures.push(`${tier.name} controls → ${target}: ${error.message.split("\n")[0]}`);
-      console.log(`FAIL: ${tier.name} controls → ${target}: ${error.message.split("\n")[0]}`);
+    });
+    if (!passed) {
       if (inspect(id).Status.toLowerCase().includes("running")) command(["agent", "stop", id]);
     }
   }
@@ -224,8 +235,7 @@ try {
     try {
       await checkTier(settings.values, tier);
     } catch (error) {
-      failures.push(`${tier.name}: ${error.message.split("\n")[0]}`);
-      console.log(`FAIL: ${tier.name}: ${error.message.split("\n")[0]}`);
+      checks.report(tier.name, error);
     }
   }
   if (!args.includes("--skip-controls")) {
@@ -233,8 +243,7 @@ try {
       try {
         await checkControls(settings.values, tier);
       } catch (error) {
-        failures.push(`${tier.name} controls: ${error.message.split("\n")[0]}`);
-        console.log(`FAIL: ${tier.name} controls: ${error.message.split("\n")[0]}`);
+        checks.report(`${tier.name} controls`, error);
       }
     }
   }
@@ -245,15 +254,11 @@ try {
     90,
   ).catch(() => false);
   if (left) console.log("PASS: archiving the Auto chats archived their delegates");
-  else failures.push("delegates were left after archiving their Auto chats");
-  if (failures.length) {
-    console.error(`\n${failures.length} failure(s):\n${failures.join("\n")}`);
-    process.exitCode = 1;
-  }
+  else checks.report("archiving", new Error("delegates were left after archiving their Auto chats"));
 } catch (error) {
-  console.error(error);
-  process.exitCode = 1;
+  checks.report("settings check", error);
 } finally {
+  checks.finish();
   for (const id of created) {
     try {
       command(["agent", "archive", id]);

@@ -226,16 +226,18 @@ async function setup({
   values = VALUES,
   create,
   classifierReply = null,
+  helperGate,
   watchIntervalMs,
   refreshError,
   usage = [],
+  listUsageReports,
   snapshot = () => PROVIDERS,
   modesWaitMs,
   modern = false,
   reviewer,
   reviewsDir,
   outages,
-}: { outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+}: { helperGate?: Promise<void>; outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; listUsageReports?: (options?: { reportIds?: string[]; forceRefresh?: boolean }) => Promise<{ reports: unknown[] }>; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -252,6 +254,7 @@ async function setup({
         if (input.background) {
           const helper = new FakeAgent(`helper${++count}`, input.config);
           helper.reply = classifierReply;
+          if (helperGate) helper.runGate = helperGate;
           helper.modern = modern;
           helpers.push(helper);
           return helper.handle();
@@ -289,6 +292,7 @@ async function setup({
       listUsage: async () => ({ providers: usage }),
       listModels: async () => ({ models: [] }),
     },
+    ...(listUsageReports ? { usage: { list: listUsageReports } } : {}),
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
   const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(outages ? { outages } : {}), ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
@@ -645,9 +649,29 @@ describe("tier escalation", () => {
 
   const settle = () => new Promise((done) => setTimeout(done, 5));
 
-  it("skips the check, without delay, while no helper is ready", async () => {
+  it("waits for a helper when none is there, as after a daemon restart", async () => {
     const t = await chat("auto", yes);
     closeClassifiers();
+    await t.prompt("next", LONG);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.recorded[0]).toMatchObject({ type: "classify", outcome: "answered", cold: true });
+  });
+
+  it("waits for a helper that is still starting", async () => {
+    const warm = gate();
+    const t = await chat("auto", yes, warm.promise);
+    await t.prompt("next", LONG);
+    await settle();
+    expect(t.delegate.sent).toEqual([]);
+    warm.release();
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.recorded[0]).toMatchObject({ type: "classify", outcome: "answered", cold: true });
+  });
+
+  it("skips the check, without delay, after a helper could not start", async () => {
+    const t = await chat("auto", yes, Promise.reject(new Error("offline")));
+    await until(() => t.helpers.every((helper) => helper.archived));
     await t.prompt("next", LONG);
     await until(() => t.delegate.sent.length === 1);
     expect(t.created).toEqual([]);
@@ -717,11 +741,11 @@ describe("tier escalation", () => {
     expect(stays.notes().join("\n")).not.toContain("/reroute");
   });
 
-  async function chat(escalate: "off" | "ask" | "auto", reply: string) {
+  async function chat(escalate: "off" | "ask" | "auto", reply: string, helperGate?: Promise<void>) {
     const values = RoutingValuesSchema.parse({
       ...VALUES, escalate, classifier: { mode: "model", provider: "claude", model: "opus" },
     });
-    const t = await setup({ values, classifierReply: reply });
+    const t = await setup({ values, classifierReply: reply, ...(helperGate ? { helperGate } : {}) });
     const delegate = new FakeAgent("existing", { provider: "codex/gpt", modeId: "auto" });
     t.agents.set(delegate.id, delegate);
     await t.open({
@@ -1087,6 +1111,226 @@ describe("automatic quota recovery", () => {
       await until(() => t.turnState("task").includes("failed"));
       expect(t.created).toHaveLength(1);
     }
+  });
+
+  const complexValues = (recovery: "auto" | "ask") => RoutingValuesSchema.parse({
+    recovery,
+    defaultTierId: "complex",
+    tiers: [{
+      id: "complex",
+      name: "Complex",
+      pick: "balance",
+      entries: [
+        { id: "c1", provider: "claude", model: "claude-opus-5-6" },
+        { id: "c2", provider: "codex", model: "gpt-6.3-astra" },
+        { id: "c3", provider: "antigravity", model: "gemini-4-carbon" },
+        { id: "c4", provider: "antigravity", model: "claude-opus-5-5" },
+      ],
+    }],
+  });
+  const complexProviders = [
+    { ...PROVIDERS[0]!, models: [{ id: "claude-opus-5-6", isDefault: true, thinkingOptions: [{ id: "medium" }] }] },
+    { ...PROVIDERS[1]!, models: [{ id: "gpt-6.3-astra", isDefault: true, thinkingOptions: [{ id: "medium" }] }] },
+    {
+      ...PROVIDERS[2]!,
+      models: [
+        { id: "gemini-4-carbon", isDefault: true, thinkingOptions: [{ id: "medium" }] },
+        { id: "claude-opus-5-5", thinkingOptions: [{ id: "medium" }] },
+      ],
+    },
+  ];
+  const antigravityFreshWindows = (now: number) => [
+    { id: "gemini-5h", label: "Gemini · 5h", usedPct: 13, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+    { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 28, resetsAt: new Date(now + 6 * 86_400_000).toISOString(), durationSeconds: 604_800 },
+    { id: "3p-5h", label: "Claude and GPT · 5h", usedPct: 38, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+    { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 69, resetsAt: new Date(now + 5 * 86_400_000).toISOString(), durationSeconds: 604_800 },
+  ];
+
+  it.each([
+    ["stale (>20 min old)", "stale"],
+    ["not fetched yet", "not_fetched"],
+  ] as const)("refreshes manual Antigravity usage and resumes on Gemini after Claude 5-hour limit (%s)", async (_label, mode) => {
+    const now = Date.now();
+    let claudeUsed = 63;
+    const forcedCalls: string[][] = [];
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        forcedCalls.push(options.reportIds ?? []);
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: claudeUsed, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "codex:acc",
+            sourceId: "codex",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "codex" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          mode === "stale"
+            ? {
+                id: "antigravity:acc",
+                sourceId: "antigravity",
+                refresh: "manual",
+                fetchedAt: new Date(now - 21 * 60_000).toISOString(),
+                successfulAt: new Date(now - 21 * 60_000).toISOString(),
+                providerInstances: [{ id: "antigravity" }],
+                report: { status: "available", windows: antigravityFreshWindows(now) },
+              }
+            : {
+                id: "antigravity:acc",
+                sourceId: "antigravity",
+                refresh: "manual",
+                fetchedAt: new Date(now).toISOString(),
+                providerInstances: [{ id: "antigravity" }],
+                report: { status: "not_fetched" },
+              },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("auto"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    await until(() => delegate.sent.length === 1);
+    claudeUsed = 100;
+    delegate.emit({ type: "turn_started", turnId: "orig" });
+    delegate.emit({ type: "turn_failed", turnId: "orig", error: "You've hit your 5-hour limit · resets 2pm (America/Los_Angeles)", code: "rate_limit" });
+    await until(() => t.created[0]?.sent.length === 1 || t.turnState("task").includes("failed"));
+    expect(forcedCalls).toEqual([["antigravity:acc"]]);
+    expect(t.created[0]?.config.provider).toBe("antigravity/gemini-4-carbon");
+    expect(t.turnState("task")).toEqual(["started"]);
+  });
+
+  it("refreshes manual Antigravity usage and offers Gemini in ask mode after Claude 5-hour limit", async () => {
+    const now = Date.now();
+    let claudeUsed = 63;
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: claudeUsed, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "not_fetched" },
+          },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("ask"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    await until(() => delegate.sent.length === 1);
+    claudeUsed = 100;
+    delegate.emit({ type: "turn_started", turnId: "orig" });
+    delegate.emit({ type: "turn_failed", turnId: "orig", error: "You've hit your 5-hour limit · resets 2pm (America/Los_Angeles)", code: "rate_limit" });
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    await until(() => cards().length === 1);
+    expect(cards()[0]!.actions!.map(({ label }) => label)).toContain("Continue on antigravity/gemini-4-carbon");
+    expect(listUsageReports).toHaveBeenCalledWith({ reportIds: ["antigravity:acc"], forceRefresh: true });
+  });
+
+  it("refreshes an unfetched manual alternative before sending when the current model is over its limit", async () => {
+    const now = Date.now();
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: 95, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "codex:acc",
+            sourceId: "codex",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "codex" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "not_fetched" },
+          },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("ask"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    await until(() => cards().length === 1);
+    expect(cards()[0]!.title).toBe("Keep the model or switch?");
+    expect(cards()[0]!.description).toContain("antigravity/gemini-4-carbon");
+    expect(delegate.sent).toEqual([]);
+    expect(listUsageReports).toHaveBeenCalledWith({ reportIds: ["antigravity:acc"], forceRefresh: true });
   });
 });
 
