@@ -296,7 +296,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 label="Move to a harder tier when a message needs it"
                 hint={
                   values.classifier.mode === "model"
-                    ? "The classifier checks longer messages and acts only when it is clearly sure. Claude and Codex chats first think harder, up to High, when Thinking is on Auto. Tiers higher in the list count as harder."
+                    ? "The classifier checks longer messages and acts only when it is clearly sure. Claude and Codex chats first think harder, up to High, when Thinking is on Auto. Tiers higher in the list count as harder. After a break, Auto can also offer an easier tier, and always asks first."
                     : "Needs a classifier model. Pick one above to use this."
                 }
                 value={values.escalate}
@@ -405,7 +405,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                 hint={
                   values.review === "off"
                     ? "Have a model from another maker check what an approved plan's build changed. /cross-review asks for one at any time."
-                    : "Sends your request, the plan and the changed code to another provider. The reviewer reads a copy, so it cannot change your files, and nothing is fixed until you say so. Each review uses that provider's quota."
+                    : "Sends your request, the plan and the changed code to another provider. The reviewer reads a copy, so it cannot change your files, and nothing is fixed until you say so. Each review uses that provider's quota. Auto also offers one, without starting it, after a turn of 10 minutes or more that edited 5 or more files."
                 }
                 value={values.review}
                 options={[

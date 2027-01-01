@@ -15,6 +15,15 @@ const METHOD_LABELS: Record<Activity["methods"][number]["method"], string> = {
   unrecorded: "Not recorded",
 };
 
+const FAILURE_LABELS: Record<Activity["classifier"]["failures"][number]["failure"], string> = {
+  timeout: "Took too long",
+  quota: "Out of quota",
+  error: "Provider error",
+  "no-reply": "Empty answer",
+  "bad-reply": "Unusable answer",
+  unavailable: "Model not available",
+};
+
 /** "0.8 s", "42 s", "3 min 5 s", "2 h 10 min". */
 export function duration(ms: number): string {
   if (ms < 9_950) return `${(ms / 1000).toFixed(1)} s`;
@@ -184,6 +193,21 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
         </SettingsSection>
       ) : null}
 
+      {data.left.length ? (
+        <SettingsSection title="Chats moved off Auto" info="Chats you moved from Auto to a provider of your own choice, and how many came back to Auto later.">
+          <SettingsCard>
+            {data.left.map((item) => (
+              <SettingsRow
+                key={item.provider}
+                label={`To ${providerLabel(providers, item.provider)}`}
+                hint={`Moved ${item.chats} · Came back ${item.returned}`}
+                testID={`auto-router-activity-left-${item.provider}`}
+              />
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title="How the tier was chosen">
         <SettingsCard>
           {data.methods.map((item) => (
@@ -243,7 +267,11 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
                 ].join(" · ")}
                 testID="auto-router-activity-classifier"
               />
+              {classifier.failures.length ? (
+                <SettingsRow label="Why it failed" hint={classifier.failures.map(({ failure, times }) => `${FAILURE_LABELS[failure]} ${times}`).join(" · ")} testID="auto-router-activity-classifier-failures" />
+              ) : null}
               <SettingsRow label="Offers to move to a harder tier" hint={`Accepted ${classifier.accepted} · Declined ${classifier.declined}`} testID="auto-router-activity-offers" />
+              <SettingsRow label="Offers to move to an easier tier" hint={`Accepted ${classifier.easierAccepted} · Declined ${classifier.easierDeclined}`} testID="auto-router-activity-easier" />
               <SettingsRow label="Thinking raised for harder messages" hint={String(data.thinkingRaised)} testID="auto-router-activity-thinking" />
             </>
           ) : (

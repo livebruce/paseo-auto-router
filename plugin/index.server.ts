@@ -5,11 +5,12 @@ import { AUTO_PROVIDER_ID, routingSettings } from "./shared/settings";
 import { createAutoProvider } from "./server/auto-provider";
 import { AGENT_ID_ENV, chatEnv, DELEGATE_ENV, DELEGATE_METADATA_KEY, delegateRoute, markChat } from "./server/convert";
 import { classify, closeClassifiers, sweepClassifiers, warmClassifier } from "./server/classifier";
-import { arrivals, summarize } from "./shared/activity";
+import { arrivals, chatsOnAuto, rises, summarize } from "./shared/activity";
 import { clearActivity, matchRoute, readActivity, tryClassifier } from "./shared/rpc";
 import { KEEPS_CONVERSATION, matchTier, setPatternTester, TURNS_FOR_MS, undecidedFallback } from "./shared/routing";
 import { createPatternTester } from "./server/pattern";
 import { QuotaLedger } from "./server/ledger";
+import { QuotaPace } from "./server/pace";
 import { Outages } from "./server/outages";
 import { sweepReviewers } from "./server/review";
 import { createRouteLog, routeLogPath } from "./server/route-log";
@@ -23,7 +24,11 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(routingSettings);
   const log = createRouteLog();
   const ledger = new QuotaLedger(async () => arrivals(await log.read(), Date.now() - TURNS_FOR_MS));
+  const pace = new QuotaPace(async () => rises(await log.read(), Date.now() - TURNS_FOR_MS));
   const outages = new Outages();
+  /** Chats Auto routes, to notice when the user moves one to another provider. */
+  const onAuto = new Set<string>();
+  const earlierChats = log.read().then((entries) => void chatsOnAuto(entries).forEach((chat) => onAuto.add(chat)), () => undefined);
   // Copies of workspaces for reviews. Any left there are from reviews that a restart ended.
   const reviewsDir = join(dirname(routeLogPath()), "reviews");
   void rm(reviewsDir, { recursive: true, force: true }).catch(() => undefined);
@@ -57,8 +62,10 @@ export default function contribute(server: PluginServerContext) {
         .then(warm)
         .catch(() => undefined);
     }
+    await earlierChats;
     if (request.provider === AUTO_PROVIDER_ID) {
       api = context.paseo;
+      onAuto.add(request.agentId);
       // Another plugin can change a delegate's provider to Auto after Auto asked for a real one.
       // Only this hook sets the flag, so a value the launch already carried is dropped.
       const { [DELEGATE_ENV]: _carried, ...env } = chatEnv(request.env, request.metadata);
@@ -67,6 +74,7 @@ export default function contribute(server: PluginServerContext) {
     }
     // An Auto delegate learns how to pick its subagents' models.
     if (request.purpose !== "interactive") return;
+    if (onAuto.delete(request.agentId)) log.record({ type: "left", chat: request.agentId, to: request.provider });
     const route = delegateRoute(request.metadata[DELEGATE_METADATA_KEY], request.title, request.labels);
     if (!route) return;
     const state = await settings.read().catch(() => null);
@@ -83,7 +91,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(matchRoute, async ({ text, values }) => {
     const matched = matchTier(values, text);
-    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list(), troubled: values.onOutage === "off" ? [] : outages.recent() };
+    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list(), paces: pace.list(), troubled: values.onOutage === "off" ? [] : outages.recent() };
   });
   server.handle(readActivity, async () => {
     const state = await settings.read();
@@ -93,12 +101,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(clearActivity, async () => {
     await log.clear();
     ledger.clear();
+    pace.clear();
     return {};
   });
   server.registerProvider(
     createAutoProvider({
       record: log.record,
       ledger,
+      pace,
       outages,
       reviewsDir,
       // The end-to-end tests name their fixture providers here.

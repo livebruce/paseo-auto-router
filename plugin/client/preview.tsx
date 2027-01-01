@@ -71,6 +71,8 @@ function useTierChoice(values: RoutingValues, message: string): { choice: TierCh
 interface Recent {
   /** Which quotas recent chats went to, which decides turns in tiers that balance quotas. */
   arrivals: readonly Arrival[];
+  /** How fast quotas' short windows fill. */
+  paces: ReadonlyArray<{ quota: string; window: string; perHour: number }>;
   /** Providers that had an outage lately, which go last. */
   troubled: readonly string[];
 }
@@ -78,7 +80,7 @@ interface Recent {
 /** What the daemon knows of the last while. Read once, when first needed. */
 function useRecent(values: RoutingValues, needed: boolean): Recent {
   const match = useRpc(matchRoute);
-  const [recent, setRecent] = useState<Recent>({ arrivals: [], troubled: [] });
+  const [recent, setRecent] = useState<Recent>({ arrivals: [], paces: [], troubled: [] });
   useEffect(() => {
     if (!needed) return;
     let live = true;
@@ -107,7 +109,7 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
   const classifierOn = values.classifier.mode === "model";
   const { choice, error: matchError } = useTierChoice(values, message);
   const undecided = choice !== null && isUndecided(choice);
-  const { arrivals, troubled } = useRecent(values, message.trim() !== "");
+  const { arrivals, paces, troubled } = useRecent(values, message.trim() !== "");
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
@@ -115,6 +117,7 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
     const plan = describePlan(planMatched(values, choice, {
       hasImages, providers, usage, troubled,
       sentSince: (quota, at) => arrivals.filter((item) => item.quota === quota && item.at >= at).length,
+      perHour: (quota, window) => paces.find((item) => item.quota === quota && item.window === window)?.perHour,
     }));
     if (matchError) plan.push(`Patterns were not checked: ${matchError}`);
     if (classifierOn && undecided) {
@@ -122,7 +125,7 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
       plan.push(`${why}, so the classifier model decides this one. Press Ask to try it.`);
     }
     return plan;
-  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals, troubled]);
+  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals, paces, troubled]);
   const runAsk = async () => {
     setAsking(true);
     const text = message.trim();

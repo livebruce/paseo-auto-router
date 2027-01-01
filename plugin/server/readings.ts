@@ -14,6 +14,9 @@ const USAGE_GIVE_UP_MS = 20_000;
 const PROVIDERS_TTL_MS = 10_000;
 
 export class HostReadings {
+  /** `onUsage` gets each new reading. */
+  constructor(private readonly onUsage: (usage: UsageMap) => void = () => undefined) {}
+
   private providersCache: { at: number; value: ProviderMap } | undefined;
   private usage: { at: number; value: UsageMap | null } | undefined;
   private usageLoad: Promise<UsageMap | null> | undefined;
@@ -31,6 +34,11 @@ export class HostReadings {
     } catch {
       return this.providersCache?.value ?? null;
     }
+  }
+
+  /** The last reading, however old, without asking for a new one. */
+  get lastUsage(): UsageMap | null {
+    return this.usage?.value ?? null;
   }
 
   /**
@@ -58,7 +66,11 @@ export class HostReadings {
 
   private loadUsage(api: PaseoApi): Promise<UsageMap | null> {
     this.usageLoad ??= Promise.race([
-      hostUsage(api).then((entries) => usageMap(entries, this.usage?.value)),
+      hostUsage(api).then((entries) => {
+        const usage = usageMap(entries, this.usage?.value);
+        this.onUsage(usage);
+        return usage;
+      }),
       new Promise<never>((_, fail) => setTimeout(() => fail(new Error("usage lookup timed out")), USAGE_GIVE_UP_MS).unref?.()),
     ])
       .catch(() => this.usage?.value ?? null)

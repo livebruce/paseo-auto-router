@@ -35,6 +35,18 @@ describe("usage readings", () => {
     expect(listUsage).toHaveBeenCalledTimes(12);
   });
 
+  it("passes on each new reading once, and gives the last one without asking", async () => {
+    const { api, listUsage } = host([claude(20)]);
+    const seen = vi.fn();
+    const readings = new HostReadings(seen);
+    expect(readings.lastUsage).toBeNull();
+    await readings.usageNow(api);
+    await readings.usageNow(api);
+    expect(used(readings.lastUsage)).toBe(20);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(listUsage).toHaveBeenCalledTimes(1);
+  });
+
   it("reads again soon when a quota just ran out", async () => {
     const { api, listUsage } = host([claude(20)], [claude(100)]);
     const readings = new HostReadings();

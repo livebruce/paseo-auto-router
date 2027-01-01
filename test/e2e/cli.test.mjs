@@ -429,6 +429,21 @@ async function scenarios() {
   assert.match(logs(early.agentId), /Running in bypassPermissions mode/);
   console.log("PASS: right after a restart, chats kept their session, thinking level and Full access, and summaries came before the message");
 
+  // The user picks another provider for a chat, before and after a restart. The log says where it went.
+  const leaver = run("Count the crates");
+  const departures = () => logged(leaver.agentId, "left").map(({ to }) => to);
+  await switchProvider(leaver.agentId, "fixture-spare", "fixture", "Count them again");
+  await eventually(() => departures().length === 1, "the move off Auto in the log");
+  await eventually(() => inspect(leaver.agentId).Status.toLowerCase() === "idle", "the other provider to finish");
+  await switchProvider(leaver.agentId, "auto-router", "auto", "And once more");
+  await eventually(() => logged(leaver.agentId, "route").length === 2, "the chat's return to Auto");
+  await eventually(() => inspect(leaver.agentId).Status.toLowerCase() === "idle", "Auto to finish");
+  await scratch.restart();
+  await switchProvider(leaver.agentId, "fixture-builder", "fixture", "Count the lids");
+  await eventually(() => departures().length === 2, "the second move off Auto in the log");
+  assert.deepEqual(departures(), ["fixture-spare", "fixture-builder"]);
+  console.log("PASS: the log noted each time a chat was moved off Auto, also after a restart");
+
   const own = await (await hostClient()).createAgent({
     config: { provider: "auto-router", model: "auto", cwd: scratch.cwd, systemPrompt: "Be the release bot", mcpServers: { notes: { type: "stdio", command: "true", args: [], env: { TOKEN: "sentinel-secret" } } } },
     workspaceId: workspace,

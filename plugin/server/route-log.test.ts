@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { summarize } from "../shared/activity";
+import { chatsOnAuto, parseLog, rises, summarize } from "../shared/activity";
 import { RoutingValuesSchema } from "../shared/settings";
 import { createRouteLog, type RouteEvent } from "./route-log";
 
@@ -157,8 +157,31 @@ describe("Activity from the log", () => {
     const check = (outcome: string, ms?: number) => ({ at: before(1), type: "classify", purpose: "harder-tier", outcome, ...(ms ? { ms } : {}) });
     const offer = (choice: string, about = "harder-tier") => ({ at: before(1), type: "choice", about, choice });
     const log = lines(check("answered", 1_000), check("stay", 2_000), check("failed", 8_000), check("slow"), check("paused"), check("not-ready"), offer("switch"), offer("keep"), offer("keep"), offer("cancel"), offer("switch", "over-quota"));
-    expect((await activity(log)).classifier).toEqual({ on: true, answered: 2, failed: 1, skipped: 3, typicalMs: 1_500, accepted: 1, declined: 2 });
+    expect((await activity(log)).classifier).toEqual({ on: true, answered: 2, failed: 1, skipped: 3, typicalMs: 1_500, accepted: 1, declined: 2, easierAccepted: 0, easierDeclined: 0, failures: [] });
     expect((await activity("", undefined, RoutingValuesSchema.parse({ ...values, classifier: { mode: "keywords" } }))).classifier.on).toBe(false);
+  });
+
+  it("says why checks failed, and counts offers of an easier tier on their own", async () => {
+    const failed = (failure: string) => ({ at: before(1), type: "classify", purpose: "harder-tier", outcome: "failed", failure });
+    const offer = (choice: string) => ({ at: before(1), type: "choice", about: "easier-tier", choice });
+    const { classifier } = await activity(lines(failed("timeout"), failed("quota"), failed("quota"), offer("switch"), offer("keep"), offer("keep")));
+    expect(classifier).toMatchObject({ failed: 3, accepted: 0, declined: 0, easierAccepted: 1, easierDeclined: 2 });
+    expect(classifier.failures).toEqual([{ failure: "quota", times: 2 }, { failure: "timeout", times: 1 }]);
+  });
+
+  it("counts chats that left Auto, and those that came back", async () => {
+    const route = (chat: string) => ({ at: before(1), type: "route", cause: "first-message", chat, to: "claude/opus" });
+    const left = (chat: string, to: string) => ({ at: before(1), type: "left", chat, to });
+    const log = lines(route("a"), route("b"), route("c"), left("a", "codex"), left("b", "codex"), left("c", "claude"), route("a"));
+    expect((await activity(log)).left).toEqual([{ provider: "codex", chats: 2, returned: 1 }, { provider: "claude", chats: 1, returned: 0 }]);
+    expect([...chatsOnAuto(parseLog(log))]).toEqual(["a"]);
+  });
+
+  it("does not count usage readings as activity", async () => {
+    const at = before(1);
+    const log = lines({ at, type: "usage", quota: "claude", window: "five_hour", rose: 12, ms: 300_000 });
+    expect((await activity(log)).empty).toBe(true);
+    expect(rises(parseLog(log), 0)).toEqual([{ quota: "claude", window: "five_hour", rose: 12, ms: 300_000, at: Date.parse(at) }]);
   });
 
   it("counts a build move on its own, as neither a choice nor a correction", async () => {
