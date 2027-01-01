@@ -55,6 +55,34 @@ export const ROUTING_V1 = {
   handoffBudgetChars: 24000,
 };
 
+/** Include every enabled tier entry and any separate classifier used by the saved settings. */
+export function configuredProviders(values) {
+  const providers = new Set((values.tiers ?? []).flatMap((tier) => (tier.entries ?? []).filter((entry) => entry.enabled !== false).map((entry) => entry.provider)));
+  if (values.classifier?.mode === "model") providers.add(values.classifier.provider);
+  return [...providers];
+}
+
+/** An errored agent will never produce the plan or file the live test is waiting for. */
+export function checkAgent(agent, label) {
+  if (agent.status === "error") throw Object.assign(new Error(`${label}: ${agent.lastError ?? "agent failed"}`), { fatal: true });
+  return agent;
+}
+
+/** The suite owns cleanup only once both the browser and the page are ready. */
+export async function openBrowser(scratch, chromium) {
+  const executablePath = process.env.PASEO_E2E_CHROME ?? (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath, headless: true });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+    return { browser, page };
+  } catch (error) {
+    await Promise.allSettled([scratch.stop(), browser?.close()]);
+    throw error;
+  }
+}
+
 async function loopbackAddress() {
   const server = createServer();
   server.listen(0, "127.0.0.1");

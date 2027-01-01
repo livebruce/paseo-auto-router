@@ -24,11 +24,14 @@ const MIN_ROSE = 5;
 const keyOf = (quota: string, window: string) => `${quota}|${window}`;
 
 export class QuotaPace {
+  private clearedAt?: number;
   private rises: Rise[] = [];
   private readonly last = new Map<string, { usedPct: number; at: number; resetsAt: number }>();
 
   constructor(load: () => Promise<Rise[]> = async () => []) {
-    void load().then((earlier) => void this.rises.unshift(...earlier), () => undefined);
+    void load().then((earlier) => {
+      if (this.clearedAt === undefined) this.rises.unshift(...earlier);
+    }, () => undefined);
   }
 
   /** Compares a reading with the one before it. Returns what rose, for the log. */
@@ -37,6 +40,8 @@ export class QuotaPace {
     for (const [provider, report] of usage ?? []) {
       const read = report.fetchedAt ? Date.parse(report.fetchedAt) : NaN;
       const at = Number.isFinite(read) ? read : now;
+      // A failed refresh may replay a cached reading from before Clear.
+      if (this.clearedAt !== undefined && at < this.clearedAt) continue;
       for (const { quota, window } of shortWindows(provider, report)) {
         const key = keyOf(quota, window.id);
         const before = this.last.get(key);
@@ -67,7 +72,9 @@ export class QuotaPace {
     });
   }
 
-  clear() {
+  clear(now = Date.now()) {
+    this.clearedAt = now;
+    this.last.clear();
     this.rises = [];
   }
 }

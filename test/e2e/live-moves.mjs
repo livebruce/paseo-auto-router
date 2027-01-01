@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createScratch } from "./harness.mjs";
+import { checkAgent, createScratch } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -29,7 +29,7 @@ const { json, eventually, workspace, timeline } = scratch;
 const keeps = Number(scratch.version.split(".")[1]) >= 23;
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 const host = await scratch.hostClient();
-const agentOf = async (id) => (await host.fetchAgent({ agentId: id })).agent;
+const agentOf = async (id, label = id) => checkAgent((await host.fetchAgent({ agentId: id })).agent, label);
 const childOf = (autoId) => json("agent", "ls", "--global").map((agent) => agent.id ?? agent.Id).find((id) => json("agent", "inspect", id).ParentAgentId === autoId);
 const lastTurn = async (id) => {
   const all = await timeline(id);
@@ -39,8 +39,7 @@ const lastTurn = async (id) => {
 };
 const idle = (id, label) =>
   eventually(async () => {
-    const agent = await agentOf(id);
-    if (agent.status === "error") throw Object.assign(new Error(`${label}: ${agent.lastError}`), { fatal: true });
+    const agent = await agentOf(id, label);
     if (agent.pendingPermissions?.length) await host.respondToPermission(id, agent.pendingPermissions[0].id, { behavior: "allow" });
     return agent.status === "idle" && !agent.pendingPermissions?.length;
   }, label, 600);
@@ -79,7 +78,7 @@ async function movesInside(provider) {
 async function buildsAPlan(provider) {
   const file = join(scratch.cwd, `${provider}-plan.txt`);
   const id = run(`${provider}ly`, `Plan, very briefly, creating ${provider}-plan.txt containing hi. Present the plan for approval, then create the file.`, "plan");
-  const plan = await eventually(async () => (await agentOf(id)).pendingPermissions?.find((item) => item.kind === "plan"), `${provider}'s plan`, 600);
+  const plan = await eventually(async () => (await agentOf(id, `${provider}'s plan`)).pendingPermissions?.find((item) => item.kind === "plan"), `${provider}'s plan`, 600);
   // Long enough that a plan withdrawn with its turn would be gone.
   await new Promise((done) => setTimeout(done, 2_000));
   assert((await agentOf(id)).pendingPermissions.some((item) => item.id === plan.id), "the plan stays open");

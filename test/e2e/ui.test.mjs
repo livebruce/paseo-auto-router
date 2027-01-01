@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createScratch, ROUTING } from "./harness.mjs";
+import { createScratch, openBrowser, ROUTING } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli and playwright-core");
@@ -13,8 +13,7 @@ const { chromium } = await import(pathToFileURL(join(prefix, "node_modules/playw
 const scratch = await createScratch({ prefix, web: true, keepsConversation: ["fixture-planner", "fixture-builder"], routing: { ...ROUTING, tiers: ROUTING.tiers.filter((tier) => tier.id !== "spread") } });
 console.log(`Paseo ${scratch.version}. Scratch directory: ${scratch.root}`);
 const url = `http://${scratch.endpoint}/`;
-const browser = await chromium.launch({ executablePath: process.env.PASEO_E2E_CHROME ?? "/usr/bin/google-chrome", headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+const { browser, page } = await openBrowser(scratch, chromium);
 page.setDefaultTimeout(15_000);
 
 const composer = page.getByRole("textbox", { name: "Message agent..." }).first();

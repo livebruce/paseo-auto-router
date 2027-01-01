@@ -202,7 +202,9 @@ The chat's note gives the reason, such as `balanced: Weekly 29% used, resets in 
 
 **Review after building** (Off, Ask first, or Review automatically) has a model check what an approved plan's build changed. `/cross-review [what to focus on]` asks for a review at any time, also with the setting off: of the chat's latest build, else of the uncommitted changes, else of what the branch adds to its base.
 
-With the setting on, Auto also offers a review after a turn of 10 minutes or more in which the model edited 5 or more files of the workspace with its edit tools, when there was no plan to approve. It covers the uncommitted changes, or else what the branch adds to its base. The card only offers it, also with **Review automatically**, and **Skip** ends these offers in that chat.
+With the setting on, Auto also offers a review after a turn of 10 minutes or more in which the model edited 5 or more files of the workspace with its edit tools, when there was no plan to approve. It covers the uncommitted changes, or else what the branch adds to its base. Auto asks first even with **Review automatically**. **Skip** ends these offers in that chat.
+
+A review card covers the named model, the request and the workspace snapshot taken for that offer. Later edits and messages stay out of the review. If the approved model is no longer eligible, Auto skips the review and explains why. Use `/cross-review` to request a new review.
 
 - **Who reviews.** A model from the **Review tier**, by default the tier that planned. It never comes from the builder's maker, and one by a third maker goes before the planner's. Between equals, Auto balances quotas. A model whose maker Auto cannot tell never counts as different.
 - **What it gets.** Your request, the approved plan, and the changes, up to 150,000 characters of diff; it reads longer files itself. It does not get the builder's explanations. What was already changed when you approved the plan is left out.
@@ -287,7 +289,8 @@ cd plugin && npm install && npm run typecheck && npm test
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
 npm install --prefix "$prefix" @getpaseo/cli@0.23.2 playwright-core@1.56.1   # also run the first two with @0.19.0
-node test/e2e/cli.test.mjs "$prefix"     # 57 scenarios, fixture providers, no credentials; --part=main and --part=makers can run at the same time
+node --test test/e2e/harness.test.mjs   # scratch daemon helpers
+node test/e2e/cli.test.mjs "$prefix"     # 60 scenarios, fixture providers, no credentials; --part=main and --part=makers can run at the same time
 node test/e2e/ui.test.mjs "$prefix"      # 13 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/live-moves.mjs "$prefix"   # moves inside Claude and Codex, and their plans approved through Auto; real usage

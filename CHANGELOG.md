@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A review you approve uses the model, request and workspace snapshot from the offer. Auto offers only models that have Plan mode, and skips the review if the approved one can no longer do it. Late edits from earlier turns no longer trigger review offers, and an offer is dropped once a later turn has run.
+- The classifier requires Plan mode. Its fallback stays in the easiest tier, respects each entry’s usage limit and skips missing defaults.
+- Ambiguous or cut-off answers no longer trigger a tier change or count toward a pause. Old pauses expire, manual routes survive automatic upgrades, and declined tiers stay out of keyword hints. Easier-tier offers check the next compatible model when necessary.
+- Clearing Activity resets the usage baseline. Turn records name the resolved models and leave out moves that failed during plan approval.
+
 ## 1.10.0
 
 - **The classifier moves off a quota that ran out.** When its model is over your usage limit, or its provider has just refused a question, the first model of your easiest tier on another quota answers instead, until there is room again. Before, its checks failed for as long as the quota was used up.

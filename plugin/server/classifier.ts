@@ -16,7 +16,7 @@
  */
 import { homedir } from "node:os";
 import type { ClassifyFailure } from "../shared/activity";
-import { modelOf, providerMap, providerProblem, quotaKey, quotaState, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { modelOf, providerMap, providerProblem, quotaKey, quotaState, thresholdOf, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
 import { antigravityQuotaWarning, describeError, isQuotaExhaustion, providerModesOf } from "./convert";
@@ -163,30 +163,45 @@ export function escalationPrompt(text: string, context: EscalationContext): stri
   ].join("\n");
 }
 
-function escalationVerdict(reply: string, { current, harder, easier = [], thinking = true }: EscalationContext): { tier: Tier; why: string } | null {
+/**
+ * Reads a follow-up decision: one flat object, which a model may put in a code fence or after a few words.
+ * Text after it must match `tail`, so a second answer is never ignored, even one that was cut off.
+ */
+function decision(reply: string, tail: RegExp): Record<string, unknown> | null {
+  const end = reply.lastIndexOf("}") + 1;
+  const body = reply.slice(Math.max(0, reply.indexOf("{")), end);
+  if (!tail.test(reply.slice(end))) return null;
   try {
-    const result = JSON.parse(reply.match(/\{[^{}]*\}/)?.[0] ?? "");
-    const down = typeof result?.easier === "string";
-    if (!down && result?.escalate !== true) return null;
-    const name: unknown = down ? result.easier : result.tier;
-    const named = typeof name === "string" ? name.trim().toLowerCase() : "";
-    const among = (tiers: readonly Tier[]) => tiers.find((candidate) => candidate.name.toLowerCase() === named);
-    const tier = down ? among(easier) : harder.length ? among(harder) : thinking ? current : undefined;
-    if (!tier) return null;
-    return { tier, why: typeof result.why === "string" ? result.why.trim().slice(0, 120) : "" };
+    const result = JSON.parse(body);
+    if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+    // JSON.parse silently keeps the last duplicate key, so count the field separators outside strings.
+    const fields = body.replace(/"(?:[^"\\]|\\.)*"/g, "").split(":").length - 1;
+    return fields === Object.keys(result).length ? result : null;
   } catch {
     return null;
   }
 }
 
-function resumeTier(reply: string, tiers: readonly Tier[]): Tier | null {
-  try {
-    const result = JSON.parse(reply);
-    if (result?.decision !== "new-task" || typeof result.tier !== "string") return null;
-    return tiers.find((tier) => tier.name.toLowerCase() === result.tier.trim().toLowerCase()) ?? null;
-  } catch {
-    return null;
-  }
+/** Fields that were not asked for are ignored, unless they contradict the answer. */
+function escalationVerdict(reply: string, { current, harder, easier = [], thinking = true }: EscalationContext): { tier: Tier; why: string } | "stay" | null {
+  const result = decision(reply, /^[^{]*$/);
+  if (!result || typeof (result.why ?? "") !== "string") return null;
+  const among = (tiers: readonly Tier[], name: unknown) =>
+    typeof name === "string" ? tiers.find((candidate) => candidate.name.toLowerCase() === name.trim().toLowerCase()) : undefined;
+  const up = result.escalate === true;
+  if (up && result.easier) return null;
+  const tier = !up ? among(easier, result.easier) : harder.length ? among(harder, result.tier) : thinking ? current : undefined;
+  if (tier) return { tier, why: typeof result.why === "string" ? result.why.trim().slice(0, 120) : "" };
+  return result.escalate === false ? "stay" : null;
+}
+
+/** A new task moves the chat without asking, so nothing but a code fence may follow the answer. */
+function resumeTier(reply: string, tiers: readonly Tier[]): Tier | "continue" | null {
+  const result = decision(reply, /^[\s`]*$/);
+  if (result?.decision === "continue") return "continue";
+  if (result?.decision !== "new-task" || typeof result.tier !== "string") return null;
+  const name = result.tier.trim().toLowerCase();
+  return tiers.find((tier) => tier.name.toLowerCase() === name) ?? null;
 }
 
 /** The tier a reply names: the JSON answer, or a reply that is only a tier name. Anything else is null. */
@@ -272,15 +287,18 @@ export function classifierFor(values: RoutingValues, providers: ProviderMap | nu
   if (values.classifier.mode !== "model") return values;
   const idOf = (provider: string, model: string) => model || modelOf(providers?.get(provider), "")?.id || "";
   const quota = (provider: string, model: string) => quotaKey(provider, idOf(provider, model));
-  const full = (provider: string, model: string) =>
-    (spent.get(quota(provider, model)) ?? 0) > Date.now() || quotaState(usage, { provider, model: idOf(provider, model) }, values.quotaThreshold).level === "over";
+  const full = (provider: string, model: string, threshold = values.quotaThreshold) =>
+    (spent.get(quota(provider, model)) ?? 0) > Date.now() || quotaState(usage, { provider, model: idOf(provider, model) }, threshold).level === "over";
   const { provider, model } = values.classifier;
   if (!full(provider, model)) return values;
   // Tiers are listed hardest first.
-  const entry = [...values.tiers].reverse().flatMap((tier) => tier.entries).find((item) =>
-    item.enabled && providers?.get(item.provider) && providers.get(item.provider)!.status !== "loading" && !providerProblem(providers, item.provider) &&
-    quota(item.provider, item.model) !== quota(provider, model) && !full(item.provider, item.model));
-  return entry ? { ...values, classifier: { ...values.classifier, provider: entry.provider, model: entry.model } } : values;
+  for (const entry of values.tiers.at(-1)?.entries ?? []) {
+    if (!entry.enabled || quota(entry.provider, entry.model) === quota(provider, model)) continue;
+    if (full(entry.provider, entry.model, thresholdOf(entry, values.quotaThreshold))) continue;
+    const fallback = { ...values, classifier: { ...values.classifier, provider: entry.provider, model: entry.model } };
+    if (typeof targetOf(fallback, providers) !== "string") return fallback;
+  }
+  return values;
 }
 
 const isWarm = (helper: Helper) => !helper.retired && helper.warmedAt !== undefined && Date.now() - helper.warmedAt < WARM_FOR_MS;
@@ -318,6 +336,7 @@ function targetOf(values: RoutingValues, providers: ProviderMap | null): Target 
   } catch (error) {
     return `${target}: ${describeError(error)}`;
   }
+  if (plan.effective !== "plan") return `${target} has no Plan mode for classification`;
   const config = {
     provider: target,
     ...(plan.modeId ? { modeId: plan.modeId } : {}),
@@ -561,15 +580,15 @@ export async function classify(input: {
     if (input.escalate) {
       const found = escalationVerdict(reply, input.escalate);
       const ms = Date.now() - started;
-      if (!found) {
-        const answered = /"escalate"\s*:\s*false/.test(reply);
-        if (!answered) return fail(`${target.target} gave no usable answer`, missed);
-        return { tier: null, reason: `classified by ${target.target} in ${seconds(ms)}, no escalation`, ms, answered, cold };
+      if (!found) return fail(`${target.target} gave no usable answer`, missed);
+      if (found === "stay") {
+        return { tier: null, reason: `classified by ${target.target} in ${seconds(ms)}, no escalation`, ms, answered: true, cold };
       }
       return { tier: found.tier, why: found.why, reason: `classified by ${target.target} in ${seconds(ms)}${starting}`, ms, answered: true, cold };
     }
     const tier = input.resume ? resumeTier(reply, tiers) : parseVerdict(reply, tiers);
-    if (!tier) return fail(input.resume ? `${target.target} did not identify a new task` : `${target.target} gave no tier name`, input.resume && /"decision"\s*:\s*"continue"/.test(reply) ? undefined : missed);
+    if (tier === "continue") return fail(`${target.target} did not identify a new task`);
+    if (!tier) return fail(input.resume ? `${target.target} did not identify a new task` : `${target.target} gave no tier name`, missed);
     const ms = Date.now() - started;
     return { tier, reason: `classified by ${target.target} in ${seconds(ms)}${starting}`, ms, answered: true, cold };
   } catch (error) {

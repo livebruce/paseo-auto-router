@@ -24,10 +24,17 @@ assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 let host = option("--host", "127.0.0.1:6767");
 let home = option("--home", join(homedir(), ".paseo"));
 const savedSettings = JSON.parse(readFileSync(join(home, "plugin-settings/auto-router/routing.json"), "utf8"));
+// Paseo can omit fields with defaults from its saved settings.
+const { values } = savedSettings;
+values.tiers ??= [];
+for (const tier of values.tiers) {
+  tier.entries ??= [];
+  tier.keywords ??= [];
+}
 let scratch;
 if (args.includes("--scratch")) {
-  const { createScratch } = await import("./harness.mjs");
-  scratch = await createScratch({ prefix, enable: ["claude", "codex", "opencode"], routing: savedSettings.values });
+  const { configuredProviders, createScratch } = await import("./harness.mjs");
+  scratch = await createScratch({ prefix, enable: configuredProviders(savedSettings.values), routing: savedSettings.values });
   host = scratch.endpoint;
   home = scratch.home;
   console.log(`Scratch daemon ${scratch.version} at ${scratch.root}`);
@@ -110,6 +117,7 @@ function opening(values, tier, body) {
 
 async function checkTier(values, tier) {
   const entries = tier.entries.filter((entry) => entry.enabled !== false);
+  if (!entries.length) return console.log(`SKIP: ${tier.name} has no enabled models`);
   // The first tier in order whose keyword matches wins, so pick this tier's first keyword. The default tier needs none.
   const keyword = tier.keywords[0];
   const isDefault = tier.id === values.defaultTierId;
@@ -159,6 +167,7 @@ const EXPECTED = {
 
 async function checkControls(values, tier) {
   const entries = tier.entries.filter((entry) => entry.enabled !== false);
+  if (!entries.length) return;
   const keyword = tier.keywords[0];
   if (!keyword && tier.id !== values.defaultTierId) return;
   const text = opening(values, tier, "Reply with exactly the word READY");

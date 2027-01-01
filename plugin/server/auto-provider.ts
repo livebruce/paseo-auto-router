@@ -279,6 +279,10 @@ interface Turn {
   legs?: Array<{ model: string; ms: number }>;
   /** When the model that has it now got it, if another had it before. */
   legSince?: number;
+  /** Resolved provider/model, even when the entry uses the provider default. */
+  legModel?: string;
+  /** A terminal event can arrive before a plan approval commits or rolls back the build model. */
+  approval?: Promise<void>;
   /** Files of the workspace the delegate edited with its edit tools. */
   edited: Set<string>;
   /** The classifier judged this message, so a keyword hint would only repeat or contradict it. */
@@ -303,7 +307,7 @@ interface Turn {
   card?: Promise<void>;
   follow?: Follow;
   /** What the log names for this turn, when a plan's approval changed the model during it. */
-  tookMessage?: { binding: Binding; tierName?: string };
+  tookMessage?: { binding: Binding; tierName?: string; legModel?: string };
   recoveryAttempted?: boolean;
   onOutage?: Recovery;
   /** The model that could not finish this turn, once another one took it over. */
@@ -345,6 +349,7 @@ interface PlanCard {
 interface OwnCard {
   id: string;
   answer(actionId: string | undefined): void;
+  withdraw?(): void;
 }
 
 /** A review in progress. `canceled` once the chat closed. */
@@ -362,6 +367,8 @@ interface PreparedReview {
   candidates: Candidate[];
   providers: ProviderMap | null;
   built?: Built;
+  request?: string;
+  approvalContext?: Parameters<typeof planReview>[1];
   focus?: string;
 }
 
@@ -409,6 +416,7 @@ interface Session {
   warnedDisabled: boolean;
   /** The delegate's ID for the last turn that ended, so an event of it that comes late is dropped. */
   endedTurnId?: string;
+  lastFinished?: string;
   /** The delegate's IDs for turns that were stopped. Nothing more of them is shown. */
   stoppedTurnIds: Set<string>;
 }
@@ -728,6 +736,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ...newTurn(`build-${randomUUID()}`),
           delegate: open.follow.delegate,
           binding: open.binding,
+          legModel: open.follow.turn.legModel,
           tierName: open.tierName,
           dispatched: true,
           sent: true,
@@ -746,22 +755,23 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /** Notes how long the turn's current model had it, when it ends or another model takes over. */
-      function endLeg(turn: Turn) {
+      function endLeg(turn: Turn, now = Date.now()) {
         if (turn.sentAt === undefined || !turn.binding) return;
-        const now = Date.now();
-        (turn.legs ??= []).push({ model: turn.binding.target, ms: now - (turn.legSince ?? turn.sentAt) });
+        turn.legs = [...(turn.legs ?? []), { model: turn.legModel ?? turn.binding.target, ms: now - (turn.legSince ?? turn.sentAt) }];
         turn.legSince = now;
       }
 
       async function recordTurn(session: Session, turn: Turn, outcome: "completed" | "failed" | "stopped") {
+        const endedAt = Date.now();
+        if (turn.approval) await turn.approval;
         const { sentAt, delegate, planned } = turn;
-        const { binding, tierName } = turn.tookMessage ?? turn;
-        endLeg(turn);
+        const { binding, tierName, legModel } = turn.tookMessage ?? turn;
+        endLeg(turn, endedAt);
         const event: RouteEvent = {
           type: "turn",
           outcome,
           ...(binding && sentAt !== undefined
-            ? { ...(tierName && binding.tierId ? { tier: tierName, tierId: binding.tierId } : {}), model: binding.target, ms: Date.now() - sentAt }
+            ? { ...(tierName && binding.tierId ? { tier: tierName, tierId: binding.tierId } : {}), model: legModel ?? binding.target, ms: endedAt - sentAt }
             // None of the tier's models could take the message, which is that tier's failure.
             : outcome === "failed" && planned ? { tier: planned.name, tierId: planned.id } : {}),
           ...(turn.legs && turn.legs.length > 1 ? { models: turn.legs } : {}),
@@ -781,6 +791,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       function finish(session: Session, turn: Turn, state: "completed" | "canceled" | "failed", message?: string, metrics: ProviderMetric[] = []) {
         if (session.active !== turn) return;
         session.active = undefined;
+        session.lastFinished = turn.id;
         if (turn.delegateTurnId && turn.delegate) {
           session.endedTurnId = turnKey(turn.delegate, turn.delegateTurnId);
           if (state === "canceled") session.stoppedTurnIds.add(session.endedTurnId);
@@ -812,8 +823,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         session.whenIdle = undefined;
         show?.();
         if (state !== "completed" || session.openPlan) return;
-        if (turn.builds) void afterBuild(session);
-        else if (turn.sentAt !== undefined && Date.now() - turn.sentAt >= REVIEW_MIN_MS && turn.edited.size >= REVIEW_MIN_FILES && !turn.follow?.work.quiet) void offerReview(session);
+        if (turn.builds) void afterBuild(session, turn.id);
+        else if (turn.sentAt !== undefined && Date.now() - turn.sentAt >= REVIEW_MIN_MS && turn.edited.size >= REVIEW_MIN_FILES && !turn.follow?.work.quiet) void offerReview(session, turn.id);
       }
 
       function open(input: Input<"session.open">) {
@@ -1311,7 +1322,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         if (!binding.tierId || !text) return null;
         const match = matchTier(values, text);
         if (!match.tier || match.tier.id === binding.tierId || match.tier.id === values.defaultTierId) return null;
-        if (session.state.hinted?.includes(match.tier.id)) return null;
+        const declined = session.state.escalationDeclined;
+        if (session.state.hinted?.includes(match.tier.id) || declined?.includes(match.tier.id) || declined?.includes(easierKey(match.tier))) return null;
         return {
           hinted: [...(session.state.hinted ?? []), match.tier.id].slice(-20),
           note: {
@@ -1441,7 +1453,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           recordVerdict(session, judge, "new-task", verdict);
           if (!current(session, turn)) return;
           // One answer about where this message belongs is enough.
-          if (verdict.answered) paused = undefined;
+          if (verdict.answered) {
+            turn.judged = true;
+            paused = undefined;
+          }
           if (verdict.tier) {
             patch.taskRequest = work.text.slice(0, FIRST_REQUEST_LIMIT);
             const plan = planTier(values, verdict.tier, `new task after inactivity · ${verdict.reason}`, options);
@@ -1540,8 +1555,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const more = (top ? !long : harder.length === 0) || declined.has(MORE_THINKING) || (!top && session.state.raised)
           ? null : await moreThinking(api, session, running, tier, options.providers ?? null, values);
         if (!current(session, turn) || (top && !more && !easier.length)) return;
-        const checks = session.state.escalationPace ?? { stays: 0, skip: 0 };
-        const resting = checks.skip > 0 && (checks.until === undefined || Date.now() < checks.until);
+        // A pause saved before 1.10 has no deadline. Resume checking instead of extending it.
+        const pace = session.state.escalationPace;
+        const expired = pace?.skip && (!pace.until || Date.now() >= pace.until);
+        const checks = pace && !expired ? pace : { stays: 0, skip: 0 };
+        const resting = checks.skip > 0;
         if (resting && !easier.length && !(top ? [tier] : harder).some((candidate) => tierMatches(values, candidate, text))) {
           patch.escalationPace = { ...checks, skip: checks.skip - 1 };
           record(session, { type: "classify", purpose: "harder-tier", outcome: "paused" });
@@ -1562,7 +1580,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         });
         recordVerdict(session, judge, "harder-tier", verdict);
         if (!current(session, turn)) return;
-        turn.judged = verdict.answered;
+        turn.judged ||= verdict.answered;
         if (!verdict.tier) {
           // A failure says nothing about the chat's work.
           if (!verdict.answered) return;
@@ -1576,9 +1594,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const why = verdict.why ? ` (${verdict.why})` : "";
         if (easier.includes(target)) {
           const plan = planTier(values, target, `easier task · ${verdict.why || verdict.reason}`, staying(options, binding));
-          const best = plan.candidates.find((candidate) => candidate.tierId === target.id && candidate.provider === provider && candidate.quota?.level !== "over");
-          if (!best || !(await keptMove(api, session, running, best, options.providers ?? null, values).catch(() => null))) return;
-          return { plan: { ...plan, candidates: [best], skipped: [], notes: [] }, about: "easier-tier", tier: target, reason: `This message looks like ${target.name} work${why}.` };
+          for (const candidate of plan.candidates) {
+            if (candidate.tierId !== target.id || candidate.provider !== provider || candidate.quota?.level === "over") continue;
+            if (!(await keptMove(api, session, running, candidate, options.providers ?? null, values).catch(() => null))) continue;
+            return { plan: { ...plan, candidates: [candidate], skipped: [], notes: [] }, about: "easier-tier", tier: target, reason: `This message looks like ${target.name} work${why}.` };
+          }
+          return;
         }
         if (more && (top || target === above.at(-1))) {
           return {
@@ -1733,6 +1754,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               if (!automatic) record(session, { type: "choice", about: proposal.about, choice });
               const refused = raise ? MORE_THINKING : other && (easier ? easierKey(other) : other.id);
               if (choice === "keep" && refused) patch.escalationDeclined = [...(session.state.escalationDeclined ?? []), refused].slice(-10);
+              // The question was this tier's one suggestion.
+              if (choice === "keep" && proposal.about === "new-task") patch.hinted = [...(session.state.hinted ?? []), proposal.plan.candidates[0]!.tierId ?? ""].filter(Boolean).slice(-20);
               if (choice === "cancel") {
                 finish(session, turn, "canceled");
                 return null;
@@ -1810,6 +1833,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
                 binding,
                 tierName: findTier(values, previous.tierId)?.name,
                 created: false,
+                previousModel,
                 handoff: null,
                 notes,
                 patch,
@@ -1918,7 +1942,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           patch: {
             ...patch, binding, thinkingRestart: undefined, escalationPace: undefined,
             raised: approved?.cause === "more-thinking" || keepsLevel(candidate) || undefined,
-            named: work.reroute?.names ? true : approved && approved.cause !== "more-thinking" ? undefined : session.state.named,
+            // A tier Auto proposed and the user accepted is Auto's to lower again. What moves by itself changes nothing the user said.
+            named: work.reroute?.names ? true : approved?.by === "user" || approved?.cause === "new-task" ? undefined : session.state.named,
           },
         };
       }
@@ -1972,7 +1997,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             if (item) {
               if (item.type === "compaction" && item.status === "completed") session.state = { ...session.state, compacted: true };
               const edited = item.type === "tool_call" && item.status === "completed" && (item.detail.type === "edit" || item.detail.type === "write") ? resolve(session.cwd, item.detail.filePath) : undefined;
-              if (edited?.startsWith(`${resolve(session.cwd)}/`)) turn.edited.add(edited);
+              if (turn.sawStart && ours(event.turnId) && edited?.startsWith(`${resolve(session.cwd)}/`)) turn.edited.add(edited);
               if (item.type === "assistant_message" && turn.sawStart && ours(event.turnId) && providerOf(turn.binding?.target ?? "") === "antigravity") {
                 turn.quotaWarning = antigravityQuotaWarning(item.text);
               }
@@ -2102,6 +2127,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.planApproved = true;
         const picked = input.response.selectedActionId === BUILD_ACTION;
         const response = picked ? { ...input.response, selectedActionId: card.approve } : input.response;
+        const timing = { legs: turn.legs, legSince: turn.legSince, legModel: turn.legModel };
         const earlier = { state: session.state, binding: turn.binding!, tierName: turn.tierName, tookMessage: turn.tookMessage };
         const going = () => current(session, turn) && turn.dispatched;
         let started: Started | undefined;
@@ -2116,7 +2142,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
               const build = await findBuild(session, delegate, earlier.binding, card.elsewhere ? undefined : card.offer);
               if (build && going()) {
                 started = await build.move.run();
-                if (going()) takeOver(session, turn, started, build.values, Boolean(open));
+                if (going()) {
+                  // The serial approval job resolves the session lock even on a rejected answer.
+                  turn.approval = session.lock;
+                  takeOver(session, turn, started, build.values, Boolean(open));
+                }
               } else if (picked && !elsewhere) throw new Error("it can no longer take over this chat");
             } catch (error) {
               note(session, turn, "build", "warning", `${earlier.binding.target} builds this plan itself: Auto could not change the model. ${describeError(error)}`);
@@ -2131,7 +2161,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (started) {
             await started.undo?.();
             session.state = { ...session.state, binding: earlier.state.binding, choice: earlier.state.choice, raised: earlier.state.raised };
-            Object.assign(turn, { binding: earlier.binding, tierName: earlier.tierName, tookMessage: earlier.tookMessage });
+            Object.assign(turn, timing, { binding: earlier.binding, tierName: earlier.tierName, tookMessage: earlier.tookMessage });
             persist(session);
           }
           if (open) finish(session, turn, "failed", `Auto could not pass your answer to the delegate: ${describeError(error)}`);
@@ -2226,7 +2256,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           await discard(started);
           return true;
         }
-        if (!ownTurn) turn.tookMessage ??= { binding: previous, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
+        const { legs, legSince, legModel, tierName, tookMessage } = turn;
+        if (!ownTurn) turn.tookMessage ??= { binding: previous, legModel: turn.legModel, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
         const tier = findTier(values, candidate.tierId);
         const from = findTier(values, previous.tierId);
         const binding: Binding = {
@@ -2249,17 +2280,19 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             patch: { binding, thinkingRestart: undefined, escalationPace: undefined, raised: undefined, ...(choice ? { choice: { ...choice, moved: true } } : {}) },
           }, buildPrompt(request, card.text), false);
         } catch (error) {
+          // The chat stays on the planner, so the log must not say the builder worked on it.
+          if (session.state.binding?.delegateId === previous.delegateId) Object.assign(turn, { legs, legSince, legModel, tierName, tookMessage, binding: previous });
           finish(session, turn, "failed", `${candidate.target} could not take the plan: ${describeError(error)} The plan is still in this chat; ask ${previous.target} to build it, or use /reroute.`);
         }
         return true;
       }
 
       /** Shows a card of Auto's own while the chat is idle. A new message withdraws it. */
-      function showCard(session: Session, title: string, description: string, actions: Array<{ id: string; label: string; variant?: "primary" | "secondary" }>, dismiss: string, answer: OwnCard["answer"]) {
+      function showCard(session: Session, title: string, description: string, actions: Array<{ id: string; label: string; variant?: "primary" | "secondary" }>, dismiss: string, answer: OwnCard["answer"], withdraw?: () => void) {
         if (!has("permission")) return;
         closeCard(session);
         const id = `card-${randomUUID()}`;
-        session.card = { id, answer };
+        session.card = { id, answer, withdraw };
         emit({
           type: "session.permission", sessionId: session.id,
           request: {
@@ -2269,10 +2302,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         });
       }
 
-      function closeCard(session: Session) {
+      function closeCard(session: Session, answered = false) {
         const { card } = session;
         if (!card) return;
         session.card = undefined;
+        if (!answered) card.withdraw?.();
         emit({ type: "session.permission_resolved", sessionId: session.id, permissionId: card.id });
       }
 
@@ -2284,8 +2318,12 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         void review.close?.();
       }
 
+      /** A reviewer runs in Plan mode, which keeps it from making changes. */
+      const readsOnly = ({ provider }: Candidate, providers: ProviderMap | null) => translateMode("plan", providerModesOf(provider, providers?.get(provider))).effective === "plan";
+
       /** Finds what to review and who can. Throws a ChangesError, in words for the chat, when there is no review. */
       async function prepareReview(session: Session, values: RoutingValues, trigger: PreparedReview["trigger"], focus?: string): Promise<PreparedReview & { scope: string }> {
+        const request = session.state.lastRequest;
         if (!deps.reviewsDir) throw new ChangesError("reviews are not available here");
         const api = deps.host();
         const [providers, usage] = await Promise.all([knownProviders(api), currentUsage(api), ledger.ready]);
@@ -2294,12 +2332,27 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const builder = binding && (agent?.model ? `${providerOf(binding.target)}/${agent.model}` : binding.target);
         // A long turn is judged by what it left uncommitted, not by an earlier plan.
         const built = trigger !== "turn" && session.state.built?.tree && session.state.built.store && existsSync(session.state.built.store) ? session.state.built : undefined;
-        const { candidates, problem } = planReview(values, {
+        const context = {
           ...(builder ? { builder } : {}),
           ...(built ? { planner: built.planner } : {}),
           ...(built?.tierId ?? binding?.tierId ? { tierId: built?.tierId ?? binding?.tierId } : {}),
-        }, planOptions(values, { hasImages: false, providers, usage }));
+        };
+        const { candidates: available, problem } = planReview(values, context, planOptions(values, { hasImages: false, providers, usage }));
         if (problem) throw new ChangesError(problem);
+        // An explicit approval covers only the exact model named on its card, including on retry.
+        const approvalContext = trigger === "turn" || (trigger === "build" && values.review === "ask") ? context : undefined;
+        let candidates = available;
+        if (approvalContext) {
+          candidates = [];
+          for (const candidate of available) {
+            if (!readsOnly(candidate, providers)) continue;
+            const target = await resolveModel(api, candidate.target, providers?.get(candidate.provider)?.models).catch(() => null);
+            if (!target) continue;
+            candidates = [{ ...candidate, target }];
+            break;
+          }
+          if (!candidates.length) throw new ChangesError("no model in the review tier can review without making changes");
+        }
         const store = built?.store ?? join(deps.reviewsDir, randomUUID());
         try {
           const repository = await openRepository(session.cwd, store);
@@ -2307,7 +2360,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             ? { ...(await changesBetween(repository, built.tree!, await snapshot(repository))), scope: "what changed since the plan was approved" }
             : await pendingChanges(repository);
           if (!changes.files.length) throw new ChangesError(built ? "nothing changed since the plan was approved" : "there are no changes to review");
-          return { trigger, repository, changes, scope: changes.scope, candidates, providers, ...(built ? { built } : {}), ...(focus ? { focus } : {}) };
+          return { trigger, repository, changes, scope: changes.scope, candidates, providers, request, approvalContext, ...(built ? { built } : {}), ...(focus ? { focus } : {}) };
         } catch (error) {
           if (!built) void rm(store, { recursive: true, force: true }).catch(() => undefined);
           throw error;
@@ -2326,7 +2379,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       const count = (number: number, noun: string) => `${number} ${noun}${number === 1 ? "" : "s"}`;
 
       /** After an approved plan was built: reviews it, offers to, or does nothing, as the settings say. */
-      async function afterBuild(session: Session) {
+      async function afterBuild(session: Session, turnId: string) {
         const values = await readSettings().catch(() => null);
         if (!values || values.review === "off" || session.review || (values.review === "ask" && !has("permission"))) return;
         let prepared: Awaited<ReturnType<typeof prepareReview>>;
@@ -2338,8 +2391,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         if (sessions.get(session.id) !== session || session.review) return;
         if (values.review === "auto") return startReview(session, prepared);
-        // A message sent meanwhile moved the chat on; the command is still there for later.
-        if (session.active) return;
+        // A message sent meanwhile moved the chat on, and may have edited files of its own; the command is still there for later.
+        if (session.active || session.lastFinished !== turnId) return;
         const target = prepared.candidates[0]!.target;
         const reviewer = modelLabel(prepared.providers, target);
         showCard(
@@ -2353,16 +2406,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       /** After a long turn that edited many files without an approved plan: offers a review, and never starts one. */
-      async function offerReview(session: Session) {
+      async function offerReview(session: Session, turnId: string) {
         const values = await readSettings().catch(() => null);
         if (!values || values.review === "off" || session.review || session.state.reviewDeclined || !has("permission")) return;
-        const prepare = () => prepareReview(session, values, "turn");
         // No changes left to review, or no one to do it: nobody asked, so nothing is said.
-        const prepared = await prepare().catch(() => null);
+        const prepared = await prepareReview(session, values, "turn").catch(() => null);
         if (!prepared) return;
-        // The card can stay open for long, so the changes are read again when it is answered.
-        forget(prepared);
-        if (sessions.get(session.id) !== session || session.review || session.active || session.card) return;
+        // Keep the immutable Git snapshot with the offer until it is used or withdrawn.
+        if (sessions.get(session.id) !== session || session.review || session.active || session.card || session.lastFinished !== turnId) return forget(prepared);
         const target = prepared.candidates[0]!.target;
         const reviewer = modelLabel(prepared.providers, target);
         showCard(
@@ -2371,15 +2422,15 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           [{ id: "review", label: `Review with ${reviewer}` }], "Skip",
           (action) => {
             if (action !== "review") {
+              forget(prepared);
               session.state = { ...session.state, reviewDeclined: true };
               persist(session);
               return;
             }
-            void prepare().then(
-              (fresh) => (sessions.get(session.id) === session && !session.review ? startReview(session, fresh) : forget(fresh)),
-              (error: unknown) => chatNote(session, "info", skipReview(session, "turn", error)),
-            );
+            if (session.review) return forget(prepared);
+            startReview(session, prepared);
           },
+          () => forget(prepared),
         );
       }
 
@@ -2421,11 +2472,26 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       /** Runs the review to its end and returns what shows its result. */
       async function performReview(session: Session, review: RunningReview, prepared: PreparedReview): Promise<() => void> {
-        const { changes, repository, candidates, providers, trigger, built, focus } = prepared;
+        const { changes, repository, candidates, trigger, built, focus, approvalContext } = prepared;
+        let { providers } = prepared;
         const copy = join(repository.store, `copy-${randomUUID()}`);
         const failures: string[] = [];
         const exhausted = new Set<string>();
         try {
+          if (approvalContext) {
+            // Refresh eligibility without substituting a different recipient for the approved one.
+            const api = deps.host();
+            const [values, catalog, usage] = await Promise.all([readSettings(), knownProviders(api), readings.usageFresh(api)]);
+            providers = catalog;
+            const eligible = planReview(values, approvalContext, planOptions(values, { hasImages: false, providers, usage }));
+            const approved = candidates[0]!;
+            const entry = eligible.candidates.find((item) => item.entryId === approved.entryId && item.provider === approved.provider);
+            const target = entry && await resolveModel(api, entry.target, providers?.get(entry.provider)?.models).catch(() => null);
+            if (values.review === "off" || target !== approved.target) {
+              const reason = values.review === "off" ? "reviews are off" : eligible.problem ?? `${approved.target} is no longer eligible. Use /cross-review to request a new review`;
+              return () => chatNote(session, "info", skipReview(session, trigger, new ChangesError(reason)));
+            }
+          }
           await mkdir(copy, { recursive: true, mode: 0o700 });
           await copyTo(repository, changes.to, copy);
           for (const candidate of candidates) {
@@ -2435,7 +2501,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const maker = makerOf(model, providers) ?? "Unknown";
             const name = modelLabel(providers, model);
             const start = delegateConfig(session, candidate, model, providers, { mode: "plan", thinking: DEFAULT_THINKING, speed: DEFAULT_SPEED });
-            if (translateMode("plan", providerModesOf(candidate.provider, providers?.get(candidate.provider))).effective !== "plan") {
+            if (!readsOnly(candidate, providers)) {
               failures.push(`${name} has no Plan mode to keep it from making changes`);
               continue;
             }
@@ -2454,7 +2520,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             }
             const began = Date.now();
             const result = await runReview(handle, reviewPrompt({
-              changes, ...(built ? { request: built.request, plan: built.plan } : session.state.lastRequest ? { request: session.state.lastRequest } : {}), ...(focus ? { focus } : {}),
+              changes, ...(built ? { request: built.request, plan: built.plan } : prepared.request ? { request: prepared.request } : {}), ...(focus ? { focus } : {}),
             }), deps.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS, candidate.provider).catch((error: unknown) => ({ error: `failed: ${describeError(error)}` }));
             await reviewer.close();
             if (review.canceled) break;
@@ -2522,10 +2588,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         };
         // Claude builds in the turn that planned, whose message went to the planning model.
         if (!ownTurn) {
-          turn.tookMessage ??= { binding: turn.binding!, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
+          turn.tookMessage ??= { binding: turn.binding!, legModel: turn.legModel, ...(turn.tierName ? { tierName: turn.tierName } : {}) };
           endLeg(turn);
         }
         turn.binding = binding;
+        turn.legModel = started.model;
         turn.tierName = tier?.name;
         const { choice } = session.state;
         session.state = {
@@ -2681,10 +2748,16 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       async function recover(session: Session, turn: Turn, delegate: AgentHandle, work: Work) {
         const refreshed = await delegate.refresh().catch(() => null);
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
-        const agent = refreshed?.agent as { activeTurn?: unknown; lastError?: string | null } | undefined;
+        const agent = refreshed?.agent as { activeTurn?: { turnId?: string } | null; lastError?: string | null } | undefined;
         if (agent && turn.sent && !agent.activeTurn) {
           finishDelegateTurn(session, turn, work, agent.lastError);
           return;
+        }
+        // The gap can have swallowed the turn's start. What runs now is this turn, unless it is an earlier one still ending.
+        const turnId = agent?.activeTurn?.turnId;
+        if (turn.sent && !turn.sawStart && turnId && turnId !== turn.staleTurnId && turnKey(delegate, turnId) !== session.endedTurnId && !session.stoppedTurnIds.has(turnKey(delegate, turnId))) {
+          turn.sawStart = true;
+          turn.delegateTurnId ??= turnId;
         }
         note(session, turn, `restored:${randomUUID()}`, "warning", "Auto reconnected to the delegate. Some output may be missing here; the delegate chat has all of it.");
       }
@@ -2844,6 +2917,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (turn.moved || turn.tookMessage) endLeg(turn);
           turn.delegate = delegate;
           turn.binding = resolved.binding;
+          turn.legModel = resolved.started?.model ?? resolved.previousModel ?? resolved.binding.target;
           turn.tierName = resolved.tierName;
           turn.staleTurnId = resolved.staleTurnId;
           turn.delegateTurnId = undefined;
@@ -3167,7 +3241,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         }
         const { card } = session;
         if (card?.id === input.permissionId) {
-          closeCard(session);
+          closeCard(session, true);
           card.answer(input.response.behavior === "allow" ? input.response.selectedActionId : undefined);
           return;
         }
@@ -3293,6 +3367,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             clearInterval(session.active?.watchdog);
             session.active?.unsubscribe?.();
             session.openPlan?.unsubscribe?.();
+            session.card?.withdraw?.();
             cancelReview(session);
           }
           sessions.clear();

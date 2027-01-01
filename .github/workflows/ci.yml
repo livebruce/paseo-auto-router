@@ -33,6 +33,8 @@ jobs:
         working-directory: plugin
       - run: npm test
         working-directory: plugin
+      - name: Test the end-to-end harness
+        run: node --test test/e2e/harness.test.mjs
       - name: Typecheck the fixture plugin
         run: plugin/node_modules/.bin/tsc -p test/fixture-providers/tsconfig.json --noEmit
 
