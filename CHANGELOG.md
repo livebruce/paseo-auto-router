@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.1
 
 - A review you approve uses the model, request and workspace snapshot from the offer. Auto offers only models that have Plan mode, and skips the review if the approved one can no longer do it. Late edits from earlier turns no longer trigger review offers, and an offer is dropped once a later turn has run.
 - The classifier requires Plan mode. Its fallback stays in the easiest tier, respects each entry’s usage limit and skips missing defaults.
