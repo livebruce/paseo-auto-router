@@ -47,9 +47,8 @@ function answeredBy(log, provider, text) {
 const settingsFile = join(scratch.home, "plugin-settings/auto-router/routing.json");
 const setRouting = (values, version = 3) => writeFileSync(settingsFile, JSON.stringify({ version, values }));
 
-function delegatesOf(autoId) {
-  return agents().filter((agent) => inspect(idOf(agent)).ParentAgentId === autoId);
-}
+/** One call, since inspecting every agent takes longer than a slow turn once the suite has made many. */
+const delegatesOf = (autoId) => json("agent", "ls", "--global", "--label", `paseo.parent-agent-id=${autoId}`);
 
 /** Builders and reviewers by other makers, and balancing. Part of its own, on its own daemon. */
 async function makersAndBalance() {
@@ -853,7 +852,7 @@ async function scenarios() {
 
   command(["agent", "archive", autoId]);
   await eventually(
-    () => agents().filter((agent) => inspect(idOf(agent)).ParentAgentId === autoId).length === 0,
+    () => delegatesOf(autoId).length === 0,
     "Auto's delegates to be archived with it",
   );
   console.log("PASS: archiving Auto archived its delegates");
