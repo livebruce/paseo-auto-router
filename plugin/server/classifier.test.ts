@@ -244,7 +244,7 @@ describe("a waiting helper over time", () => {
     const { api, created } = fakeApi(ok);
     warmClassifier(api, values, providers);
     await vi.advanceTimersByTimeAsync(WARM_FOR_MS - 1_000);
-    expect(classifierReady(api, values, providers)).toBe(true);
+    expect(classifierReady(api, values, providers)).toBe("ready");
     await vi.advanceTimersByTimeAsync(2_000);
     const verdict = await classify({ api, values, providers, text: "a" });
     expect(verdict).toMatchObject({ cold: true, answered: true, reason: expect.stringMatching(/ while it started$/) });
@@ -276,10 +276,29 @@ describe("a waiting helper over time", () => {
     expect(created).toHaveLength(4);
     expect(created.every((helper) => helper.archived)).toBe(true);
     working = true;
-    expect(classifierReady(api, values, providers)).toBe(false);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    warmClassifier(api, values, providers);
     await vi.advanceTimersByTimeAsync(1);
-    expect(classifierReady(api, values, providers)).toBe(true);
+    expect(classifierReady(api, values, providers)).toBe("ready");
     expect(created).toHaveLength(5);
+  });
+
+  it("lets a question wait for a helper, but not after one failed to start", async () => {
+    let working = true;
+    const { api, created } = fakeApi(async () => (working ? ok() : { status: "error", lastMessage: null, error: "offline" }), [], 1_000);
+    expect(classifierReady(api, values, null)).toBe("wait");
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    expect(created).toEqual([]);
+    warmClassifier(api, values, providers);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(classifierReady(api, values, providers)).toBe("ready");
+    await vi.advanceTimersByTimeAsync(WARM_FOR_MS);
+    expect(classifierReady(api, values, providers)).toBe("wait");
+    working = false;
+    warmClassifier(api, values, providers);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(classifierReady(api, values, providers)).toBe("skip");
   });
 
   it("gives up on a helper that hangs while starting", async () => {
@@ -429,6 +448,32 @@ describe("a classifier without quota", () => {
     expect(classifierFor(mixed, both, null)).toBe(mixed);
   });
 
+  it("never widens the search beyond the easiest tier or ignores its entry limit", () => {
+    const limited = structuredClone(mixed);
+    limited.tiers.at(-1)!.entries[1]!.quotaThreshold = 70;
+    expect(classifierFor(limited, both, usage(99, 80))).toBe(limited);
+    limited.tiers.at(-1)!.entries.pop();
+    expect(classifierFor(limited, both, usage(99))).toBe(limited);
+  });
+  it.each(["no Plan mode", "no default model"])("skips a fallback with %s", async (reason) => {
+    const custom = {
+      ...other,
+      provider: "custom",
+      modes: [{ id: reason === "no Plan mode" ? "full-access" : "plan" }],
+      defaultModeId: "full-access",
+      models: reason === "no default model" ? [] : other.models,
+    };
+    const catalog = new Map(both).set("custom", custom);
+    const configured = structuredClone(mixed);
+    configured.tiers.at(-1)!.entries.unshift({ ...mixed.tiers[1]!.entries[0]!, id: "custom", provider: "custom", model: "" });
+    expect(chosen([configured, catalog, usage(99)])).toBe("codex/mini");
+    configured.classifier.provider = "custom";
+    configured.classifier.model = "";
+    const { api, created } = fakeApi(async () => ({ status: "idle", lastMessage: "Simple" }));
+    expect((await classify({ api, values: configured, providers: catalog, text: "secret" })).answered).toBe(false);
+    expect(created).toEqual([]);
+  });
+
   it("is asked all the same when nothing else has quota or is ready", () => {
     expect(classifierFor(mixed, both, usage(97, 99))).toBe(mixed);
     expect(classifierFor(mixed, providers as never, usage(97))).toBe(mixed);
@@ -485,6 +530,38 @@ describe("the question after a pause", () => {
     expect(escalationPrompt("Fix the typo", { current: complex, harder: [], easier: [simple], thinking: false })).not.toContain('"escalate":true');
   });
 
+  it.each([
+    '{"escalate":true,"escalate":false}',
+    '{"escalate":false,"escalate":true,"tier":"Complex"}',
+    '{"escalate":true,"tier":"Complex","why":{"escalate":false}}',
+    '{"escalate":true,"tier":"Complex","easier":{"tier":"Simple"}}',
+    '{"escalate":true,"tier":"Complex","why":[]}',
+    '{"escalate":true,"tier":"Complex","easier":"Simple"}',
+    '{"escalate":false} {"escalate":true}',
+    '{"escalate":false}\n{"escalate":true,"tier":"Complex","why":"big',
+    '{"escalate":true,"tier":"Complex"}\n{"escalate":false',
+  ])("rejects ambiguous decisions without counting them as stays (%s)", async (reply) => {
+    expect(await ask(reply)).toMatchObject({ answered: false, failure: "bad-reply", tier: null });
+  });
+
+  it.each([
+    ["in a code fence", (json: string) => "```json\n" + json + "\n```"],
+    ["after a few words", (json: string) => `Here is my answer: ${json}`],
+  ])("reads one decision %s", async (_, wrap) => {
+    expect((await ask(wrap('{"escalate":true,"tier":"Complex","why":"design: {sync}"}'))).tier?.id).toBe("complex");
+    expect(await ask(wrap('{"escalate":false}'))).toMatchObject({ answered: true, tier: null });
+    expect(await ask(wrap('{"escalate":false} {"escalate":true}'))).toMatchObject({ answered: false, failure: "bad-reply" });
+  });
+
+  it("reads a clear answer with more in it than was asked for", async () => {
+    const top = { current: complex, harder: [], easier: [] };
+    expect(await ask('{"escalate":false,"why":"small follow-up"}')).toMatchObject({ tier: null, answered: true });
+    expect(await ask('{"escalate":false}\nIt is a small follow-up.')).toMatchObject({ tier: null, answered: true });
+    expect((await ask('{"escalate":false,"easier":"Simple","confidence":0.9}')).tier?.id).toBe("simple");
+    expect((await ask('{"escalate":true,"tier":"Complex","why":null}')).tier?.id).toBe("complex");
+    expect((await ask('{"escalate":true,"tier":"Complex"}', top)).tier?.id).toBe("complex");
+  });
+
   it("takes an easier tier, a harder one or neither", async () => {
     expect((await ask('{"easier":"simple","why":"typo"}')).tier?.id).toBe("simple");
     expect((await ask('{"escalate":true,"tier":"Complex"}')).tier?.id).toBe("complex");
@@ -494,5 +571,34 @@ describe("the question after a pause", () => {
   it("does not take a tier from the wrong side, or more thinking that is not on offer", async () => {
     expect((await ask('{"easier":"Complex"}')).tier).toBeNull();
     expect((await ask('{"escalate":true}', { current: complex, harder: [], thinking: false })).tier).toBeNull();
+  });
+});
+
+describe("the new-task question", () => {
+  const ask = (lastMessage: string) => {
+    closeClassifiers();
+    return classify({ api: fakeApi(async () => ({ status: "idle", lastMessage })).api, values, providers, text: "Now design the sync", resume: { task: "Fix the typo", lastRequest: "Fix the typo" } });
+  };
+
+  it.each([
+    '{"decision":"new-task","tier":"Complex"}',
+    '```json\n{"decision":"new-task","tier":"complex"}\n```',
+    'My answer: {"decision":"new-task","tier":"Complex","why":"design"}',
+  ])("moves on one clear answer (%s)", async (reply) => {
+    expect(await ask(reply)).toMatchObject({ answered: true, tier: { id: "complex" } });
+  });
+
+  it.each(['{"decision":"continue"}', '{"decision":"continue","tier":"Medium"}'])("counts staying as an answer (%s)", async (reply) => {
+    expect(await ask(reply)).toMatchObject({ answered: true, tier: null });
+  });
+
+  it.each([
+    "not sure",
+    '{"decision":"new-task","tier":"Enormous"}',
+    '{"decision":"new-task","decision":"continue","tier":"Complex"}',
+    '{"decision":"new-task","tier":"Complex"}\n{"decision":"continue"',
+    '{"decision":"new-task","tier":"Complex"}\nCorrection: continue.',
+  ])("does not move on anything else (%s)", async (reply) => {
+    expect(await ask(reply)).toMatchObject({ answered: false, failure: "bad-reply", tier: null });
   });
 });

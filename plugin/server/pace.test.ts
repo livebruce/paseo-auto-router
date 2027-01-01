@@ -40,9 +40,19 @@ describe("how fast a quota fills", () => {
     expect(pace.add(reading(0, 10), at(5))).toEqual([]);
     expect(pace.add(reading(10, 10), at(10))).toEqual([]);
     expect(pace.add(reading(200, 40), at(200))).toEqual([]);
-    pace.clear();
+    pace.clear(at(205));
     pace.add(reading(210, 50, at(215)), at(210));
     expect(pace.add(reading(220, 60, at(500)), at(220))).toEqual([]);
+  });
+
+  it("discards the baseline and any pending history when cleared", async () => {
+    const pace = new QuotaPace(async () => [{ quota: "claude", window: "five_hour", rose: 30, ms: 15 * MINUTE, at: NOW }]);
+    pace.add(reading(0, 10), at(0));
+    pace.clear(at(12));
+    await Promise.resolve();
+    pace.add(reading(0, 10), at(13));
+    expect(pace.add(reading(15, 40), at(15))).toEqual([]);
+    expect(pace.perHour("claude", "five_hour", at(15))).toBeUndefined();
   });
 
   it("starts from the log, forgets after a week and can be cleared", async () => {

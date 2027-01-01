@@ -55,6 +55,84 @@ export const ROUTING_V1 = {
   handoffBudgetChars: 24000,
 };
 
+/** Include every enabled tier entry and any separate classifier used by the saved settings. */
+export function configuredProviders(values) {
+  const providers = new Set((values.tiers ?? []).flatMap((tier) => (tier.entries ?? []).filter((entry) => entry.enabled !== false).map((entry) => entry.provider)));
+  if (values.classifier?.mode === "model") providers.add(values.classifier.provider);
+  return [...providers];
+}
+
+/** An errored agent will never produce the plan or file the live test is waiting for. */
+export function checkAgent(agent, label) {
+  if (agent.status === "error") throw Object.assign(new Error(`${label}: ${agent.lastError ?? "agent failed"}`), { fatal: true });
+  return agent;
+}
+
+/** True when a provider refused work because the login's usage ran out, which says nothing about Auto. */
+export const outOfUsage = (error) => /hit your [\w -]*limit|usage limit|quota (?:exceeded|reached|exhausted)|RESOURCE_EXHAUSTED/i.test(String(error?.message ?? error));
+
+/**
+ * Runs a live suite's checks. One that fails because a login is out of usage is BLOCKED, and so is
+ * every later check that needs the same provider; the others still run. `finish` sets the exit code:
+ * 1 when a check failed, 3 when some were only blocked, so a blocked run never passes for a full one.
+ */
+export function liveChecks({ log = console.log, error: logError = console.error } = {}) {
+  const spent = new Set();
+  const counts = { failed: 0, blocked: 0 };
+  const blocked = (name, why) => {
+    counts.blocked += 1;
+    log(`BLOCKED: ${name}: ${why}`);
+  };
+  const report = (name, error, provider) => {
+    if (outOfUsage(error)) {
+      if (provider) spent.add(provider);
+      return blocked(name, error.message.split("\n")[0].slice(0, 200));
+    }
+    counts.failed += 1;
+    log(`FAIL: ${name}: ${error.message.split("\n")[0]}`);
+    logError(error);
+  };
+  return {
+    counts,
+    report,
+    spent: (provider) => spent.has(provider),
+    /** Returns whether `run` passed. Name the provider whose usage a check spends last. */
+    async check(name, providers, run) {
+      const out = providers.find((provider) => spent.has(provider));
+      if (out) {
+        blocked(name, `${out} is out of usage`);
+        return false;
+      }
+      try {
+        await run();
+        return true;
+      } catch (error) {
+        report(name, error, providers.at(-1));
+        return false;
+      }
+    },
+    finish() {
+      if (counts.failed || counts.blocked) console.error(`\n${counts.failed} failed, ${counts.blocked} blocked by a usage limit`);
+      process.exitCode = counts.failed ? 1 : counts.blocked ? 3 : process.exitCode;
+    },
+  };
+}
+
+/** The suite owns cleanup only once both the browser and the page are ready. */
+export async function openBrowser(scratch, chromium) {
+  const executablePath = process.env.PASEO_E2E_CHROME ?? (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath, headless: true });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+    return { browser, page };
+  } catch (error) {
+    await Promise.allSettled([scratch.stop(), browser?.close()]);
+    throw error;
+  }
+}
+
 async function loopbackAddress() {
   const server = createServer();
   server.listen(0, "127.0.0.1");
@@ -169,12 +247,13 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     await start();
   }
 
-  /** `keeps` names providers whose sessions Auto may move to another model, from now on. */
-  async function restart(keeps = keepsConversation) {
+  /** `keeps` names providers whose sessions Auto may move to another model, from now on. `between` runs while the daemon is down. */
+  async function restart(keeps = keepsConversation, between) {
     keepsConversation = keeps;
     const previous = daemon.pid;
     await closeClient();
     await stop();
+    await between?.();
     await start();
     assert.notEqual(daemon.pid, previous);
   }

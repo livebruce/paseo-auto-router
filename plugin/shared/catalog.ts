@@ -63,11 +63,16 @@ const KEEP_USAGE_MS = 24 * 60 * 60_000;
 
 /** One account's usage as Paseo 0.23 reports it, as far as Auto reads it. */
 export interface UsageReport {
+  id?: string;
   sourceId: string;
   /** When Paseo last asked, whether or not that worked. */
   fetchedAt: string;
   /** When the reading in `report` was taken, if a later try failed. */
   successfulAt?: string;
+  /** Set when Paseo fetches this source only on an explicit refresh, as for Antigravity. */
+  refresh?: "automatic" | "manual";
+  /** False when Paseo marks the source's provider disabled or inactive. */
+  defaultEnabled?: boolean;
   /** The providers that run on this account. */
   providerInstances?: ReadonlyArray<{ id: string }>;
   report: { status: string; windows?: readonly UsageWindowInfo[] };
@@ -91,15 +96,40 @@ export function usageFromReports(reports: readonly UsageReport[], now = Date.now
 }
 
 interface UsageHost {
-  usage?: { list(): Promise<{ reports: readonly unknown[] }> };
+  usage?: { list(options?: { reportIds?: string[]; forceRefresh?: boolean }): Promise<{ reports: readonly unknown[] }> };
   providers: { listUsage(): Promise<{ providers: readonly unknown[] }> };
 }
 
-/** The host's usage: from Paseo 0.23's dated reports, or the older list, which has no dates. Never forces a new reading. */
-export async function hostUsage(host: unknown): Promise<UsageInfo[]> {
+/** The host's usage: from Paseo 0.23's dated reports, or the older list, which has no dates. Never forces a new reading unless `refreshManual` asks for manual sources that are missing or stale. */
+export async function hostUsage(
+  host: unknown,
+  options?: { refreshManual?: boolean | ReadonlySet<string>; now?: number },
+): Promise<UsageInfo[]> {
   const { usage, providers } = host as UsageHost;
-  if (typeof usage?.list === "function") return usageFromReports((await usage.list()).reports as UsageReport[]);
-  return [...((await providers.listUsage()).providers as UsageInfo[])];
+  if (typeof usage?.list !== "function") return [...((await providers.listUsage()).providers as UsageInfo[])];
+  const listed = (await usage.list()).reports as UsageReport[];
+  if (!options?.refreshManual) return usageFromReports(listed, options?.now);
+  const now = options.now ?? Date.now();
+  const isOwn = ({ sourceId, providerInstances }: UsageReport) => providerInstances?.some(({ id }) => id === sourceId) ?? false;
+  const preferred = new Map<string, UsageReport>();
+  for (const report of listed) {
+    const known = preferred.get(report.sourceId);
+    if (!known || (isOwn(report) && !isOwn(known))) preferred.set(report.sourceId, report);
+  }
+  const reportIds: string[] = [];
+  for (const entry of preferred.values()) {
+    if (options.refreshManual !== true && !options.refreshManual.has(entry.sourceId)) continue;
+    if (entry.refresh !== "manual" || typeof entry.id !== "string" || entry.id.length === 0 || entry.defaultEnabled === false) continue;
+    const readAt = entry.report.status === "available" ? Date.parse(entry.successfulAt ?? entry.fetchedAt) : NaN;
+    if (Number.isFinite(readAt) && now - readAt <= STALE_MS) continue;
+    reportIds.push(entry.id);
+  }
+  if (reportIds.length === 0) return usageFromReports(listed, now);
+  const refreshed = (await usage.list({ reportIds, forceRefresh: true }).catch(() => ({ reports: [] }))).reports as UsageReport[];
+  if (refreshed.length === 0) return usageFromReports(listed, now);
+  const byId = new Map(refreshed.filter((entry) => typeof entry.id === "string" && entry.id.length > 0).map((entry) => [entry.id!, entry]));
+  const merged = listed.map((entry) => (entry.id && byId.has(entry.id) ? byId.get(entry.id)! : entry));
+  return usageFromReports(merged, options.now ?? Date.now());
 }
 
 /**

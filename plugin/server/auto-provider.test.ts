@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as changes from "./changes";
 import { closeClassifiers } from "./classifier";
 import { Outages } from "./outages";
 import { createPatternTester } from "./pattern";
@@ -19,9 +20,11 @@ import contribute from "../index.server";
 beforeEach(() => closeClassifiers());
 afterEach(() => void vi.restoreAllMocks());
 /** Moves the clock on, without waiting. */
+const realNow = Date.now.bind(Date);
+/** Moves the clock on. Calls add up. */
 function later(ms: number) {
-  const now = Date.now.bind(Date);
-  vi.spyOn(Date, "now").mockImplementation(() => now() + ms);
+  const ahead = Date.now() - realNow() + ms;
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + ahead);
 }
 
 type Listener = (payload: { event: Record<string, unknown> }) => void;
@@ -45,6 +48,8 @@ class FakeAgent {
   configFails = 0;
   configGate?: Promise<void>;
   answerError?: Error;
+  answerGate?: Promise<void>;
+  answerStarted = false;
   labels: Record<string, string> = {};
   title = "";
   deleteError?: Error;
@@ -142,6 +147,8 @@ class FakeAgent {
         Object.assign(agent.options, patch);
       },
       async respondToPermission(answer: unknown) {
+        agent.answerStarted = true;
+        if (agent.answerGate) await agent.answerGate;
         if (agent.answerError) throw agent.answerError;
         agent.answers.push(answer);
       },
@@ -219,16 +226,18 @@ async function setup({
   values = VALUES,
   create,
   classifierReply = null,
+  helperGate,
   watchIntervalMs,
   refreshError,
   usage = [],
+  listUsageReports,
   snapshot = () => PROVIDERS,
   modesWaitMs,
   modern = false,
   reviewer,
   reviewsDir,
   outages,
-}: { outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+}: { helperGate?: Promise<void>; outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; listUsageReports?: (options?: { reportIds?: string[]; forceRefresh?: boolean }) => Promise<{ reports: unknown[] }>; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -245,6 +254,7 @@ async function setup({
         if (input.background) {
           const helper = new FakeAgent(`helper${++count}`, input.config);
           helper.reply = classifierReply;
+          if (helperGate) helper.runGate = helperGate;
           helper.modern = modern;
           helpers.push(helper);
           return helper.handle();
@@ -282,6 +292,7 @@ async function setup({
       listUsage: async () => ({ providers: usage }),
       listModels: async () => ({ models: [] }),
     },
+    ...(listUsageReports ? { usage: { list: listUsageReports } } : {}),
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
   const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(outages ? { outages } : {}), ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
@@ -307,7 +318,7 @@ async function setup({
   const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
   const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
   const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
-  return { recorded, agents, created, reviewers, workspaces, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+  return { connection, recorded, agents, created, reviewers, workspaces, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
 }
 
 async function until(check: () => boolean, label = "condition") {
@@ -354,6 +365,29 @@ describe("resume routing", () => {
     };
     return { ...t, delegate, choice, answer };
   }
+
+  it("suppresses the hint after declining a new-task switch", async () => {
+    const t = await resume({ reply: '{"decision":"new-task","tier":"Complex"}' });
+    await t.prompt("next", "plan the migration");
+    await until(() => !!t.choice());
+    await t.answer("keep");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.notes().join("")).not.toContain("/reroute Complex");
+  });
+
+  it("gives no hint for a tier declined as a new task on later messages either", async () => {
+    const t = await resume({ reply: '{"decision":"new-task","tier":"Complex"}' });
+    await t.prompt("next", "plan the migration");
+    await until(() => !!t.choice());
+    await t.answer("keep");
+    await until(() => t.delegate.sent.length === 1);
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await new Promise((done) => setTimeout(done, 5));
+    await t.prompt("later", "revise the plan");
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.notes().join("")).not.toContain("/reroute Complex");
+  });
 
   it("waits for approval before switching for a new task after inactivity", async () => {
     const t = await resume({ reply: '{"decision":"new-task","tier":"Complex"}' });
@@ -615,9 +649,29 @@ describe("tier escalation", () => {
 
   const settle = () => new Promise((done) => setTimeout(done, 5));
 
-  it("skips the check, without delay, while no helper is ready", async () => {
+  it("waits for a helper when none is there, as after a daemon restart", async () => {
     const t = await chat("auto", yes);
     closeClassifiers();
+    await t.prompt("next", LONG);
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+    expect(t.recorded[0]).toMatchObject({ type: "classify", outcome: "answered", cold: true });
+  });
+
+  it("waits for a helper that is still starting", async () => {
+    const warm = gate();
+    const t = await chat("auto", yes, warm.promise);
+    await t.prompt("next", LONG);
+    await settle();
+    expect(t.delegate.sent).toEqual([]);
+    warm.release();
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.recorded[0]).toMatchObject({ type: "classify", outcome: "answered", cold: true });
+  });
+
+  it("skips the check, without delay, after a helper could not start", async () => {
+    const t = await chat("auto", yes, Promise.reject(new Error("offline")));
+    await until(() => t.helpers.every((helper) => helper.archived));
     await t.prompt("next", LONG);
     await until(() => t.delegate.sent.length === 1);
     expect(t.created).toEqual([]);
@@ -687,11 +741,11 @@ describe("tier escalation", () => {
     expect(stays.notes().join("\n")).not.toContain("/reroute");
   });
 
-  async function chat(escalate: "off" | "ask" | "auto", reply: string) {
+  async function chat(escalate: "off" | "ask" | "auto", reply: string, helperGate?: Promise<void>) {
     const values = RoutingValuesSchema.parse({
       ...VALUES, escalate, classifier: { mode: "model", provider: "claude", model: "opus" },
     });
-    const t = await setup({ values, classifierReply: reply });
+    const t = await setup({ values, classifierReply: reply, ...(helperGate ? { helperGate } : {}) });
     const delegate = new FakeAgent("existing", { provider: "codex/gpt", modeId: "auto" });
     t.agents.set(delegate.id, delegate);
     await t.open({
@@ -714,6 +768,50 @@ describe("tier escalation", () => {
     };
     return { ...t, delegate, choice, answer };
   }
+
+  it("does not count broken output", async () => {
+    const t = await chat("auto", 'I cannot decide whether to return "escalate":false or "escalate":true');
+    for (let i = 1; i <= 4; i++) {
+      await settle();
+      await t.prompt("p" + i, "Please also update the wording of the third button label");
+      await until(() => t.delegate.sent.length === i);
+      t.delegate.emit({ type: "turn_started", turnId: "t" + i });
+      t.delegate.emit({ type: "turn_completed", turnId: "t" + i });
+    }
+    const outcomes = t.recorded.flatMap((e) => (e.type === "classify" ? [e.outcome] : []));
+    expect(outcomes).toEqual(Array(4).fill("failed"));
+  });
+
+  it("does not suggest a declined tier on the next keyword", async () => {
+    const t = await chat("ask", '{"escalate":true,"tier":"Complex","why":"migration"}');
+    await t.prompt("p1", "plan the migration");
+    await until(() => !!t.choice());
+    await t.answer("keep");
+    await until(() => t.delegate.sent.length === 1);
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await settle();
+    await t.prompt("p2", "revise the plan");
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.notes().join("")).not.toContain("/reroute Complex");
+  });
+
+  it("expires the saved 1.9.0 pause after 30 minutes", async () => {
+    const values = RoutingValuesSchema.parse({ ...VALUES, escalate: "auto", classifier: { mode: "model", provider: "claude", model: "opus" } });
+    const t = await setup({ values, classifierReply: '{"escalate":false}' });
+    const delegate = new FakeAgent("old", { provider: "codex/gpt", modeId: "auto" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({
+      key: "old",
+      binding: { target: "codex/gpt", reason: "no keywords matched", delegateId: "old", tierId: "medium", entryId: "m1" },
+      lastActivityAt: Date.now() - 45 * 60_000,
+      escalationPace: { stays: 3, skip: 5 },
+    });
+    await settle();
+    await t.prompt("p1", "Design the multi-node storage migration and review every consumer of the old format");
+    await until(() => delegate.sent.length === 1);
+    expect(t.recorded[0]).toMatchObject({ type: "classify", outcome: "stay" });
+  });
 
   it("asks before moving to a harder tier, then sends only to the new model with a summary", async () => {
     const t = await chat("ask", yes);
@@ -1014,6 +1112,226 @@ describe("automatic quota recovery", () => {
       expect(t.created).toHaveLength(1);
     }
   });
+
+  const complexValues = (recovery: "auto" | "ask") => RoutingValuesSchema.parse({
+    recovery,
+    defaultTierId: "complex",
+    tiers: [{
+      id: "complex",
+      name: "Complex",
+      pick: "balance",
+      entries: [
+        { id: "c1", provider: "claude", model: "claude-opus-5-6" },
+        { id: "c2", provider: "codex", model: "gpt-6.3-astra" },
+        { id: "c3", provider: "antigravity", model: "gemini-4-carbon" },
+        { id: "c4", provider: "antigravity", model: "claude-opus-5-5" },
+      ],
+    }],
+  });
+  const complexProviders = [
+    { ...PROVIDERS[0]!, models: [{ id: "claude-opus-5-6", isDefault: true, thinkingOptions: [{ id: "medium" }] }] },
+    { ...PROVIDERS[1]!, models: [{ id: "gpt-6.3-astra", isDefault: true, thinkingOptions: [{ id: "medium" }] }] },
+    {
+      ...PROVIDERS[2]!,
+      models: [
+        { id: "gemini-4-carbon", isDefault: true, thinkingOptions: [{ id: "medium" }] },
+        { id: "claude-opus-5-5", thinkingOptions: [{ id: "medium" }] },
+      ],
+    },
+  ];
+  const antigravityFreshWindows = (now: number) => [
+    { id: "gemini-5h", label: "Gemini · 5h", usedPct: 13, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+    { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 28, resetsAt: new Date(now + 6 * 86_400_000).toISOString(), durationSeconds: 604_800 },
+    { id: "3p-5h", label: "Claude and GPT · 5h", usedPct: 38, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+    { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 69, resetsAt: new Date(now + 5 * 86_400_000).toISOString(), durationSeconds: 604_800 },
+  ];
+
+  it.each([
+    ["stale (>20 min old)", "stale"],
+    ["not fetched yet", "not_fetched"],
+  ] as const)("refreshes manual Antigravity usage and resumes on Gemini after Claude 5-hour limit (%s)", async (_label, mode) => {
+    const now = Date.now();
+    let claudeUsed = 63;
+    const forcedCalls: string[][] = [];
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        forcedCalls.push(options.reportIds ?? []);
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: claudeUsed, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "codex:acc",
+            sourceId: "codex",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "codex" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          mode === "stale"
+            ? {
+                id: "antigravity:acc",
+                sourceId: "antigravity",
+                refresh: "manual",
+                fetchedAt: new Date(now - 21 * 60_000).toISOString(),
+                successfulAt: new Date(now - 21 * 60_000).toISOString(),
+                providerInstances: [{ id: "antigravity" }],
+                report: { status: "available", windows: antigravityFreshWindows(now) },
+              }
+            : {
+                id: "antigravity:acc",
+                sourceId: "antigravity",
+                refresh: "manual",
+                fetchedAt: new Date(now).toISOString(),
+                providerInstances: [{ id: "antigravity" }],
+                report: { status: "not_fetched" },
+              },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("auto"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    await until(() => delegate.sent.length === 1);
+    claudeUsed = 100;
+    delegate.emit({ type: "turn_started", turnId: "orig" });
+    delegate.emit({ type: "turn_failed", turnId: "orig", error: "You've hit your 5-hour limit · resets 2pm (America/Los_Angeles)", code: "rate_limit" });
+    await until(() => t.created[0]?.sent.length === 1 || t.turnState("task").includes("failed"));
+    expect(forcedCalls).toEqual([["antigravity:acc"]]);
+    expect(t.created[0]?.config.provider).toBe("antigravity/gemini-4-carbon");
+    expect(t.turnState("task")).toEqual(["started"]);
+  });
+
+  it("refreshes manual Antigravity usage and offers Gemini in ask mode after Claude 5-hour limit", async () => {
+    const now = Date.now();
+    let claudeUsed = 63;
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: claudeUsed, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "not_fetched" },
+          },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("ask"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    await until(() => delegate.sent.length === 1);
+    claudeUsed = 100;
+    delegate.emit({ type: "turn_started", turnId: "orig" });
+    delegate.emit({ type: "turn_failed", turnId: "orig", error: "You've hit your 5-hour limit · resets 2pm (America/Los_Angeles)", code: "rate_limit" });
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    await until(() => cards().length === 1);
+    expect(cards()[0]!.actions!.map(({ label }) => label)).toContain("Continue on antigravity/gemini-4-carbon");
+    expect(listUsageReports).toHaveBeenCalledWith({ reportIds: ["antigravity:acc"], forceRefresh: true });
+  });
+
+  it("refreshes an unfetched manual alternative before sending when the current model is over its limit", async () => {
+    const now = Date.now();
+    const listUsageReports = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) {
+        return {
+          reports: [{
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "available", windows: antigravityFreshWindows(now) },
+          }],
+        };
+      }
+      return {
+        reports: [
+          {
+            id: "claude:acc",
+            sourceId: "claude",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "claude" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "Session", usedPct: 95, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "codex:acc",
+            sourceId: "codex",
+            fetchedAt: new Date(now).toISOString(),
+            successfulAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "codex" }],
+            report: { status: "available", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: new Date(now + 3 * 3_600_000).toISOString(), durationSeconds: 18_000 }] },
+          },
+          {
+            id: "antigravity:acc",
+            sourceId: "antigravity",
+            refresh: "manual",
+            fetchedAt: new Date(now).toISOString(),
+            providerInstances: [{ id: "antigravity" }],
+            report: { status: "not_fetched" },
+          },
+        ],
+      };
+    });
+    const t = await setup({ values: complexValues("ask"), snapshot: () => complexProviders, listUsageReports });
+    const delegate = new FakeAgent("existing", { provider: "claude/claude-opus-5-6", modeId: "default" });
+    t.agents.set(delegate.id, delegate);
+    await t.open({ key: "k", binding: { target: "claude/claude-opus-5-6", reason: "classifier", delegateId: delegate.id, tierId: "complex", entryId: "c1" } });
+    await t.prompt("task", "Continue investigating the router");
+    const cards = () => t.events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+    await until(() => cards().length === 1);
+    expect(cards()[0]!.title).toBe("Keep the model or switch?");
+    expect(cards()[0]!.description).toContain("antigravity/gemini-4-carbon");
+    expect(delegate.sent).toEqual([]);
+    expect(listUsageReports).toHaveBeenCalledWith({ reportIds: ["antigravity:acc"], forceRefresh: true });
+  });
 });
 
 describe("provider outages", () => {
@@ -1229,12 +1547,12 @@ describe("an easier tier after a pause", () => {
   const levels = [{ id: "medium" }, { id: "high" }];
   const MODELS = PROVIDERS.map((provider) => (provider.provider === "claude" ? { ...provider, models: [{ id: "opus", isDefault: true, thinkingOptions: levels }, { id: "sonnet", thinkingOptions: levels }] } : provider));
 
-  async function chat({ reply = easier, idle = 2 * HOUR, state = {}, medium = "claude", escalate = "auto", modern = true, usage = [] }: { reply?: string; idle?: number; state?: object; medium?: string; escalate?: string; modern?: boolean; usage?: UsageInfo[] } = {}) {
+  async function chat({ keyword = false, reply = easier, idle = 2 * HOUR, state = {}, medium = "claude", escalate = "auto", modern = true, usage = [] }: { keyword?: boolean; reply?: string; idle?: number; state?: object; medium?: string; escalate?: string; modern?: boolean; usage?: UsageInfo[] } = {}) {
     const values = RoutingValuesSchema.parse({
-      escalate, classifier: { mode: "model", provider: "codex", model: "gpt" }, defaultTierId: "medium",
+      escalate, classifier: { mode: "model", provider: "codex", model: "gpt" }, defaultTierId: keyword ? "complex" : "medium",
       tiers: [
         { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus" }] },
-        { id: "medium", name: "Medium", entries: [{ id: "m1", provider: medium, model: medium === "claude" ? "sonnet" : "gpt" }] },
+        { id: "medium", name: "Medium", keywords: keyword ? ["typo"] : [], entries: [{ id: "m1", provider: medium, model: medium === "claude" ? "sonnet" : "gpt" }] },
       ],
     });
     const t = await setup({ values, classifierReply: reply, modern, snapshot: () => MODELS, usage });
@@ -1252,6 +1570,81 @@ describe("an easier tier after a pause", () => {
     return { ...t, delegate, card, choose, data: () => t.persisted()!.persistence.data };
   }
 
+  it("remembers the manual move after an automatic upgrade", async () => {
+    const t = await chat();
+    await t.command("m1", "reroute", "medium go on");
+    await until(() => t.delegate.sent.length === 1);
+    expect(t.data().named).toBe(true);
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await new Promise((done) => setTimeout(done, 5));
+    t.helpers.forEach((h) => (h.reply = '{"escalate":true,"tier":"Complex","why":"migration"}'));
+    await t.prompt("m2", "plan the migration");
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.data().binding.tierId).toBe("complex");
+    t.delegate.emit({ type: "turn_started", turnId: "t2" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t2" });
+    await new Promise((done) => setTimeout(done, 5));
+    later(HOUR * 2);
+    await t.prompt("m3", SHORT);
+    await until(() => !!t.card() || t.delegate.sent.length === 3);
+    expect(t.card()).toBeUndefined();
+  });
+
+  it("may lower a tier again that Auto proposed and the user accepted", async () => {
+    const t = await chat({ escalate: "ask" });
+    await t.command("m1", "reroute", "medium go on");
+    await until(() => t.delegate.sent.length === 1);
+    t.delegate.emit({ type: "turn_started", turnId: "t1" });
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await new Promise((done) => setTimeout(done, 5));
+    t.helpers.forEach((h) => (h.reply = '{"escalate":true,"tier":"Complex","why":"migration"}'));
+    await t.prompt("m2", "plan the migration");
+    await until(() => !!t.card());
+    await t.choose("switch");
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.data().binding.tierId).toBe("complex");
+    expect(t.data().named).toBeUndefined();
+  });
+
+  it.each([true, false])("checks a compatible model (incompatible entry first = %s)", async (first) => {
+    const values = RoutingValuesSchema.parse({
+      escalate: "auto",
+      classifier: { mode: "model", provider: "codex", model: "gpt" },
+      defaultTierId: "medium",
+      tiers: [
+        { id: "complex", name: "Complex", keywords: ["plan"], entries: [{ id: "c1", provider: "claude", model: "opus" }] },
+        {
+          id: "medium",
+          name: "Medium",
+          pick: "order",
+          entries: [
+            ...(first ? [{ id: "m1", provider: "claude", model: "haiku", readsImages: false }] : []),
+            { id: "m2", provider: "claude", model: "sonnet", readsImages: true },
+          ],
+        },
+      ],
+    });
+    const models = PROVIDERS.map((p) =>
+      p.provider === "claude" ? { ...p, models: [{ id: "opus", isDefault: true }, { id: "haiku" }, { id: "sonnet" }] } : p,
+    );
+    const t = await setup({ values, modern: true, snapshot: () => models, classifierReply: '{"easier":"Medium","why":"typo"}' });
+    const delegate = new FakeAgent("old", { provider: "claude/opus", modeId: "default" });
+    delegate.modern = true;
+    t.agents.set(delegate.id, delegate);
+    await t.open({
+      key: "old",
+      binding: { target: "claude/opus", reason: "harder message", delegateId: "old", tierId: "complex", entryId: "c1" },
+      lastActivityAt: Date.now() - 2 * 3_600_000,
+      hasImages: true,
+    });
+    await new Promise((done) => setTimeout(done, 5));
+    await t.prompt("p1", "Fix the typo in the readme");
+    const card = () => t.events.flatMap((e) => (e.type === "session.permission" ? [e.request] : [])).at(-1);
+    await until(() => delegate.sent.length === 1 || !!card());
+    expect(card()?.description).toContain("claude/sonnet");
+  });
+
   it("asks, also in automatic mode, and moves down with the whole conversation", async () => {
     const t = await chat();
     await t.prompt("next", SHORT);
@@ -1268,7 +1661,7 @@ describe("an easier tier after a pause", () => {
   });
 
   it("does not ask about that tier again once the user stays", async () => {
-    const t = await chat();
+    const t = await chat({ keyword: true });
     await t.prompt("one", SHORT);
     await until(() => Boolean(t.card()));
     await t.choose("keep");
@@ -1280,6 +1673,7 @@ describe("an easier tier after a pause", () => {
     await t.prompt("two", SHORT);
     await until(() => t.delegate.sent.length === 2);
     expect(t.events.filter((event) => event.type === "session.permission")).toHaveLength(1);
+    expect(t.notes().join("")).not.toContain("/reroute Medium");
   });
 
   it("asks after the model summed up the conversation, once", async () => {
@@ -3061,6 +3455,142 @@ describe("moves that keep the conversation, and building a plan", () => {
     expect(t.notes().at(-1)).toContain("claude/opus builds this plan itself");
   });
 
+  it.each([true, false])("restores timing on failed approval (canceled while pending = %s)", async (pending) => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    const hold = gate();
+    t.d.answerGate = hold.promise;
+    t.d.answerError = new Error("gone");
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    const approval = answer(t, "implement");
+    await until(() => t.d.answerStarted);
+    if (pending) t.d.emit({ type: "turn_canceled", turnId: "d-first" });
+    hold.release();
+    await approval;
+    await until(() => t.notes().some((note) => note.includes("could not pass your answer")));
+    if (!pending) t.d.emit({ type: "turn_canceled", turnId: "d-first" });
+    await until(() => t.recorded.some((e) => e.type === "turn"));
+    const turn = t.recorded.find((e) => e.type === "turn")!;
+    expect(turn.models).toBeUndefined();
+  });
+
+  it("logs the resolved default models during failover", async () => {
+    const values = RoutingValuesSchema.parse({
+      tiers: [
+        {
+          id: "medium",
+          name: "Medium",
+          entries: [
+            { id: "m1", provider: "codex", model: "" },
+            { id: "m2", provider: "claude", model: "" },
+          ],
+        },
+      ],
+      defaultTierId: "medium",
+      onOutage: "auto",
+    });
+    const t = await setup({ values });
+    await t.open();
+    await t.prompt("task", "Add a thing");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "one" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "one", error: "Codex turn failed", code: "serverOverloaded" });
+    await until(() => t.created[1]?.sent.length === 1);
+    t.created[1]!.emit({ type: "turn_started", turnId: "two" });
+    t.created[1]!.emit({ type: "turn_completed", turnId: "two" });
+    await until(() => t.recorded.some((e) => e.type === "turn"));
+    const turn = t.recorded.find((e) => e.type === "turn")!;
+    const routes = t.recorded.filter((e) => e.type === "route").map((e) => e.to);
+    expect(turn.models?.map((m) => m.model)).toEqual(routes);
+  });
+
+  it("logs the resolved default model of a turn, of a later one and of a plan's build", async () => {
+    const t = await idle("deep work", { tiers: base.tiers.map((tier) => (tier.id === "deep" ? { ...tier, entries: [{ id: "g1", provider: "codex", model: "" }] } : tier)) });
+    await t.prompt("second", "Go on");
+    await until(() => t.d.sent.length === 2);
+    t.d.emit({ type: "turn_started", turnId: "d-first" });
+    t.d.emit({ type: "turn_started", turnId: "d-second" });
+    t.d.emit({ type: "permission_requested", request: CODEX_PLAN });
+    t.d.emit({ type: "turn_completed", turnId: "d-second" });
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1);
+    t.d.emit({ type: "turn_started", turnId: "d-build" });
+    t.d.emit({ type: "turn_completed", turnId: "d-build" });
+    const turns = () => t.recorded.flatMap((event) => (event.type === "turn" ? [event.model] : []));
+    await until(() => turns().length === 3);
+    expect(turns()).toEqual(["codex/gpt", "codex/gpt", "codex/gpt"]);
+  });
+
+  it.each([true, false])("logs which model built a Codex plan, and the planner when the approval failed (%s)", async (fails) => {
+    const tiers = base.tiers.map((tier) => (tier.id === "deep" ? { ...tier, entries: [{ id: "g1", provider: "codex", model: "mini" }] } : tier.id === "medium" ? { ...tier, entries: [{ id: "m2", provider: "codex", model: "" }] } : tier));
+    const t = await chat("deep work", { afterPlan: "auto", tiers });
+    planEnds(t.d);
+    if (fails) t.d.answerError = new Error("gone");
+    await answer(t, "implement");
+    if (!fails) {
+      await until(() => t.d.answers.length === 1);
+      t.d.emit({ type: "turn_started", turnId: "d-build" });
+      t.d.emit({ type: "turn_completed", turnId: "d-build" });
+    }
+    await until(() => t.recorded.filter((event) => event.type === "turn").length === 2);
+    expect(t.recorded.filter((event) => event.type === "turn").at(-1)).toMatchObject({ model: fails ? "codex/mini" : "codex/gpt" });
+  });
+
+  it("times both models from their real start after an approval that failed once", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    t.d.answerError = new Error("gone");
+    later(60_000);
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    await answer(t, "implement");
+    await until(() => t.notes().some((note) => note.includes("could not pass your answer")));
+    t.d.answerError = undefined;
+    later(60_000);
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    await answer(t, "implement");
+    await until(() => t.d.answers.length === 1);
+    t.d.emit({ type: "turn_completed", turnId: "d-first" });
+    await until(() => t.recorded.some((event) => event.type === "turn"));
+    const turn = t.recorded.find((event) => event.type === "turn")!;
+    expect(turn.models?.map(({ model }) => model)).toEqual(["claude/opus", "claude/sonnet"]);
+    expect(turn.models![0]!.ms).toBeGreaterThanOrEqual(120_000);
+  });
+
+  it("does not count the wait for an approval after the turn was stopped", async () => {
+    const t = await chat("plan it", { afterPlan: "auto" });
+    const hold = gate();
+    t.d.answerGate = hold.promise;
+    t.d.emit({ type: "permission_requested", request: CLAUDE_PLAN });
+    const approval = answer(t, "implement");
+    await until(() => t.d.answerStarted);
+    t.d.emit({ type: "turn_canceled", turnId: "d-first" });
+    later(60_000);
+    hold.release();
+    await approval;
+    await until(() => t.recorded.some((event) => event.type === "turn"));
+    const turn = t.recorded.find((event) => event.type === "turn")!;
+    expect(turn.ms).toBeLessThan(60_000);
+    for (const leg of turn.models ?? []) expect(leg.ms).toBeLessThan(60_000);
+  });
+
+  it.each(["claude", "codex"])("logs only the planner when another maker's model cannot take the plan (%s)", async (who) => {
+    const t = await setup({
+      values: valuesOf({ afterPlan: "auto", builder: "different" }), snapshot: () => MODELS, modern: true,
+      create: async (agent) => { if (agent.id !== "d1") agent.sendError = new Error("refused"); },
+    });
+    await t.open();
+    await t.prompt("first", who === "claude" ? "plan it" : "deep work");
+    await until(() => t.created[0]?.sent.length === 1 && saved(t)?.binding);
+    const d = t.created[0]!;
+    d.emit({ type: "turn_started", turnId: "d-first" });
+    d.emit({ type: "permission_requested", request: { ...(who === "claude" ? CLAUDE_PLAN : CODEX_PLAN), input: { plan: "1. x" } } });
+    if (who === "codex") d.emit({ type: "turn_completed", turnId: "d-first" });
+    await answer(t, "implement");
+    const failed = () => t.recorded.flatMap((event) => (event.type === "turn" && event.outcome === "failed" ? [event] : []))[0];
+    await until(() => Boolean(failed()));
+    expect(failed()).toMatchObject({ model: who === "claude" ? "claude/opus" : "codex/gpt" });
+    expect(failed()!.models).toBeUndefined();
+    expect(saved(t).binding.delegateId).toBe("d1");
+  });
+
   it("puts the model back when the approval cannot be passed on", async () => {
     const t = await chat("plan it", { afterPlan: "auto" });
     t.d.answerError = new Error("gone");
@@ -3209,12 +3739,13 @@ describe("moves that keep the conversation, and building a plan", () => {
       git("commit", "-qm", "first");
       return dir;
     }
-    async function reviewed(extra: object = {}, { reply = FOUND, prepare, cwd = workspace(), usage }: { reply?: string; prepare?: (agent: FakeAgent) => void; cwd?: string; usage?: UsageInfo[] } = {}) {
+    async function reviewed(extra: object = {}, { reply = FOUND, prepare, cwd = workspace(), usage, models = MODELS }: { reply?: string; prepare?: (agent: FakeAgent) => void; cwd?: string; usage?: UsageInfo[]; models?: unknown[] } = {}) {
       const reviewsDir = mkdtempSync(join(tmpdir(), "auto-router-reviews-"));
       const seen: string[][] = [];
       const opened: object[] = [];
+      const settings = valuesOf({ reviewTierId: "deep", ...extra });
       const t: Kit = await setup({
-        values: valuesOf({ reviewTierId: "deep", ...extra }), snapshot: () => MODELS, modern: true, reviewsDir, ...(usage ? { usage } : {}),
+        values: settings, snapshot: () => models, modern: true, reviewsDir, ...(usage ? { usage } : {}),
         reviewer: (agent) => {
           agent.reply = reply;
           seen.push(readdirSync(String(agent.config.cwd)).sort());
@@ -3241,7 +3772,7 @@ describe("moves that keep the conversation, and building a plan", () => {
       const own = () => t.events.filter((event) => event.type === "session.permission" && event.request.id.startsWith("card-")).at(-1) as { request: { id: string; title: string; description: string; actions: Array<{ id: string }> } } | undefined;
       const choose = (id: string) => t.send({ type: "session.permission", sessionId: "s1", permissionId: own()!.request.id, response: { behavior: id === "dismiss" ? "deny" : "allow", selectedActionId: id } });
       const reviews = () => t.recorded.filter((event) => event.type === "review");
-      return { ...t, d, cwd, reviewsDir, seen, opened, write, build, said, own, choose, reviews };
+      return { ...t, d, settings, cwd, reviewsDir, seen, opened, write, build, said, own, choose, reviews };
     }
 
     /** A turn that runs `ms` and edits files with its tools, without a plan. */
@@ -3254,6 +3785,182 @@ describe("moves that keep the conversation, and building a plan", () => {
       t.d.emit({ type: "turn_completed", turnId: "d-first" });
       await until(() => t.turnState("first").includes("completed"));
     }
+
+    it.each([true, false])("excludes delayed edits from an older turn (before start = %s)", async (beforeStart) => {
+      const t = await reviewed({ review: "ask" });
+      for (let index = 0; index < 5; index++) t.write("old" + index + ".txt");
+      t.d.emit({ type: "turn_completed", turnId: "d-first" });
+      await t.prompt("second", "Read only, explain the project");
+      await until(() => t.d.sent.length === 2);
+      t.d.emit({ type: "turn_started", turnId: "d-second" });
+      if (beforeStart) {
+        t.d.emit({ type: "turn_completed", turnId: "d-second" });
+        await t.prompt("third", "Read only, explain again");
+        await until(() => t.d.sent.length === 3);
+      }
+      const scan = vi.spyOn(changes, "pendingChanges");
+      for (let index = 0; index < 5; index++) {
+        t.d.emit({
+          type: "timeline",
+          turnId: "d-first",
+          item: {
+            type: "tool_call",
+            callId: "late" + index,
+            name: "Edit",
+            status: "completed",
+            error: null,
+            detail: { type: "edit", filePath: join(t.cwd, "old" + index + ".txt") },
+          },
+        });
+      }
+      if (beforeStart) t.d.emit({ type: "turn_started", turnId: "d-third" });
+      later(11 * 60_000);
+      t.d.emit({ type: "turn_completed", turnId: beforeStart ? "d-third" : "d-second" });
+      await until(() => t.turnState(beforeStart ? "third" : "second").includes("completed"));
+      await new Promise((done) => setTimeout(done, 50));
+      expect(scan).not.toHaveBeenCalled();
+      expect(t.own()).toBeUndefined();
+    });
+
+    it("reviews the offered snapshot and request even when the next message arrives", async () => {
+      let reviewedText = "";
+      const t = await reviewed({ review: "ask" }, {
+        prepare: (agent) => { reviewedText = readFileSync(join(String(agent.config.cwd), "edit0.txt"), "utf8"); },
+      });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      t.write("edit0.txt", "unrelated change");
+      await t.choose("review");
+      await t.prompt("next", "Unrelated private next request");
+      await until(() => Boolean(t.reviewers[0]?.asked[0]));
+      const prompt = t.reviewers[0]!.asked[0]!;
+      expect(reviewedText).toBe("new\n");
+      expect(prompt).toContain("plan it");
+      expect(prompt).not.toContain("Unrelated private next request");
+    });
+
+    it("skips the review instead of switching recipients when the approved quota fills", async () => {
+      const usage: UsageInfo[] = [];
+      const tiers = base.tiers.map((t) =>
+        t.id !== "deep" ? t : { ...t, entries: [...t.entries, { id: "g2", provider: "antigravity", model: "gemini-4-neon" }] },
+      );
+      const t = await reviewed({ review: "ask", tiers }, { usage });
+      usage.push({ providerId: "codex", windows: [{ id: "w", label: "Weekly", usedPct: 99 }] });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      expect(t.own()!.request.description).toContain("go to codex/gpt");
+      await t.choose("review");
+      await until(() => t.notes().some((note) => note.startsWith("No review")));
+      expect(t.reviewers).toEqual([]);
+      expect(t.reviews()).toMatchObject([{ outcome: "skipped" }]);
+    });
+
+    it("withdraws a pending offer if a later turn has already finished", async () => {
+      const t = await reviewed({ review: "ask" });
+      const held = gate();
+      const scan = changes.pendingChanges;
+      const pending = vi.spyOn(changes, "pendingChanges").mockImplementationOnce(async (repository) => {
+        await held.promise;
+        return scan(repository);
+      });
+      await long(t);
+      await until(() => pending.mock.calls.length === 1);
+      await t.prompt("next", "A different request");
+      await until(() => t.d.sent.length === 2);
+      t.d.emit({ type: "turn_started", turnId: "next" });
+      t.d.emit({ type: "turn_completed", turnId: "next" });
+      held.release();
+      await until(() => readdirSync(t.reviewsDir).length === 0 || Boolean(t.own()));
+      expect(t.own()).toBeUndefined();
+      expect(readdirSync(t.reviewsDir)).toEqual([]);
+    });
+
+    const SECOND = base.tiers.map((tier) => (tier.id === "deep" ? { ...tier, entries: [...tier.entries, { id: "g2", provider: "antigravity", model: "gemini-4-neon" }] } : tier));
+
+    it("does not offer a build's review, with a later turn's edits in it, once that turn has finished", async () => {
+      const t = await reviewed({ review: "ask" });
+      const held = gate();
+      const compare = changes.changesBetween;
+      const comparing = vi.spyOn(changes, "changesBetween").mockImplementationOnce(async (...input) => {
+        await held.promise;
+        return compare(...input);
+      });
+      await t.build();
+      await until(() => comparing.mock.calls.length === 1);
+      await t.prompt("next", "A different request");
+      await until(() => t.d.sent.length === 2);
+      t.d.emit({ type: "turn_started", turnId: "next" });
+      t.d.emit({ type: "turn_completed", turnId: "next" });
+      held.release();
+      await new Promise((done) => setTimeout(done, 150));
+      expect(t.own()).toBeUndefined();
+    });
+
+    it.each(["turn", "build"])("offers only a reviewer that has a Plan mode (%s)", async (kind) => {
+      const models = MODELS.map((provider) => (provider.provider === "antigravity" ? { ...provider, modes: [{ id: "default" }] } : provider));
+      const tiers = SECOND.map((tier) => (tier.id === "deep" ? { ...tier, pick: "order", entries: [...tier.entries].reverse() } : tier));
+      const t = await reviewed({ review: "ask", tiers }, { models });
+      await (kind === "turn" ? long(t) : t.build());
+      await until(() => Boolean(t.own()));
+      expect(t.own()!.request.description).toContain("go to codex/gpt");
+      await t.choose("review");
+      await until(() => t.reviews().length === 1);
+      expect(t.reviews()).toMatchObject([{ model: "codex/gpt", outcome: "findings" }]);
+    });
+
+    it.each([
+      ["turn", "quota"], ["build", "quota"], ["turn", "off"], ["build", "off"],
+    ])("checks again that the reviewer may still review when a %s card is answered (%s)", async (kind, change) => {
+      const usage: UsageInfo[] = [];
+      const t = await reviewed({ review: "ask", tiers: SECOND }, { usage });
+      await (kind === "turn" ? long(t) : t.build());
+      await until(() => Boolean(t.own()));
+      if (change === "off") t.settings.review = "off";
+      else usage.push({ providerId: "codex", windows: [{ id: "w", label: "Weekly", usedPct: 99 }] });
+      later(60_000);
+      await t.choose("review");
+      await until(() => t.notes().some((note) => note.startsWith("No review")));
+      expect(t.reviewers).toEqual([]);
+      expect(t.reviews()).toMatchObject([{ outcome: "skipped" }]);
+    });
+
+    it("does not pass an approved review on to another model when the approved one runs out", async () => {
+      const t = await reviewed({ review: "ask", tiers: SECOND }, { prepare: (agent) => void (agent.runResult = { status: "error", error: "You've hit your usage limit" }) });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      await t.choose("review");
+      await until(() => t.notes().some((note) => /No review|The review/.test(note)));
+      expect(t.reviewers).toHaveLength(1);
+    });
+
+    it("offers a review when a reconnect hid the start of the turn", async () => {
+      const t = await reviewed({ review: "ask" });
+      t.d.emit({ type: "turn_completed", turnId: "d-first" });
+      await t.prompt("two", "edit lots");
+      await until(() => t.d.sent.length === 2);
+      await new Promise((done) => setTimeout(done, 5));
+      t.d.activeTurn = { turnId: "d-two" };
+      t.d.emit({ type: "subscription_restored" });
+      await new Promise((done) => setTimeout(done, 5));
+      for (let index = 0; index < 5; index++) {
+        t.write(`edit${index}.txt`);
+        t.d.emit({ type: "timeline", turnId: "d-two", item: { type: "tool_call", callId: `e${index}`, name: "Edit", status: "completed", error: null, detail: { type: "edit", filePath: join(t.cwd, `edit${index}.txt`) } } });
+      }
+      later(11 * 60_000);
+      t.d.emit({ type: "turn_completed", turnId: "d-two" });
+      await until(() => Boolean(t.own()));
+    });
+
+    it.each(["close", "disconnect", "message"])("drops an offer's snapshot when it is withdrawn (%s)", async (how) => {
+      const t = await reviewed({ review: "ask" });
+      await long(t);
+      await until(() => Boolean(t.own()));
+      expect(readdirSync(t.reviewsDir)).toHaveLength(1);
+      if (how === "close") await t.send({ type: "session.close", requestId: "bye", sessionId: "s1" });
+      else if (how === "disconnect") await t.connection.close();
+      else await t.prompt("next", "go on");
+      await until(() => readdirSync(t.reviewsDir).length === 0);
+    });
 
     it.each(["ask", "auto"])("offers a review after a long turn that edited many files, and starts it only when asked (%s)", async (review) => {
       const t = await reviewed({ review });
@@ -3271,7 +3978,7 @@ describe("moves that keep the conversation, and building a plan", () => {
       await long(t);
       await until(() => Boolean(t.own()));
       await t.choose("dismiss");
-      await until(() => saved(t).reviewDeclined === true);
+      await until(() => saved(t).reviewDeclined === true && readdirSync(t.reviewsDir).length === 0);
       expect(t.reviewers).toEqual([]);
     });
 

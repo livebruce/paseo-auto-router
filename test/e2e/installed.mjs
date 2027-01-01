@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
+import { checkAgent, liveChecks } from "./harness.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
@@ -72,12 +73,13 @@ const setRouting = (values) => {
 };
 const clearRouting = () => rmSync(settingsFile, { force: true });
 
+const checks = liveChecks();
 const created = [];
 let workspace;
 
 /** Waits for Auto to go idle, allowing any permission when `allow` is set. A turn error is fatal. */
 async function settle(id, label, { allow = false } = {}) {
-  return eventually(() => {
+  return eventually(async () => {
     const agent = inspect(id);
     if (agent.PendingPermissions?.length) {
       if (!allow) throw Object.assign(new Error(`${label}: unexpected permission ${JSON.stringify(agent.PendingPermissions)}`), { fatal: true });
@@ -85,7 +87,7 @@ async function settle(id, label, { allow = false } = {}) {
       return false;
     }
     const status = agent.Status.toLowerCase();
-    if (status.includes("error")) throw Object.assign(new Error(`${label} failed`), { fatal: true });
+    if (status.includes("error")) checkAgent({ status: "error", lastError: (await client.fetchAgent({ agentId: id })).agent.lastError }, label);
     return status === "idle" ? agent : false;
   }, label);
 }
@@ -174,13 +176,15 @@ async function scenarios() {
   assert.equal(reviewerDelegates[0].workspaceId, workspace);
   console.log("PASS: the Review tier sent the chat to Claude Haiku, and the follow-up reused that delegate in the same workspace");
 
-  const builderText = "Use your shell tool to run `ls -a` in the current directory, then reply in one short sentence with how many entries it printed.";
-  const builder = run(builderText);
-  const answer = (await turn(builder, builderText, { fresh: true, allow: true })).trim();
-  assert.match(await notes(builder), new RegExp(`Auto → Default · ${CODEX}${THINKING} · no keywords matched`));
-  assert((await timeline(builder)).some((item) => item.type === "tool_call"), "Codex's tool call should reach the Auto chat");
-  assert.match(answer, /\d|three|four|two/i);
-  console.log(`PASS: the default tier used Codex; its tool call and streamed answer arrived: "${answer.slice(0, 80)}"`);
+  await checks.check("the default tier on Codex", ["codex"], async () => {
+    const builderText = "Use your shell tool to run `ls -a` in the current directory, then reply in one short sentence with how many entries it printed.";
+    const builder = run(builderText);
+    const answer = (await turn(builder, builderText, { fresh: true, allow: true })).trim();
+    assert.match(await notes(builder), new RegExp(`Auto → Default · ${CODEX}${THINKING} · no keywords matched`));
+    assert((await timeline(builder)).some((item) => item.type === "tool_call"), "Codex's tool call should reach the Auto chat");
+    assert.match(answer, /\d|three|four|two/i);
+    console.log(`PASS: the default tier used Codex; its tool call and streamed answer arrived: "${answer.slice(0, 80)}"`);
+  });
 
   const image = join(root, "red.png");
   writeFileSync(image, redPng());
@@ -210,15 +214,17 @@ async function scenarios() {
   assert.equal(existsSync(join(cwd, "slept.txt")), false, "the stopped command must not have finished");
   console.log("PASS: Stop ended the delegate's turn, and the next message reused the same delegate");
 
-  const rerouted = await turn(reviewer, `/reroute ${CODEX} Which exact word did the assistant reply with first in this chat? Answer with that word only.`, { allow: true });
-  assert.match(await notes(reviewer), new RegExp(`Auto → ${CODEX}${THINKING} · chosen with /reroute`));
-  assert.match(rerouted, /\bOK\b/i, `Codex should answer from the handoff: ${rerouted}`);
-  assert.match(await turn(reviewer, "Reply with exactly the word: STILL"), /STILL/);
-  // The old delegate is archived once the new one has the message, so only the Codex one is listed.
-  const afterReroute = delegatesOf(reviewer);
-  assert.equal(afterReroute.length, 1);
-  assert.notEqual(idOf(afterReroute[0]), claudeDelegate);
-  console.log("PASS: /reroute moved the chat to Codex, which answered from the handoff summary, archived the Claude delegate, and later messages stayed there");
+  await checks.check("/reroute to Codex", ["claude", "codex"], async () => {
+    const rerouted = await turn(reviewer, `/reroute ${CODEX} Which exact word did the assistant reply with first in this chat? Answer with that word only.`, { allow: true });
+    assert.match(await notes(reviewer), new RegExp(`Auto → ${CODEX}${THINKING} · chosen with /reroute`));
+    assert.match(rerouted, /\bOK\b/i, `Codex should answer from the handoff: ${rerouted}`);
+    assert.match(await turn(reviewer, "Reply with exactly the word: STILL"), /STILL/);
+    // The old delegate is archived once the new one has the message, so only the Codex one is listed.
+    const afterReroute = delegatesOf(reviewer);
+    assert.equal(afterReroute.length, 1);
+    assert.notEqual(idOf(afterReroute[0]), claudeDelegate);
+    console.log("PASS: /reroute moved the chat to Codex, which answered from the handoff summary, archived the Claude delegate, and later messages stayed there");
+  });
 
   for (const id of [...created]) command(["agent", "archive", id]);
   await eventually(() => created.every((id) => delegatesOf(id).length === 0), "delegates to be archived with their Auto chats", 60);
@@ -228,9 +234,9 @@ async function scenarios() {
 try {
   await scenarios();
 } catch (error) {
-  console.error(error);
-  process.exitCode = 1;
+  checks.report("installed suite", error);
 } finally {
+  checks.finish();
   for (const id of created) {
     try {
       command(["agent", "archive", id]);

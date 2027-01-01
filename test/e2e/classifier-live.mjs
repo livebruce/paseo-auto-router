@@ -11,14 +11,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { createScratch } from "./harness.mjs";
+import { configuredProviders, createScratch } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const [provider, ...rest] = (process.argv[3] ?? "claude/claude-haiku-5-5").split("/");
 const saved = JSON.parse(readFileSync(join(homedir(), ".paseo/plugin-settings/auto-router/routing.json"), "utf8")).values;
 const routing = { ...saved, classifier: { mode: "model", provider, model: rest.join("/") } };
-const scratch = await createScratch({ prefix, enable: ["claude", "codex", "opencode"], routing });
+const scratch = await createScratch({ prefix, enable: configuredProviders(routing), routing });
 console.log(`Scratch daemon ${scratch.version} at ${scratch.root}`);
 const failures = [];
 const created = [];
@@ -57,7 +57,9 @@ try {
   // A Complex chat on Claude: its subagent instruction should name its own model as the ceiling.
   const question =
     "Plan: without using any tools, look at your system instructions. Is there a section titled 'Auto router: choosing models for subagents'? If so, quote its line that starts with 'Never choose' exactly; otherwise reply NONE.";
-  const planned = run(question);
+  // Balancing can otherwise route the instruction check to another provider.
+  const claude = routing.tiers?.flatMap((tier) => tier.entries ?? []).find((entry) => entry.enabled !== false && entry.provider === "claude" && entry.model);
+  const planned = run(claude ? `/reroute claude/${claude.model} ${question}` : question);
   const note = await routeNote(planned.agentId);
   const logs = scratch.command(["agent", "logs", planned.agentId]);
   if (/claude\//.test(note)) {

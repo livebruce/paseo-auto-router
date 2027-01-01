@@ -56,6 +56,36 @@ describe("usage readings", () => {
     expect(listUsage).toHaveBeenCalledTimes(2);
   });
 
+  it("reads again in usageFresh right after a recent passive usageNow, then reuses the fresh reading", async () => {
+    const { api, listUsage } = host([claude(20)], [claude(100)]);
+    const readings = new HostReadings();
+    expect(used(await readings.usageNow(api))).toBe(20);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(used(await readings.usageFresh(api))).toBe(100);
+    expect(listUsage).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(used(await readings.usageFresh(api))).toBe(100);
+    expect(listUsage).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let an in-flight passive usageNow overwrite a newer usageFresh reading", async () => {
+    let resolveSlow!: (value: { providers: UsageInfo[] }) => void;
+    let resolveFresh!: (value: { providers: UsageInfo[] }) => void;
+    const listUsage = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<{ providers: UsageInfo[] }>((resolve) => (resolveSlow = resolve)))
+      .mockImplementationOnce(() => new Promise<{ providers: UsageInfo[] }>((resolve) => (resolveFresh = resolve)));
+    const api = { providers: { listUsage } } as unknown as PaseoApi;
+    const readings = new HostReadings();
+    const passive = readings.usageNow(api);
+    const fresh = readings.usageFresh(api);
+    resolveFresh({ providers: [claude(100)] });
+    expect(used(await fresh)).toBe(100);
+    resolveSlow({ providers: [claude(20)] });
+    await passive;
+    expect(used(readings.lastUsage)).toBe(100);
+  });
+
   it("keeps a provider's last reading, with its age, while the provider refuses requests", async () => {
     const { api } = host([claude(95), codex], [refused, codex]);
     const readings = new HostReadings();
@@ -82,6 +112,8 @@ describe("usage readings", () => {
 describe("dated reports (Paseo 0.23)", () => {
   const NOW = Date.parse("2026-12-30T12:00:00Z");
   const at = (minutes: number) => new Date(NOW - minutes * MINUTE).toISOString();
+  beforeEach(() => void vi.useFakeTimers({ now: NOW }));
+  afterEach(() => void vi.useRealTimers());
   const windows = (usedPct: number) => [{ id: "weekly", label: "Weekly", usedPct }];
   const report = (more: Partial<UsageReport>): UsageReport => ({ sourceId: "claude", fetchedAt: at(0), report: { status: "available", windows: windows(20) }, ...more });
 
@@ -113,6 +145,88 @@ describe("dated reports (Paseo 0.23)", () => {
     const work = report({ report: { status: "available", windows: windows(80) }, providerInstances: [{ id: "claude-work" }] });
     const own = report({ providerInstances: [{ id: "claude" }] });
     for (const reports of [[work, own], [own, work]]) expect(usageFromReports(reports, NOW)[0]!.windows).toEqual(windows(20));
+  });
+
+  it("never forces manual sources during passive usageNow", async () => {
+    const list = vi.fn(async () => ({
+      reports: [
+        report({ id: "antigravity:acc1", sourceId: "antigravity", refresh: "manual", report: { status: "not_fetched" } }),
+        report({ id: "antigravity:acc2", sourceId: "antigravity", refresh: "manual", successfulAt: at(25), report: { status: "available", windows: windows(10) } }),
+      ],
+    }));
+    const { api } = host([claude(99)]);
+    await new HostReadings().usageNow({ ...api, usage: { list } } as unknown as PaseoApi);
+    expect(list).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("refreshes unfetched or stale manual reports for requested providers in usageFresh", async () => {
+    const geminiWindows = [
+      { id: "gemini-5h", label: "Gemini · 5h", usedPct: 13, resetsAt: "2027-01-05T00:00:00Z" },
+      { id: "3p-5h", label: "Claude and GPT · 5h", usedPct: 38, resetsAt: "2027-01-05T00:00:00Z" },
+    ];
+    for (const initial of [
+      report({ id: "antigravity:acc1", sourceId: "antigravity", refresh: "manual", report: { status: "not_fetched" } }),
+      report({ id: "antigravity:acc1", sourceId: "antigravity", refresh: "manual", successfulAt: at(21), report: { status: "available", windows: windows(10) } }),
+    ]) {
+      const list = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+        if (options?.forceRefresh) {
+          return {
+            reports: [
+              report({ id: "antigravity:acc1", sourceId: "antigravity", refresh: "manual", successfulAt: at(0), report: { status: "available", windows: geminiWindows } }),
+            ],
+          };
+        }
+        return { reports: [initial] };
+      });
+      const { api } = host([]);
+      const usage = await new HostReadings().usageFresh({ ...api, usage: { list } } as unknown as PaseoApi, new Set(["antigravity"]));
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(list).toHaveBeenNthCalledWith(1);
+      expect(list).toHaveBeenNthCalledWith(2, { reportIds: ["antigravity:acc1"], forceRefresh: true });
+      const state = quotaState(usage, { provider: "antigravity", model: "gemini-4-carbon" }, 90);
+      expect(state).toMatchObject({ level: "ok" });
+      expect(state.age).toBeUndefined();
+    }
+  });
+
+  it("does not force-refresh manual reports that are fresh, disabled, or unrequested", async () => {
+    const list = vi.fn(async () => ({
+      reports: [
+        report({ id: "antigravity:fresh", sourceId: "antigravity", refresh: "manual", successfulAt: at(19), report: { status: "available", windows: windows(10) } }),
+        report({ id: "other:disabled", sourceId: "other", refresh: "manual", defaultEnabled: false, report: { status: "not_fetched" } }),
+        report({ id: "unrequested:old", sourceId: "unrequested", refresh: "manual", successfulAt: at(30), report: { status: "available", windows: windows(10) } }),
+      ],
+    }));
+    const { api } = host([]);
+    await new HostReadings().usageFresh({ ...api, usage: { list } } as unknown as PaseoApi, new Set(["antigravity", "other"]));
+    expect(list).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("refreshes only the own account when multiple manual accounts exist", async () => {
+    const work = report({ id: "antigravity:work", sourceId: "antigravity", refresh: "manual", providerInstances: [{ id: "antigravity-work" }], report: { status: "not_fetched" } });
+    const own = report({ id: "antigravity:own", sourceId: "antigravity", refresh: "manual", providerInstances: [{ id: "antigravity" }], report: { status: "not_fetched" } });
+    const list = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) =>
+      options?.forceRefresh
+        ? { reports: [{ ...own, successfulAt: at(0), report: { status: "available", windows: windows(12) } }] }
+        : { reports: [work, own] },
+    );
+    const { api } = host([]);
+    const usage = await new HostReadings().usageFresh({ ...api, usage: { list } } as unknown as PaseoApi, new Set(["antigravity"]));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenNthCalledWith(2, { reportIds: ["antigravity:own"], forceRefresh: true });
+    expect(usage?.get("antigravity")?.windows).toEqual(windows(12));
+  });
+
+  it("falls back to initial reports if manual forceRefresh fails", async () => {
+    const initial = report({ id: "antigravity:acc1", sourceId: "antigravity", refresh: "manual", successfulAt: at(25), report: { status: "available", windows: windows(15) } });
+    const list = vi.fn(async (options?: { reportIds?: string[]; forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) throw new Error("refresh failed");
+      return { reports: [initial] };
+    });
+    const { api } = host([]);
+    const usage = await new HostReadings().usageFresh({ ...api, usage: { list } } as unknown as PaseoApi, new Set(["antigravity"]));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(usage?.get("antigravity")?.windows).toEqual(windows(15));
   });
 });
 

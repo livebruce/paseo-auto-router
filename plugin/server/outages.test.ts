@@ -17,6 +17,10 @@ describe("outageOf", () => {
     ["exceeded retry limit, last status: 503 Service Unavailable", "responseTooManyFailedAttempts", "server-error"],
     ["unexpected status 502 Bad Gateway: , url: https://example.com", "httpConnectionFailed", "server-error"],
     ["RESOURCE_EXHAUSTED: The model is overloaded. Please try again later.", undefined, "overloaded"],
+    ["RESOURCE_EXHAUSTED (code 429): The model is overloaded. Please try again later.", undefined, "overloaded"],
+    ["RESOURCE_EXHAUSTED (code 429): No capacity available for model gemini-4-carbon", undefined, "overloaded"],
+    ["UNAVAILABLE (code 503): The model is currently overloaded.", undefined, "overloaded"],
+    ["INTERNAL (code 500): Internal server error", undefined, "server-error"],
     ["503 UNAVAILABLE", undefined, "server-error"],
     ["[diagnostic]\nAPI Error: Repeated 529 Overloaded errors", undefined, "overloaded"],
   ])("knows an outage: %s (%s)", (error, code, kind) => {

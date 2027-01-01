@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createScratch } from "./harness.mjs";
+import { checkAgent, createScratch, liveChecks } from "./harness.mjs";
 
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
@@ -35,13 +35,12 @@ export function mean(numbers) {
 async function withDaemon(reviewer, builder, check) {
   const scratch = await createScratch({ prefix, enable: ["claude", "codex", "antigravity"], routing: values(reviewer, builder) });
   const host = await scratch.hostClient();
-  const agentOf = async (id) => (await host.fetchAgent({ agentId: id })).agent;
+  const agentOf = async (id, label = id) => checkAgent((await host.fetchAgent({ agentId: id })).agent, label);
   const texts = async (id, type, key) => (await scratch.timeline(id)).filter((item) => item.type === type).map((item) => item[key]).join("\n");
   const start = (text) => scratch.json("run", "--workspace", scratch.workspace, "--provider", "auto-router/auto", "--mode", "accept-edits", "--no-wait", text).agentId;
   /** Answers what the chat's own model asks, and waits until it is idle. */
   const idle = (id, label) => scratch.eventually(async () => {
-    const agent = await agentOf(id);
-    if (agent.status === "error") throw Object.assign(new Error(`${label}: ${agent.lastError}`), { fatal: true });
+    const agent = await agentOf(id, label);
     const asked = agent.pendingPermissions?.find((item) => item.name !== "Auto Router");
     if (asked) await host.respondToPermission(id, asked.id, { behavior: "allow" });
     return agent.status === "idle" && !asked;
@@ -94,14 +93,14 @@ async function buildsAndReviews() {
       "A blueprint, very briefly: create greet.js, which exports greet(name) returning `Hello, <name>!`. Present the plan for approval, then create the file.").agentId;
     const host = await scratch.hostClient();
     const plan = await scratch.eventually(async () => {
-      const asked = (await host.fetchAgent({ agentId: id })).agent.pendingPermissions ?? [];
+      const asked = checkAgent((await host.fetchAgent({ agentId: id })).agent, "the plan").pendingPermissions ?? [];
       // The planner may ask to use a tool of yours first.
       for (const item of asked.filter(({ kind }) => kind !== "plan")) await host.respondToPermission(id, item.id, { behavior: "allow" });
       return asked.find((item) => item.kind === "plan");
     }, "the plan", 900);
     await host.respondToPermission(id, plan.id, { behavior: "allow", selectedActionId: "implement" });
     await scratch.eventually(async () => {
-      const { agent } = await host.fetchAgent({ agentId: id });
+      const agent = checkAgent((await host.fetchAgent({ agentId: id })).agent, "the build");
       const asked = agent.pendingPermissions?.find((item) => item.name !== "Auto Router");
       if (asked) await host.respondToPermission(id, asked.id, { behavior: "allow" });
       return existsSync(join(cwd, "greet.js"));
@@ -122,8 +121,6 @@ async function buildsAndReviews() {
 execFileSync("git", ["--version"]);
 const only = process.argv[3];
 const wanted = [...Object.keys(REVIEWERS), "plan"].filter((name) => !only || only === name);
-const results = await Promise.allSettled(wanted.map((name) => (name === "plan" ? buildsAndReviews() : reviewerCannotEdit(name))));
-for (const { reason } of results.filter((result) => result.status === "rejected")) {
-  console.error(reason);
-  process.exitCode = 1;
-}
+const checks = liveChecks();
+await Promise.all(wanted.map((name) => checks.check(name === "plan" ? "a plan built and reviewed by other makers" : `${name}'s reviewer`, [], () => (name === "plan" ? buildsAndReviews() : reviewerCannotEdit(name)))));
+checks.finish();
