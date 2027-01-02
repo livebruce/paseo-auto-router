@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.2
 
 - **A plugin reload no longer cuts a chat off from its model.** The model works on while the plugin reloads, such as for an update. The chat now follows it again by itself: it shows what it missed, **Stop** works, open approvals come back, and a message you send meanwhile joins the work. Before, the chat ended with "Provider connection closed" and the model went on unseen.
 - **A restart or crash of Paseo in a chat's first turn no longer loses its model.** The next message goes on with the same model, and the chat says that the last work may be unfinished. Before, a new model started that knew nothing of the chat.

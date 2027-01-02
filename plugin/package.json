@@ -1,6 +1,6 @@
 {
   "name": "paseo-auto-router",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "description": "Make your AI quotas last longer: small tasks go to a fast model, hard ones to a strong one, and chats can spread across your providers.",
   "license": "Apache-2.0",
   "repository": {
