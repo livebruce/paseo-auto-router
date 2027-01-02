@@ -1,7 +1,25 @@
 {
   "name": "paseo-auto-router",
   "version": "1.11.0",
-  "description": "Make your AI quotas last longer: small tasks go to a fast model, hard ones to a strong one, and chats can spread across your providers.",
+  "description": "Make Claude, Codex, and Antigravity quotas last longer: simple tasks go to fast models, hard ones to strong ones, with quota balancing and fallback.",
+  "homepage": "https://paseo.sh/plugins/livebruce/auto-router",
+  "bugs": {
+    "url": "https://github.com/livebruce/paseo-auto-router/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "model-router",
+    "llm-router",
+    "quota",
+    "fallback",
+    "failover",
+    "multi-agent"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -12,6 +30,7 @@
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "icon.svg",
     "index.client.tsx",
     "index.server.ts",

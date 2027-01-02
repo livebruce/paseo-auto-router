@@ -1,7 +1,7 @@
 {
   "id": "auto-router",
   "name": "Auto router",
-  "description": "Make your AI quotas last longer: small tasks go to a fast model, hard ones to a strong one, and chats can spread across your providers.",
+  "description": "Make Claude, Codex, and Antigravity quotas last longer: simple tasks go to fast models, hard ones to strong ones, with quota balancing and fallback.",
   "icon": "icon.png",
   "media": [
     "media/01-hero.png",
@@ -10,8 +10,25 @@
     "media/03-approvals.png",
     "media/04-reroute.png",
     "media/05-tiers.png",
-    "media/06-try-it.png"
+    "media/06-try-it.png",
+    "media/07-activity.png"
   ],
+  "links": [
+    {
+      "label": "Documentation",
+      "url": "https://github.com/livebruce/paseo-auto-router#readme"
+    },
+    {
+      "label": "Report an issue",
+      "url": "https://github.com/livebruce/paseo-auto-router/issues"
+    }
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "Auto 路由器",
+      "description": "让 Claude、Codex 和 Antigravity 额度更耐用：简单任务走快速模型，复杂任务走强模型，跨提供商均衡配额并在耗尽时回退。"
+    }
+  },
   "requirements": {
     "paseo": ">=0.19.0"
   }

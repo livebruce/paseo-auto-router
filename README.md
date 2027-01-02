@@ -2,11 +2,20 @@
 
 [![CI](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml/badge.svg)](https://github.com/livebruce/paseo-auto-router/actions/workflows/ci.yml)
 
-**Make your Claude and Codex quotas last longer.** A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. It can spread new chats over the quotas of every provider you have, and have another maker's model build a plan or review the work. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
+[Paseo Plugin Directory](https://paseo.sh/plugins/livebruce/auto-router) · English · [简体中文](README.zh-CN.md)
+
+**Make your Claude, Codex, and Antigravity quotas last longer.** A Paseo plugin that adds an **Auto** provider. Auto sorts each new chat into a tier (Simple, Medium, Complex, or your own) by its first message, with keywords or an optional fast classifier model, starts that tier's model, and keeps the chat on that delegate. It works right away with suggested models from your existing logins, runs keyword matching locally on the daemon with no network requests of its own, spreads new chats over every provider's quota, and can have another maker's model build a plan or review the work. See [plugin/OVERVIEW.md](plugin/OVERVIEW.md) for what users see.
+
+| First message or event | Without Auto | With Auto |
+| --- | --- | --- |
+| "Fix the typo in README.md" | Uses your flagship model quota | Simple tier (fast model), leaving flagship quota untouched |
+| "Add unit tests for parseArgs" | Manual model switch per chat | Medium tier, balancing across providers with room |
+| "Review src/sync.js for offline race conditions" | Same model as small edits | Complex tier (Opus or GPT flagship) with high thinking |
+| Quota exhausted or 529 overload | Turn stops until you move context yourself | Offers or switches to another model in the tier with chat context |
 
 Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo compares a prerelease by its release number. The range has no upper bound. A weekly CI job runs the CLI end-to-end suite on Paseo's latest and nightly releases, so a Paseo change that breaks Auto shows up there first.
 
-![Auto router: every chat on the right model](plugin/media/01-hero.png)
+![Auto router: make your quotas last longer](plugin/media/01-hero.png)
 
 [Watch the 80-second demo](plugin/media/demo.mp4): a typo goes to Haiku, a review to Opus, `/reroute` moves a chat to Codex, and the classifier sorts a message with no keywords.
 
@@ -14,8 +23,9 @@ Requires Paseo 0.19 or later (`>=0.19.0`), including 0.19.0-beta.1, since Paseo 
 | --- | --- |
 | ![The classifier picks a tier](plugin/media/02-classifier.png) | ![An approval in the Auto chat](plugin/media/03-approvals.png) |
 | ![/reroute moves a chat to Codex](plugin/media/04-reroute.png) | ![The tiers in settings](plugin/media/05-tiers.png) |
+| ![Try a message before you send it](plugin/media/06-try-it.png) | ![See the quota you saved in Activity](plugin/media/07-activity.png) |
 
-The media come from a scratch daemon with real Claude Code and Codex logins and a small sample project, in the dark theme.
+The media come from a scratch daemon with real Claude Code and Codex logins and a small sample project, in the dark theme (the Activity screenshot uses sample local routing-log entries).
 
 ## Layout
 
