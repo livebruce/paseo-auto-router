@@ -62,7 +62,8 @@ export type RouteEvent =
   | {
       type: "turn";
       chat?: string;
-      outcome: "completed" | "failed" | "stopped";
+      /** `interrupted` turns were cut off by a restart or reload, or by closing the chat. */
+      outcome: "completed" | "failed" | "stopped" | "interrupted";
       /** The tier and model that had the message. A failed turn that no model could start has only the tier it was for; a stopped one, neither. */
       tier?: string;
       tierId?: string;

@@ -21,6 +21,7 @@ import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
 import { antigravityQuotaWarning, describeError, isQuotaExhaustion, providerModesOf } from "./convert";
 import { canDelete, removeHelper } from "./sdk";
+import { spentQuotas } from "./spent";
 import type { PaseoApi } from "./types";
 
 export const CLASSIFIER_TIMEOUT_MS = 8_000;
@@ -285,10 +286,6 @@ export function classifierSlow(values: RoutingValues): boolean {
   return slow.model === modelKey(values) && Date.now() < slow.until;
 }
 
-/** Quotas that refused the classifier lately, in case usage readings do not show it yet. */
-const spent = new Map<string, number>();
-const SPENT_FOR_MS = 10 * 60_000;
-
 /**
  * The settings with a classifier that has quota left. When the chosen model's quota is over the usage
  * limit, or just refused a question, the easiest tier's first model on another quota stands in. With
@@ -299,7 +296,7 @@ export function classifierFor(values: RoutingValues, providers: ProviderMap | nu
   const idOf = (provider: string, model: string) => model || modelOf(providers?.get(provider), "")?.id || "";
   const quota = (provider: string, model: string) => quotaKey(provider, idOf(provider, model));
   const full = (provider: string, model: string, threshold = values.quotaThreshold) =>
-    (spent.get(quota(provider, model)) ?? 0) > Date.now() || quotaState(usage, { provider, model: idOf(provider, model) }, threshold).level === "over";
+    spentQuotas.has(quota(provider, model)) || quotaState(usage, { provider, model: idOf(provider, model) }, threshold).level === "over";
   const { provider, model } = values.classifier;
   if (!full(provider, model)) return values;
   // Tiers are listed hardest first.
@@ -540,7 +537,7 @@ async function sweep(api: PaseoApi, includeArchived: boolean): Promise<void> {
 export function closeClassifiers(): void {
   slow = { model: "", timeouts: 0, until: 0 };
   broken.clear();
-  spent.clear();
+  spentQuotas.clear();
   for (const purpose of [...retries.keys()]) cancelRetry(purpose);
   for (const helper of [...live]) retire(helper);
 }
@@ -567,7 +564,7 @@ export async function classify(input: {
   const fail = (why: string, failure?: ClassifyFailure): Verdict => {
     if (failure === "quota") {
       const { provider, model } = values.classifier;
-      spent.set(quotaKey(provider, model || modelOf(providers?.get(provider), "")?.id || ""), Date.now() + SPENT_FOR_MS);
+      spentQuotas.add(quotaKey(provider, model || modelOf(providers?.get(provider), "")?.id || ""), why);
     }
     return { tier: null, reason: `classifier ${why}, so ${fallback}`, ms: Date.now() - started, answered: !failure, ...(failure ? { failure } : {}), cold };
   };

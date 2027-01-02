@@ -8,6 +8,7 @@ import * as changes from "./changes";
 import { closeClassifiers } from "./classifier";
 import { Outages } from "./outages";
 import { createPatternTester } from "./pattern";
+import { Unfinished } from "./unfinished";
 import { setPatternTester } from "../shared/routing";
 import type { RouteEvent } from "./route-log";
 import type { UsageInfo } from "../shared/catalog";
@@ -27,7 +28,7 @@ function later(ms: number) {
   vi.spyOn(Date, "now").mockImplementation(() => realNow() + ahead);
 }
 
-type Listener = (payload: { event: Record<string, unknown> }) => void;
+type Listener = (payload: { event: Record<string, unknown>; seq?: number }) => void;
 
 /** A stand-in for one Paseo agent, recording what Auto asks of it. */
 class FakeAgent {
@@ -56,15 +57,18 @@ class FakeAgent {
   /** Prompts given to `run`, for the classifier helper. */
   asked: string[] = [];
   /** This chat's rows, oldest first, when a test needs more than one. */
-  rows: Array<{ item: Record<string, unknown>; timestamp: string }> | null = null;
+  rows: Array<{ item: Record<string, unknown>; timestamp: string; seqEnd?: number }> | null = null;
   answers: unknown[] = [];
   options: Record<string, unknown> = {};
   activeTurn: { turnId: string } | null = null;
+  status = "idle";
+  pendingPermissions: Array<Record<string, unknown>> = [];
   lastError: string | null = null;
   lastUsage?: Record<string, unknown>;
   /** Holds `send` until released, to test what happens meanwhile. */
   sendGate?: Promise<void>;
   sendError?: Error;
+  refetchGate?: Promise<void>;
   /** What `run` answers, for the classifier helper. */
   reply: string | null = null;
   runGate?: Promise<void>;
@@ -75,8 +79,8 @@ class FakeAgent {
     readonly id: string,
     readonly config: Record<string, unknown> = {},
   ) {}
-  emit(event: Record<string, unknown>) {
-    for (const listener of this.listeners) listener({ event: { provider: "fake", ...event } });
+  emit(event: Record<string, unknown>, seq?: number) {
+    for (const listener of this.listeners) listener({ event: { provider: "fake", ...event }, ...(seq === undefined ? {} : { seq }) });
   }
   handle() {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
@@ -122,6 +126,8 @@ class FakeAgent {
             cwd: agent.config.cwd,
             archivedAt: agent.archived ? "now" : null,
             activeTurn: agent.activeTurn,
+            status: agent.status,
+            pendingPermissions: agent.pendingPermissions,
             lastError: agent.lastError,
             lastUsage: agent.lastUsage,
             model: String(agent.config.provider ?? "").split("/")[1] ?? null,
@@ -153,6 +159,8 @@ class FakeAgent {
         agent.answers.push(answer);
       },
       async commands() {
+        // Like the host, asking wakes a closed agent up.
+        if (agent.status === "closed") agent.status = "idle";
         return { agentId: agent.id, commands: [{ name: "compact", description: "Compact the chat", argumentHint: "" }], error: null, requestId: "r" };
       },
       async run(prompt: string) {
@@ -172,6 +180,7 @@ class FakeAgent {
           return Object.assign(stop, { ready: Promise.resolve() });
         },
         async refetch(options: { direction?: string; limit?: number; cursor?: { seq: number } } = {}) {
+          if (agent.refetchGate) await agent.refetchGate;
           if (agent.rows) {
             const end = options.direction === "before" ? options.cursor!.seq : agent.rows.length;
             const start = Math.max(0, end - (options.limit ?? 100));
@@ -237,7 +246,8 @@ async function setup({
   reviewer,
   reviewsDir,
   outages,
-}: { helperGate?: Promise<void>; outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; listUsageReports?: (options?: { reportIds?: string[]; forceRefresh?: boolean }) => Promise<{ reports: unknown[] }>; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
+  unfinished,
+}: { unfinished?: Unfinished; helperGate?: Promise<void>; outages?: Outages; reviewer?: (agent: FakeAgent) => void; reviewsDir?: string; modern?: boolean; snapshot?: () => unknown[] | Promise<unknown[]>; modesWaitMs?: number; usage?: UsageInfo[]; listUsageReports?: (options?: { reportIds?: string[]; forceRefresh?: boolean }) => Promise<{ reports: unknown[] }>; values?: RoutingValues; create?: (agent: FakeAgent) => Promise<void>; classifierReply?: string | null; watchIntervalMs?: number; refreshError?: Error } = {}) {
   const agents = new Map<string, FakeAgent>();
   const helpers: FakeAgent[] = [];
   const created: FakeAgent[] = [];
@@ -295,11 +305,13 @@ async function setup({
     ...(listUsageReports ? { usage: { list: listUsageReports } } : {}),
   } as unknown as PaseoApi;
   const recorded: RouteEvent[] = [];
-  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(outages ? { outages } : {}), ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
-  const connection = await provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
+  const provider = createAutoProvider({ record: (event) => recorded.push(event), host: () => api, readSettings: async () => values, ...(outages ? { outages } : {}), ...(unfinished ? { unfinished } : {}), ...(reviewsDir ? { reviewsDir } : {}), ...(watchIntervalMs ? { watchIntervalMs } : {}), ...(modesWaitMs ? { modesWaitMs } : {}) });
+  const connect = () => provider.connect({ capabilities: ["prompt.message", "prompt.command", "prompt.steer", "session.persistence", "session.can_stop_runtime", "session.configure", "session.metrics", "permission", "prompt.image"] } as never);
+  const connection = await connect();
+  let live = connection;
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
-  const send = (input: Record<string, unknown>) => connection.send(input as unknown as ProviderInput);
+  const send = (input: Record<string, unknown>) => live.send(input as unknown as ProviderInput);
   let requests = 0;
   const open = async (persistence?: unknown, { env = {}, ...config }: { env?: Record<string, string>; [key: string]: unknown } = {}) => {
     await send({
@@ -318,7 +330,21 @@ async function setup({
   const notes = () => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "notification" ? [event.item.message] : []));
   const turnState = (id: string) => events.filter((event) => event.type === "session.turn" && event.turnId === id).map((event) => (event as { state: string }).state);
   const persisted = () => events.filter((event) => event.type === "session.persistence").at(-1) as { persistence: { data: Record<string, any> } } | undefined;
-  return { connection, recorded, agents, created, reviewers, workspaces, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
+  /** What a plugin reload does: the connection ends, and the chat opens again from what it saved. */
+  const disconnect = async () => {
+    const saved = JSON.parse(JSON.stringify(persisted()?.persistence.data ?? null));
+    await live.close();
+    return saved;
+  };
+  const reconnect = async (saved: unknown, atOnce: () => unknown = () => undefined) => {
+    events.length = 0;
+    live = await connect();
+    live.onEvent((event) => events.push(event));
+    const opened = open(saved);
+    await atOnce();
+    await opened;
+  };
+  return { disconnect, reconnect, connection, recorded, agents, created, reviewers, workspaces, helpers, send, open, prompt, command, events, notes, turnState, persisted, nextId: () => `req-${++requests}` };
 }
 
 async function until(check: () => boolean, label = "condition") {
@@ -4196,5 +4222,279 @@ describe("with no models set up", () => {
     expect(t.created[0]!.config.provider).toBe(target);
     expect(t.notes().join("\n")).toContain("suggested models, as none are set up");
     expect(t.notes()).toContain("Choose where Auto sends chats in Settings → Plugins → Auto router.");
+  });
+});
+
+describe("a quota that just ran out", () => {
+  const error = "You've hit your usage limit";
+
+  it("sends the next chat to another quota, whatever the readings say", async () => {
+    const usage = ["codex", "claude"].map((providerId) => ({ providerId, windows: [{ id: "weekly", label: "Weekly", usedPct: 20 }] }));
+    const t = await setup({ usage, values: RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: false }) });
+    await t.open();
+    await t.prompt("first", "Sort the imports");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("codex/gpt");
+    t.created[0]!.emit({ type: "turn_started", turnId: "a" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "a", error });
+    expect(t.turnState("first")).toEqual(["started", "failed"]);
+
+    t.events.length = 0;
+    await t.open();
+    await t.prompt("second", "Sort the exports");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+    expect(t.notes().join("\n")).toContain("Skipped codex/gpt (ran out of quota)");
+  });
+
+  it("plans a first message again when its quota refused the classifier", async () => {
+    const values = RoutingValuesSchema.parse({ ...VALUES, classifier: { mode: "model", provider: "codex", model: "gpt" } });
+    const t = await setup({ values, classifierReply: error, snapshot: () => PROVIDERS.map((provider) => (provider.provider === "codex" ? { ...provider, modes: [...provider.modes, { id: "plan" }] } : provider)) });
+    await t.open();
+    await t.prompt("first", "Sort the imports");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.recorded.find((event) => event.type === "classify")).toMatchObject({ outcome: "failed", failure: "quota" });
+    expect(t.created[0]!.config.provider).toBe("claude/opus");
+  });
+
+  const pools = RoutingValuesSchema.parse({
+    defaultTierId: "medium",
+    tiers: [{ id: "medium", name: "Medium", entries: [
+      { id: "neon", provider: "antigravity", model: "gemini-4-neon" },
+      { id: "opus", provider: "antigravity", model: "claude-opus-5-5" },
+    ] }],
+  });
+  const inMs = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const refusal = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m32s.";
+  const minutes = (count: number) => count * 60_000;
+
+  it.each([
+    ["its reading shows it used up", 99.3, null, null, "antigravity/claude-opus-5-5"],
+    ["the reset it names is Gemini's alone", 60, minutes(59.5), minutes(200), "antigravity/claude-opus-5-5"],
+    ["both pools reset then", 60, minutes(59.5), minutes(59.5), null],
+    ["the reset it names is the other pool's", 99.3, minutes(200), minutes(59.5), null],
+    ["nothing tells which pool it was", 60, minutes(200), minutes(100), null],
+  ] as const)("moves from Gemini to Claude on Antigravity only when it is Gemini's limit: %s", async (_why, usedPct, gemini, other, target) => {
+    const usage = [{ providerId: "antigravity", fetchedAt: inMs(0), windows: [
+      { id: "gemini-5h", label: "Gemini 5-hour", usedPct, ...(gemini ? { resetsAt: inMs(gemini) } : {}) },
+      { id: "3p-5h", label: "Claude and GPT 5-hour", usedPct: 46, ...(other ? { resetsAt: inMs(other) } : {}) },
+    ] }];
+    const values = { ...pools, quotaThreshold: 100, resumeOnQuota: true };
+    const t = await setup({ values, usage });
+    await t.open();
+    await t.prompt("task", "Transfer the first batch");
+    await until(() => t.created[0]?.sent.length === 1);
+    expect(t.created[0]!.config.provider).toBe("antigravity/gemini-4-neon");
+    t.created[0]!.emit({ type: "turn_started", turnId: "agy" });
+    t.created[0]!.emit({ type: "turn_failed", turnId: "agy", error: refusal });
+    if (target) {
+      await until(() => t.created[1]?.sent.length === 1);
+      expect(t.created[1]!.config.provider).toBe(target);
+    } else {
+      await until(() => t.turnState("task").includes("failed"));
+      expect(t.created).toHaveLength(1);
+    }
+  });
+});
+
+describe("a plugin reload while a model works", () => {
+  const text = (value: string) => ({ type: "assistant_message", text: value });
+  const tool = (callId: string, status: string) => ({ type: "tool_call", callId, name: "shell", status, detail: { type: "shell", command: "ls" }, error: null });
+
+  /** A chat cut off after “Half”, with its first tool still running. */
+  async function cut(prepare: (delegate: FakeAgent, t: Awaited<ReturnType<typeof setup>>) => void = () => undefined, options: Parameters<typeof setup>[0] = {}) {
+    const t = await setup({ modern: true, ...options });
+    await t.open();
+    await t.prompt("task", "Write the report");
+    await until(() => t.persisted()?.persistence.data.running !== undefined);
+    const delegate = t.created[0]!;
+    const at = () => new Date().toISOString();
+    delegate.activeTurn = { turnId: "t1" };
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.emit({ type: "timeline", turnId: "t1", item: text("Half") }, 2);
+    delegate.emit({ type: "timeline", turnId: "t1", item: tool("c1", "running") }, 3);
+    const message = { type: "user_message", text: "Write the report", messageId: "task" };
+    t.agents.get("auto-1")!.rows = [message, text("Half"), tool("c1", "running")].map((item) => ({ item, timestamp: at() }));
+    delegate.rows = [message, text("Half"), tool("c1", "completed"), text("And the rest")].map((item, index) => ({ item, timestamp: at(), seqEnd: index + 1 }));
+    const saved = await t.disconnect();
+    expect(delegate.listeners.size).toBe(0);
+    prepare(delegate, t);
+    return { ...t, delegate, saved };
+  }
+  const shown = (events: ProviderEvent[]) => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "assistant_message" ? [event.item.text] : []));
+  const turns = (recorded: RouteEvent[]) => recorded.flatMap((event) => (event.type === "turn" ? [event.outcome] : []));
+  const resumed = (events: ProviderEvent[]) => events.flatMap((event) => (event.type === "session.turn" && event.turnId.startsWith("resumed-") ? [event.state] : []));
+
+  it("shows what was missed and follows the model to its end", async () => {
+    const t = await cut();
+    await t.reconnect(t.saved);
+    await until(() => resumed(t.events).length === 1);
+    expect(shown(t.events)).toEqual(["And the rest"]);
+    // The tool's row goes on under the ID it had.
+    expect(t.events.find((event) => event.type === "timeline.item" && event.item.type === "tool_call")).toMatchObject({ item: { id: `delegate:${t.delegate.id}:task:tool:c1`, status: "completed" } });
+    t.delegate.emit({ type: "timeline", turnId: "t1", item: text("Done") }, 5);
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    expect(shown(t.events)).toEqual(["And the rest", "Done"]);
+    expect(resumed(t.events)).toEqual(["started", "completed"]);
+    await until(() => turns(t.recorded).length === 1);
+    expect(t.recorded.filter((event) => event.type === "turn")).toEqual([expect.objectContaining({ outcome: "completed", tier: "Medium", model: "codex/gpt" })]);
+    expect(t.persisted()?.persistence.data.running).toBeUndefined();
+    expect(t.delegate.cancels + t.delegate.reloads).toBe(0);
+  });
+
+  it("shows nothing twice when events come while it looks", async () => {
+    const hold = gate();
+    const t = await cut((delegate) => (delegate.refetchGate = hold.promise));
+    await t.reconnect(t.saved);
+    await until(() => t.delegate.listeners.size === 1);
+    t.delegate.emit({ type: "timeline", turnId: "t1", item: text("And the rest") }, 4);
+    t.delegate.emit({ type: "timeline", turnId: "t1", item: text("Newer") }, 5);
+    hold.release();
+    await until(() => shown(t.events).length === 2);
+    expect(shown(t.events)).toEqual(["And the rest", "Newer"]);
+  });
+
+  it("stops the model again", async () => {
+    const t = await cut();
+    await t.reconnect(t.saved);
+    await until(() => resumed(t.events).length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => resumed(t.events).length === 2);
+    expect(t.delegate.cancels).toBe(1);
+    await until(() => turns(t.recorded).length === 1);
+    expect(turns(t.recorded)).toEqual(["stopped"]);
+  });
+
+  it("asks again what the model waits for", async () => {
+    const t = await cut((delegate) => (delegate.pendingPermissions = [{ id: "p1", provider: "codex", name: "shell", kind: "tool", title: "Run ls" }]));
+    await t.reconnect(t.saved);
+    await until(() => t.events.some((event) => event.type === "session.permission"));
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: "p1", response: { behavior: "allow" } });
+    await until(() => t.delegate.answers.length === 1);
+    expect(t.delegate.answers).toEqual([{ requestId: "p1", response: { behavior: "allow" } }]);
+  });
+
+  it("logs a turn that ended meanwhile, with the time the model took", async () => {
+    const t = await cut((delegate) => (delegate.activeTurn = null));
+    later(60 * 60_000);
+    await t.reconnect(t.saved);
+    await until(() => turns(t.recorded).length === 1);
+    expect(resumed(t.events)).toEqual(["started", "completed"]);
+    expect(shown(t.events)).toEqual(["And the rest"]);
+    const [turn] = t.recorded.filter((event) => event.type === "turn");
+    expect(turn).toMatchObject({ outcome: "completed" });
+    expect((turn as { ms: number }).ms).toBeLessThan(60_000);
+  });
+
+  it("continues on another model when the quota ran out meanwhile", async () => {
+    const usage = ["codex", "claude"].map((providerId) => ({ providerId, windows: [{ id: "weekly", label: "Weekly", usedPct: 20 }] }));
+    const t = await cut((delegate) => Object.assign(delegate, { activeTurn: null, lastError: "You've hit your usage limit" }), { usage, values: RoutingValuesSchema.parse({ ...VALUES, resumeOnQuota: true }) });
+    await t.reconnect(t.saved);
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/opus");
+    expect(JSON.stringify(t.created[1]!.sent[0]!.options)).toContain("Interrupted request (context): Write the report");
+  });
+
+  it("adds a message sent right after the reload to the work that goes on", async () => {
+    const t = await cut();
+    await t.reconnect(t.saved, () => t.prompt("next", "Add a summary"));
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.delegate.sent[1]).toMatchObject({ text: "Add a summary", options: { messageId: "next", activeTurnBehavior: "steer" } });
+    await until(() => t.notes().some((note) => note.includes("joined that work")));
+    expect(shown(t.events)).toEqual(["And the rest"]);
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    expect(t.turnState("next")).toEqual(["started", "completed"]);
+    expect(resumed(t.events)).toEqual([]);
+    await until(() => turns(t.recorded).length === 1);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("sends the message by itself when the model cannot take it mid-turn", async () => {
+    const t = await cut((delegate) => (delegate.sendError = new Error("no steering")));
+    await t.reconnect(t.saved, () => t.prompt("next", "Add a summary"));
+    await until(() => t.turnState("next").includes("failed"));
+    expect(turns(t.recorded)).toContain("interrupted");
+    expect(t.delegate.listeners.size).toBe(0);
+  });
+
+  it("keeps following when the message is a command that has to wait", async () => {
+    const t = await cut();
+    await t.reconnect(t.saved, () => t.command("next", "cross-review"));
+    await until(() => resumed(t.events).length === 1);
+    expect(t.turnState("next")).toEqual(["started", "failed"]);
+    t.delegate.emit({ type: "turn_completed", turnId: "t1" });
+    expect(resumed(t.events)).toEqual(["started", "completed"]);
+  });
+
+  it("says that the work was cut off when Paseo itself stopped", async () => {
+    const t = await cut((delegate) => Object.assign(delegate, { activeTurn: null, status: "closed" }));
+    await t.reconnect(t.saved);
+    await until(() => t.notes().length > 0);
+    expect(t.notes().join()).toContain("may be unfinished");
+    expect(shown(t.events)).toEqual(["And the rest"]);
+    await until(() => turns(t.recorded).length === 1);
+    expect(turns(t.recorded)).toEqual(["interrupted"]);
+    expect(resumed(t.events)).toEqual([]);
+    expect(t.persisted()?.persistence.data.running).toBeUndefined();
+  });
+
+  it("goes on with the same model when Paseo stopped before it saved the chat's first turn", async () => {
+    const unfinished = new Unfinished(join(mkdtempSync(join(tmpdir(), "auto-unfinished-")), "unfinished.json"));
+    const t = await cut((delegate) => Object.assign(delegate, { activeTurn: null, status: "closed" }), { unfinished });
+    await t.reconnect({ key: t.saved.key });
+    await until(() => turns(t.recorded).length === 1);
+    expect(unfinished.get("auto-1")).toBeUndefined();
+    await t.prompt("next", "Go on");
+    await until(() => t.delegate.sent.length === 2);
+    expect(t.created).toHaveLength(1);
+    // Another chat's state under the same agent, as after a rewind, is not taken over.
+    unfinished.save("auto-1", t.saved);
+    await t.reconnect({ key: "other" });
+    await t.prompt("new", "Something else");
+    await until(() => t.created.length === 2);
+  });
+
+  it("logs a turn cut off before any model had the message, and stops a model that is just taking it", async () => {
+    const hold = gate();
+    const t = await setup({ modern: true, create: async (agent) => void (agent.sendGate = hold.promise) });
+    await t.open();
+    await t.prompt("task", "Write the report");
+    await until(() => t.created[0]?.listeners.size === 1);
+    await t.disconnect();
+    hold.release();
+    await until(() => t.created[0]!.cancels === 1);
+    expect(turns(t.recorded)).toEqual(["interrupted"]);
+  });
+
+  it("logs a turn that closing the chat cut off once, and says so when it opens again", async () => {
+    const t = await cut();
+    await t.reconnect(t.saved);
+    await until(() => resumed(t.events).length === 1);
+    await t.send({ type: "session.close", requestId: "close", sessionId: "s1" });
+    await until(() => turns(t.recorded).length === 1);
+    const saved = JSON.parse(JSON.stringify(t.persisted()!.persistence.data));
+    await t.reconnect(saved);
+    await until(() => t.notes().some((note) => note.includes("This chat was closed while")));
+    expect(turns(t.recorded)).toEqual(["interrupted"]);
+  });
+
+  it("offers a plan that waited for an answer again", async () => {
+    const t = await setup({ modern: true });
+    await t.open();
+    await t.prompt("task", "Write the report");
+    await until(() => t.created[0]?.sent.length === 1);
+    const delegate = t.created[0]!;
+    const plan = { id: "plan-1", provider: "codex", name: "plan", kind: "plan", title: "Plan", input: { plan: "1. Write" }, actions: [{ id: "implement", label: "Implement", behavior: "allow" }] };
+    delegate.emit({ type: "turn_started", turnId: "t1" });
+    delegate.emit({ type: "permission_requested", request: plan });
+    delegate.emit({ type: "turn_completed", turnId: "t1" });
+    await until(() => t.persisted()?.persistence.data.running?.plan === true);
+    delegate.pendingPermissions = [plan];
+    await t.reconnect(await t.disconnect());
+    await until(() => resumed(t.events).length === 2);
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: "plan-1", response: { behavior: "allow", selectedActionId: "implement" } });
+    await until(() => delegate.answers.length === 1);
+    expect(t.events.some((event) => event.type === "session.turn" && event.turnId.startsWith("build-") && event.state === "started")).toBe(true);
+    expect(turns(t.recorded)).toEqual(["completed"]);
   });
 });

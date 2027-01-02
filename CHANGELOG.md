@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A plugin reload no longer cuts a chat off from its model.** The model works on while the plugin reloads, such as for an update. The chat now follows it again by itself: it shows what it missed, **Stop** works, open approvals come back, and a message you send meanwhile joins the work. Before, the chat ended with "Provider connection closed" and the model went on unseen.
+- **A restart or crash of Paseo in a chat's first turn no longer loses its model.** The next message goes on with the same model, and the chat says that the last work may be unfinished. Before, a new model started that knew nothing of the chat.
+- **New chats avoid a quota that just ran out,** until the reset that the provider names, or for 10 minutes. Before, they ran into the same limit until the next usage reading. The classifier's own refusal counts for the chat's first message too.
+- **Claude and GPT on Antigravity take over when Gemini's quota there runs out,** and the other way round, also when the error does not say which of the two it was. Auto tells by the reset time in the error or by a current usage reading.
+- **Balancing no longer goes by an Antigravity reading from days ago.** When it is over an hour old, a new chat waits up to 3 seconds for a new one (Paseo 0.23.4 or later).
+- Activity counts **interrupted turns**: those cut off by a restart, a reload, or closing the chat.
+
 ## 1.10.1
 
 - A review you approve uses the model, request and workspace snapshot from the offer. Auto offers only models that have Plan mode, and skips the review if the approved one can no longer do it. Late edits from earlier turns no longer trigger review offers, and an offer is dropped once a later turn has run.

@@ -1,4 +1,4 @@
-// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers] [--serve-ui]
+// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers|reload] [--serve-ui]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const serveUi = process.argv.includes("--serve-ui");
-const PARTS = ["main", "makers"];
+const PARTS = ["main", "makers", "reload"];
 const part = process.argv.find((arg) => arg.startsWith("--part="))?.slice(7);
 assert(!part || PARTS.includes(part), `--part is one of ${PARTS.join(", ")}`);
 if (!part && !serveUi) {
@@ -49,6 +49,103 @@ const setRouting = (values, version = 3) => writeFileSync(settingsFile, JSON.str
 
 /** One call, since inspecting every agent takes longer than a slow turn once the suite has made many. */
 const delegatesOf = (autoId) => json("agent", "ls", "--global", "--label", `paseo.parent-agent-id=${autoId}`);
+
+/** The plugin reloaded, and Paseo restarted, while models work. Also what other chats learn of a used-up quota. */
+async function reloads() {
+  const live = async (id) => (await (await hostClient()).fetchAgent({ agentId: id })).agent;
+  const of = (id, provider) => ({ id, provider, model: "fixture", thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+  setRouting({ tiers: [{ id: "all", name: "All", keywords: [], pattern: "", entries: [of("a", "fixture-builder"), of("b", "fixture-spare")] }], defaultTierId: "all", onOutage: "auto", resumeOnQuota: true }, 4);
+  const begin = (text) => run(text, ["--no-wait"]).agentId;
+  const delegate = (chat) => eventually(() => delegatesOf(chat).map(idOf)[0], "the chat's model");
+  const working = async (id) => Boolean((await live(id)).activeTurn) || (await live(id)).status === "running";
+  const replies = async (id) => (await scratch.timeline(id)).filter((item) => item.type === "assistant_message").map((item) => item.text).join("");
+  const outcomes = (chat) => logged(chat, "turn").map(({ outcome }) => outcome);
+
+  // All at once, since one reload tests them all.
+  const chats = {
+    finishes: begin("Write a long report [slow]"), stopped: begin("Write a second report [slow]"),
+    asks: begin("Remove the old files [approve]"), joined: begin("Write a third report [slow]"), archived: begin("Write a fourth report [slow]"),
+  };
+  const models = {};
+  for (const [name, chat] of Object.entries(chats)) {
+    models[name] = await delegate(chat);
+    await eventually(async () => working(models[name]), `${name}'s model to work`);
+  }
+  const question = await eventually(async () => (await live(chats.asks)).pendingPermissions?.[0], "the question");
+  await eventually(() => Object.values(chats).every((chat) => logged(chat, "route").length === 1), "every model to have its message");
+  json("plugin", "reload", "auto-router");
+  // Sent at once, so that Auto may not have picked the turn up yet.
+  const follow = json("send", chats.joined, "--no-wait", "Mention the budget too");
+  assert(follow, "the follow-up was taken");
+  command(["agent", "archive", chats.archived]);
+
+  for (const name of ["finishes", "stopped", "asks", "joined"]) {
+    await eventually(() => working(chats[name]), `the chat that ${name} to follow its model again`);
+    assert(await working(models[name]), `${name}'s model was left to work`);
+  }
+  assert.match(await notes(chats.finishes), /Auto was reloaded while fixture-builder\/fixture worked\. It follows the model again/);
+  console.log("PASS: after a plugin reload, open chats followed the models that had worked on");
+
+  command(["agent", "stop", chats.stopped]);
+  await eventually(async () => !(await working(models.stopped)), "the model to stop");
+  await eventually(() => outcomes(chats.stopped).length === 1, "the stopped turn in the log");
+  assert.deepEqual(outcomes(chats.stopped), ["stopped"]);
+  console.log("PASS: Stop still reached a model after the reload");
+
+  const again = await eventually(async () => (await live(chats.asks)).pendingPermissions?.[0], "the question to be back");
+  assert.equal(again.id, question.id);
+  await (await hostClient()).respondToPermission(chats.asks, again.id, { behavior: "allow" });
+  await eventually(async () => !(await working(chats.asks)), "the approved work to end");
+  assert.match(await replies(chats.asks), /Remove the old files/);
+  assert.deepEqual(outcomes(chats.asks), ["completed"]);
+  console.log("PASS: an approval asked before the reload could still be given");
+
+  await eventually(async () => !(await working(chats.finishes)) && !(await working(chats.joined)), "the long reports to end", 220);
+  // Paseo writes its own line about the lost connection as if the model had said it.
+  const report = (await replies(chats.finishes)).replace("[System Error] Provider connection closed", "");
+  assert.equal(report, await replies(models.finishes), "the chat has all the model said, once");
+  assert.match(report, /Write a long report/);
+  await eventually(() => outcomes(chats.finishes).length === 1, "the long turn in the log");
+  const [turn] = logged(chats.finishes, "turn");
+  assert(turn.outcome === "completed" && turn.ms > 25_000, `the whole turn is logged: ${JSON.stringify(turn)}`);
+  console.log("PASS: a turn that a reload cut in two was shown and logged as one");
+
+  assert.equal(delegatesOf(chats.joined).length, 1);
+  assert.match(await notes(chats.joined), /your message joined that work|It follows the model again/);
+  const heard = (await scratch.timeline(models.joined)).filter((item) => item.type === "user_message").map((item) => item.text);
+  assert.deepEqual(heard, ["Write a third report [slow]", "Mention the budget too"]);
+  assert.match(await replies(chats.joined), /Write a third report/, "the first request was finished, not interrupted");
+  assert((await live(chats.archived)).archivedAt, "an archived chat stays archived");
+  console.log("PASS: a message sent right after the reload joined the running work, and an archived chat stayed archived");
+
+  const used = begin("Write a summary [exhaust-after-send]");
+  await eventually(() => logged(used, "route").some(({ cause }) => cause === "quota-exhausted"), "the move to another quota");
+  const next = run("Write a title");
+  assert.deepEqual(logged(next.agentId, "route").map(({ to }) => to), ["fixture-spare/fixture"]);
+  assert.match(await notes(next.agentId), /fixture-builder\/fixture \(ran out of quota\)/);
+  console.log("PASS: a new chat avoided the quota that had just run out in another");
+
+  const cut = begin("Write an epilogue [slow]");
+  await eventually(() => logged(cut, "route").length === 1, "its model");
+  // Paseo saves a chat's state only when a turn ends, so after either of these Auto's own copy must do.
+  const first = await delegate(cut);
+  await scratch.crash();
+  assert.equal(send(cut, "Go on").status, "completed");
+  assert.deepEqual(delegatesOf(cut).map(idOf), [first], "the chat went on with the model it had");
+  assert.match(await notes(cut), /so that work may be unfinished/);
+  await eventually(() => outcomes(cut).length === 2, "both turns in the log");
+  assert.deepEqual(outcomes(cut).sort(), ["completed", "interrupted"]);
+  const updated = begin("Write an index [slow]");
+  await eventually(() => logged(updated, "route").length === 1, "its model");
+  await scratch.restart();
+  assert.equal(send(updated, "Go on").status, "completed");
+  assert.equal((await notes(updated)).match(/may be unfinished/g)?.length, 1);
+  await eventually(() => outcomes(updated).length === 2, "both turns in the log");
+  assert.deepEqual(outcomes(updated).sort(), ["completed", "interrupted"]);
+  const kept = JSON.parse(readFileSync(join(scratch.home, "plugin-data/auto-router/unfinished.json"), "utf8"));
+  assert.deepEqual(Object.keys(kept), [chats.archived], "only the chat archived in the middle of its turn is kept, in case it comes back");
+  console.log("PASS: turns that a crash and a restart of Paseo cut off were said to be unfinished, logged as interrupted, and went on with the same model");
+}
 
 /** Builders and reviewers by other makers, and balancing. Part of its own, on its own daemon. */
 async function makersAndBalance() {
@@ -365,6 +462,20 @@ async function scenarios() {
   assert.match(await notes(resumed.agentId), /fixture-builder\/fixture exhausted its quota\. Resuming on fixture-spare\/fixture/);
   setRouting(ROUTING);
   console.log("PASS: an explicit quota failure resumed once on a model with headroom without resending the original message");
+
+  // Usage readings lag behind, so a refusal alone keeps new chats away, until a turn on that model completes.
+  setRouting(withSpare);
+  const afterRefusal = run("Sort the old receipts");
+  assert.equal(afterRefusal.status, "completed");
+  answeredBy(logs(afterRefusal.agentId), "fixture-spare", "Sort the old receipts");
+  assert.match(await notes(afterRefusal.agentId), /fixture-builder\/fixture[^.]*ran out of quota/);
+  assert.equal(send(quota.agentId, "Check whether there is room again").status, "completed");
+  answeredBy(logs(quota.agentId), "fixture-builder", "Check whether there is room again");
+  const afterRoom = run("Sort the new receipts");
+  assert.equal(afterRoom.status, "completed");
+  answeredBy(logs(afterRoom.agentId), "fixture-builder", "Sort the new receipts");
+  setRouting(ROUTING);
+  console.log("PASS: new chats avoided a model that had just run out of quota, and returned once it worked again");
 
   // An overload asks first by default. Trying again keeps the whole conversation, and a completed turn clears the outage.
   setRouting(withSpare);
@@ -877,7 +988,7 @@ try {
       process.once("SIGTERM", done);
     });
   } else {
-    await (part === "makers" ? makersAndBalance() : scenarios());
+    await (part === "makers" ? makersAndBalance() : part === "reload" ? reloads() : scenarios());
   }
 } catch (error) {
   console.error(error);

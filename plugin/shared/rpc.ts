@@ -19,7 +19,7 @@ export const tryClassifier = defineRpc({
 export const matchRoute = defineRpc({
   name: "routing.match",
   input: z.object({ text: z.string().min(1).max(20_000), values: RoutingValuesSchema }),
-  output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()), arrivals: z.array(z.object({ quota: z.string(), at: z.number() })), paces: z.array(z.object({ quota: z.string(), window: z.string(), perHour: z.number() })), troubled: z.array(z.string()) }),
+  output: z.object({ tierId: z.string(), reason: z.string(), alsoMatched: z.array(z.string()), slow: z.array(z.string()), arrivals: z.array(z.object({ quota: z.string(), at: z.number() })), paces: z.array(z.object({ quota: z.string(), window: z.string(), perHour: z.number() })), troubled: z.array(z.string()), spent: z.array(z.string()) }),
 });
 
 /** The routing log's last 30 days, counted on the daemon. The entries themselves stay there. */

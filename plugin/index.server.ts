@@ -12,7 +12,10 @@ import { createPatternTester } from "./server/pattern";
 import { QuotaLedger } from "./server/ledger";
 import { QuotaPace } from "./server/pace";
 import { Outages } from "./server/outages";
+import { spentQuotas } from "./server/spent";
 import { sweepReviewers } from "./server/review";
+import { reopenChats } from "./server/pickup";
+import { Unfinished } from "./server/unfinished";
 import { createRouteLog, routeLogPath } from "./server/route-log";
 import { providerMap, type ProviderInfo } from "./shared/catalog";
 import { subagentInstruction } from "./shared/subagents";
@@ -26,6 +29,7 @@ export default function contribute(server: PluginServerContext) {
   const ledger = new QuotaLedger(async () => arrivals(await log.read(), Date.now() - TURNS_FOR_MS));
   const pace = new QuotaPace(async () => rises(await log.read(), Date.now() - TURNS_FOR_MS));
   const outages = new Outages();
+  const unfinished = new Unfinished(join(dirname(routeLogPath()), "unfinished.json"));
   /** Chats Auto routes, to notice when the user moves one to another provider. */
   const onAuto = new Set<string>();
   const earlierChats = log.read().then((entries) => void chatsOnAuto(entries).forEach((chat) => onAuto.add(chat)), () => undefined);
@@ -49,12 +53,27 @@ export default function contribute(server: PluginServerContext) {
       await new Promise((done) => setTimeout(done, 2_000));
     }
   };
+  // Models work on while the plugin is reloaded, so the chats they belong to follow them again.
+  let reopening = false;
+  const reopen = async (paseo: PaseoApi) => {
+    if (reopening) return;
+    reopening = true;
+    // Paseo registers the Auto provider only once this plugin has started.
+    for (let attempt = 0; attempt < 15 && !stopped; attempt += 1) {
+      await new Promise((done) => setTimeout(done, 1_000));
+      if (!stopped && (await reopenChats(paseo).catch(() => false))) return;
+    }
+  };
+  // Paseo 0.23 gives plugins its API at once; before that, the first agent that opens brings it.
+  const own = (server as { paseo?: PaseoApi }).paseo;
+  if (own) void reopen(own);
   const removeSubscription = settings.subscribe((state) => warm(state).catch(() => undefined));
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }) => markChat(request));
   const removeHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (!api) {
       api = context.paseo;
       const paseo = api;
+      void reopen(paseo);
       void sweepReviewers(paseo, reviewsDir).catch(() => undefined);
       void sweepClassifiers(paseo)
         .catch(() => undefined)
@@ -91,7 +110,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(matchRoute, async ({ text, values }) => {
     const matched = matchTier(values, text);
-    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list(), paces: pace.list(), troubled: values.onOutage === "off" ? [] : outages.recent() };
+    return { tierId: matched.tier.id, reason: matched.reason, alsoMatched: matched.alsoMatched.map((tier) => tier.id), slow: matched.slow.map((tier) => tier.id), arrivals: ledger.list(), paces: pace.list(), troubled: values.onOutage === "off" ? [] : outages.recent(), spent: spentQuotas.recent() };
   });
   server.handle(readActivity, async () => {
     const state = await settings.read();
@@ -111,6 +130,7 @@ export default function contribute(server: PluginServerContext) {
       pace,
       outages,
       reviewsDir,
+      unfinished,
       // The end-to-end tests name their fixture providers here.
       keepsConversation: new Set([...KEEPS_CONVERSATION, ...(process.env.AUTO_ROUTER_KEEPS_CONVERSATION?.split(",") ?? [])]),
       host() {
@@ -133,5 +153,6 @@ export default function contribute(server: PluginServerContext) {
     removeSubscription();
     closeClassifiers();
     setPatternTester(null);
+    return Promise.all([log.flush(), unfinished.flush()]).then(() => undefined);
   };
 }

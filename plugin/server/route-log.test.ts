@@ -78,6 +78,12 @@ describe("Activity from the log", () => {
     expect(result.empty).toBe(false);
   });
 
+  it("counts interrupted turns apart from failed and stopped ones", async () => {
+    const turn = (outcome: string) => ({ at: before(1), type: "turn", outcome, tier: "Simple", tierId: "s", ms: 5_000 });
+    const result = await activity(lines(turn("interrupted"), turn("interrupted"), turn("stopped"), turn("completed")));
+    expect(tier(result, "Simple")).toMatchObject({ interrupted: 2, stopped: 1, failed: 0, typicalMs: 5_000 });
+  });
+
   it("is empty without a log", async () => {
     const result = summarize(await createRouteLog(file()).read(), values, NOW);
     expect(result).toMatchObject({ empty: true, since: null, corrections: [] });

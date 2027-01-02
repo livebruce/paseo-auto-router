@@ -155,6 +155,7 @@ function Figures({ data, theme, providers }: { data: Activity; theme: Theme; pro
                 `Work grew ${tier.grew}`,
                 `Failed turns ${tier.failed}`,
                 `Stopped turns ${tier.stopped}`,
+                ...(tier.interrupted ? [`Interrupted turns ${tier.interrupted}`] : []),
                 tier.typicalMs === null ? "Turn time not recorded" : `Typical turn ${duration(tier.typicalMs)}`,
               ].join(" · ")}
               testID={`auto-router-activity-tier-${index}`}

@@ -16,7 +16,7 @@ import {
   type ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { antigravityQuotaPool, modelIdOf, modelOf, providerMap, providerProblem, quotaState, thresholdOf, type ModelInfo, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { antigravityQuotaPool, modelIdOf, modelOf, providerMap, providerProblem, quotaState, refusedPool, thresholdOf, type ModelInfo, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import {
   AUTO_MODES,
   AUTO_THINKING,
@@ -102,11 +102,14 @@ import { QuotaLedger } from "./ledger";
 import { QuotaPace } from "./pace";
 import { describeOutage, outageOf, Outages, type Outage } from "./outages";
 import { HostReadings } from "./readings";
+import { resetsInMs, spentQuotas } from "./spent";
+import { missedRows, rowsSince } from "./pickup";
 import { TimelineRelay } from "./relay";
+import type { Unfinished } from "./unfinished";
 import { buildPrompt, describeFindings, fixPrompt, openReviewer, parseFindings, REVIEW_TIMEOUT_MS, reviewPrompt, runReview, type Finding } from "./review";
 import type { RecordEvent, RouteEvent } from "./route-log";
 import { canConfigure, reconfigure, relabel, stopTurn, type ConfigPatch } from "./sdk";
-import type { AgentHandle, DelegateEvent, PaseoApi, SendAttachment } from "./types";
+import type { AgentHandle, DelegateEvent, DelegateItem, NumberedEvent, PaseoApi, SendAttachment } from "./types";
 
 export { AGENT_ID_ENV, DELEGATE_METADATA_KEY, delegateRoute } from "./convert";
 
@@ -139,6 +142,10 @@ const HOUR_MS = 60 * 60 * 1_000;
 /** How long a chat waits for a provider that is still loading, and how often it looks. */
 const MODES_WAIT_MS = 30_000;
 const MODES_POLL_MS = 100;
+/** A reopened chat looks this often, and at most this many times, whether Paseo lists it as open, and wants to see it so this many times in a row. */
+const SHOWN_POLL_MS = 60;
+const SHOWN_LOOKS = 80;
+const SHOWN_SETTLES = 5;
 /** An Ask chat only needs the provider's thinking levels and earlier sessions, so it waits less and then goes on. */
 const ASK_WAIT_MS = 10_000;
 /** Messages shorter than this skip the escalation check: "ok", "continue", "run the tests". */
@@ -191,9 +198,32 @@ const ParkedSchema = z.object({
   /** Auto had raised its thinking, so it goes back to its tier's level. */
   raised: z.boolean().optional(),
 });
+const RecoverySchema = z.enum(["auto", "ask", "off"]).optional();
+/** A turn that a model works on, kept so that Auto can follow it again after the plugin was reloaded. */
+const RunningSchema = z.object({
+  /** The turn's ID, which its message has in the model's chat too. */
+  turn: z.string(),
+  delegateId: z.string(),
+  sentAt: z.number(),
+  /** What the user asked for, in case another model must take over. */
+  request: z.string(),
+  /** Resolved `provider/model`. */
+  model: z.string().optional(),
+  tierName: z.string().optional(),
+  onQuota: RecoverySchema,
+  onOutage: RecoverySchema,
+  builds: z.boolean().optional(),
+  quiet: z.boolean().optional(),
+  moved: z.object({ target: z.string(), why: z.string() }).optional(),
+  /** The turn itself is over and logged, and its plan waits for an answer. */
+  plan: z.boolean().optional(),
+  /** The chat was closed, which stopped the model. The turn is logged. */
+  stopped: z.boolean().optional(),
+});
 const PersistedSchema = z.object({
   key: z.string(),
   binding: BindingSchema.optional(),
+  running: RunningSchema.optional().catch(undefined),
   /** Usage windows this chat has already warned about, as `provider:window:resetsAt`. */
   quotaWarned: z.array(z.string()).optional(),
   /** The composer controls, once set. Paseo also passes them back when it reopens the chat. */
@@ -254,6 +284,8 @@ type Built = NonNullable<z.infer<typeof PersistedSchema>["built"]>;
 type Binding = z.infer<typeof BindingSchema>;
 type Parked = z.infer<typeof ParkedSchema>;
 type Persisted = z.infer<typeof PersistedSchema>;
+type Left = z.infer<typeof RunningSchema>;
+type Found = ReturnType<AgentHandle["refresh"]>;
 type Input<T extends ProviderInput["type"]> = Extract<ProviderInput, { type: T }>;
 
 type RouteChoice = "keep" | "switch" | "cancel";
@@ -300,6 +332,8 @@ interface Turn {
   canceled: boolean;
   /** Ended because Paseo closed the session, which says nothing about the turn. */
   closed?: boolean;
+  /** When the model was done, if that was before Auto found out. */
+  endedAt?: number;
   /** The last stop asked for, so that two never overlap: one may reload the session. */
   stopping?: Promise<void>;
   /** The delegate's own ID for this turn, from its first `turn_started`. */
@@ -335,6 +369,19 @@ interface Turn {
   /** Checks in a row that found the delegate idle while this turn waited for its end. */
   idleChecks: number;
   watchdog?: ReturnType<typeof setInterval>;
+}
+
+/** A model still at work on a turn that a reload cut off, when the user's next message came before Auto could follow it. */
+interface Unfollowed {
+  delegate: AgentHandle;
+  left: Left;
+  /** The model's own ID for the turn. */
+  turnId?: string;
+  /** Has the turn follow the model from now on, with everything it did since. */
+  adopt(turn: Turn, work: Work, turnId?: string): void;
+  /** Follows the model in a turn of its own. */
+  resume(): void;
+  drop(): void;
 }
 
 /** One subscription to a delegate. A turn that starts from an approved plan takes it over. */
@@ -413,6 +460,7 @@ interface Session {
   /** Plans waiting for an answer: the provider's own approve action, and the model Auto offered to build with. */
   plans: Map<string, PlanCard>;
   openPlan?: OpenPlan;
+  unfollowed?: Unfollowed;
   card?: OwnCard;
   review?: RunningReview;
   /** Shows a review's result once the running turn has ended. */
@@ -452,6 +500,8 @@ export interface AutoProviderDependencies {
   pace?: QuotaPace;
   /** Which providers had an outage lately. */
   outages?: Outages;
+  /** Keeps the state of chats whose turn is not over, for when Paseo did not. */
+  unfinished?: Unfinished;
   /** Where workspaces are kept for reviews. Without it there are none. */
   reviewsDir?: string;
   reviewTimeoutMs?: number;
@@ -542,7 +592,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
   const outages = deps.outages ?? new Outages();
   /** What a choice between models goes by. */
   const planOptions = (values: RoutingValues, known: Pick<PlanOptions, "hasImages" | "providers" | "usage">): PlanOptions =>
-    ({ ...known, sentSince: ledger.sentSince, perHour: pace.perHour, troubled: recoveryOf(values) === "off" ? [] : outages.recent() });
+    ({ ...known, sentSince: ledger.sentSince, perHour: pace.perHour, troubled: recoveryOf(values) === "off" ? [] : outages.recent(), spent: spentQuotas.recent() });
   return {
     id: AUTO_PROVIDER_ID,
     label: "Auto",
@@ -679,6 +729,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       function persist(session: Session) {
+        if (session.agentId) deps.unfinished?.save(session.agentId, session.state.running && session.state);
         emit({ type: "session.persistence", sessionId: session.id, persistence: { version: 1, data: session.state } });
       }
 
@@ -718,7 +769,27 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         open.unsubscribe?.();
         for (const item of open.follow.relay.running.values()) row(session, { ...item, status: "canceled" } as ProviderTimelineItem);
         session.carriedRows = new Map(open.follow.relay.running);
+        forgetRunning(session);
         settlePermission(session, open.id);
+      }
+
+      /** Saves that a model works on this turn. The caller persists it. */
+      function noteRunning(session: Session, turn: Turn, work: Work) {
+        if (!turn.binding || turn.sentAt === undefined) return;
+        // Images are not kept, and another model could not do without them.
+        const recovery = (choice: Recovery | undefined) => (work.images.length ? "off" : choice);
+        const left: Left = {
+          turn: turn.id, delegateId: turn.binding.delegateId, sentAt: turn.sentAt, request: requestOf(turn, work).slice(0, FIRST_REQUEST_LIMIT),
+          model: turn.legModel, tierName: turn.tierName, onQuota: recovery(turn.onQuota), onOutage: recovery(turn.onOutage),
+          builds: turn.builds, quiet: work.quiet, moved: turn.moved,
+        };
+        session.state = { ...session.state, running: left };
+      }
+
+      function forgetRunning(session: Session) {
+        if (!session.state.running) return;
+        session.state = { ...session.state, running: undefined };
+        persist(session);
       }
 
       function onPlanEvent(session: Session, open: OpenPlan, event: DelegateEvent) {
@@ -759,6 +830,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         session.openPlan = undefined;
         session.active = turn;
         emit({ type: "session.turn", sessionId: session.id, turnId: turn.id, state: "started" });
+        noteRunning(session, turn, open.follow.work);
+        persist(session);
         watch(session, turn, open.follow.delegate, open.follow.work);
         return turn;
       }
@@ -770,8 +843,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.legSince = now;
       }
 
-      async function recordTurn(session: Session, turn: Turn, outcome: "completed" | "failed" | "stopped") {
-        const endedAt = Date.now();
+      async function recordTurn(session: Session, turn: Turn, outcome: Extract<RouteEvent, { type: "turn" }>["outcome"]) {
+        const endedAt = turn.endedAt ?? Date.now();
         if (turn.approval) await turn.approval;
         const { sentAt, delegate, planned } = turn;
         const { binding, tierName, legModel } = turn.tookMessage ?? turn;
@@ -782,7 +855,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           ...(binding && sentAt !== undefined
             ? { ...(tierName && binding.tierId ? { tier: tierName, tierId: binding.tierId } : {}), model: legModel ?? binding.target, ms: endedAt - sentAt }
             // None of the tier's models could take the message, which is that tier's failure.
-            : outcome === "failed" && planned ? { tier: planned.name, tierId: planned.id } : {}),
+            : (outcome === "failed" || outcome === "interrupted") && planned ? { tier: planned.name, tierId: planned.id } : {}),
           ...(turn.legs && turn.legs.length > 1 ? { models: turn.legs } : {}),
         };
         let { usage } = turn;
@@ -809,16 +882,22 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.routeChoice?.resolve("cancel");
         turn.routeChoice = undefined;
         turn.release?.();
-        if (turn.sent && session.state.binding?.delegateId === turn.binding?.delegateId) {
-          session.state = { ...session.state, lastActivityAt: Date.now() };
-          persist(session);
-        }
         if (state === "completed") {
           holdPlan(session, turn);
-          if (turn.binding) outages.clear(providerOf(turn.binding.target));
+          if (turn.binding) {
+            outages.clear(providerOf(turn.binding.target));
+            spentQuotas.worked(quotaOf(turn.legModel ?? turn.binding.target), turn.legSince ?? turn.sentAt ?? turn.startedAt);
+          }
+        }
+        const { running } = session.state;
+        const active = turn.sent && session.state.binding?.delegateId === turn.binding?.delegateId;
+        if (running || active) {
+          const left = running && (turn.closed ? { ...running, stopped: true } : session.openPlan ? { ...running, plan: true } : undefined);
+          session.state = { ...session.state, running: left, ...(active ? { lastActivityAt: Date.now() } : {}) };
+          persist(session);
         }
         releaseDelegateEvents(session, turn);
-        if (!turn.closed && !turn.unlogged) void recordTurn(session, turn, state === "canceled" ? "stopped" : state);
+        if (!turn.unlogged) void recordTurn(session, turn, turn.closed ? "interrupted" : state === "canceled" ? "stopped" : state);
         const footer = state === "completed" && has("session.metrics") && turn.binding ? [...routeMetrics(turn.binding, turn.tierName), ...metrics] : [];
         emit({
           type: "session.turn",
@@ -843,7 +922,10 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         // Paseo also opens sessions with no agent, such as to list a draft's composer controls.
         const agentId = input.config.env?.[AGENT_ID_ENV];
         const stored = PersistedSchema.safeParse(input.persistence?.data);
-        const state = stored.success ? stored.data : { key: randomUUID() };
+        const own = agentId ? PersistedSchema.safeParse(deps.unfinished?.get(agentId)) : undefined;
+        // Auto's own copy is there only while a turn is not over, and is then the newer one.
+        const mine = own?.success && (!stored.success || own.data.key === stored.data.key) ? own.data : undefined;
+        const state = mine ?? (stored.success ? stored.data : { key: randomUUID() });
         // Paseo stores what the composer last set and passes it back; Auto's own copy covers the rest.
         const fromPaseo = controlsFrom({
           mode: input.config.mode,
@@ -883,13 +965,24 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         publishCommands(session);
         if (!session.controlsChosen) void mirrorDelegate(session);
         void prewarm();
+        const left = agentId ? state.running : undefined;
+        /** How the model is found. Asking for its commands wakes it up, and then one that was cut off looks as if it had finished. */
+        let found: Found | undefined;
         if (agentId && state.binding) {
           const delegate = safeRef(state.binding.delegateId);
-          if (delegate) void refreshCommands(session, delegate);
+          if (delegate && left) {
+            found = delegate.refresh();
+            void found.catch(() => undefined).then(() => refreshCommands(session, delegate));
+          } else if (delegate) void refreshCommands(session, delegate);
           void publishMetrics(session);
         }
         // Paseo owns the Auto chat's history, so there is nothing to replay.
         emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+        if (left) {
+          void serial(session, () => pickUp(session, left, found)).catch((error: unknown) => {
+            if (sessions.get(session.id) === session) chatNote(session, "warning", `Auto could not look up what ${state.binding?.target ?? "the model"} did since this chat was cut off: ${describeError(error)}. The delegate chat has all of it.`);
+          });
+        }
       }
 
       /** A chat on screen may soon ask the classifier; a helper that waited too long is replaced now. */
@@ -939,6 +1032,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
       }
 
       const readings = new HostReadings((usage) => {
+        spentQuotas.read(usage);
         for (const { quota, window, rose, ms } of pace.add(usage)) deps.record?.({ type: "usage", quota, window, rose, ms });
       });
       const knownProviders = (api: PaseoApi) => readings.providers(api);
@@ -959,16 +1053,15 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return filled;
       };
       const currentUsage = (api: PaseoApi) => readings.usageNow(api);
-      const freshUsage = (api: PaseoApi, values: RoutingValues, providers: ProviderMap | null) =>
-        readings.usageFresh(
-          api,
-          new Set(
-            values.tiers
-              .flatMap((tier) => tier.entries)
-              .filter((entry) => entry.enabled && providerProblem(providers, entry.provider) === null)
-              .map((entry) => entry.provider),
-          ),
+      /** The usage sources of the providers that the tiers use. */
+      const sourcesOf = (values: RoutingValues, providers: ProviderMap | null) =>
+        new Set(
+          values.tiers
+            .flatMap((tier) => tier.entries)
+            .filter((entry) => entry.enabled && providerProblem(providers, entry.provider) === null)
+            .map((entry) => entry.provider),
         );
+      const freshUsage = (api: PaseoApi, values: RoutingValues, providers: ProviderMap | null) => readings.usageFresh(api, sourcesOf(values, providers));
 
       /** Paseo creates agents from `provider/model`; a bare provider target uses its default model. */
       async function resolveModel(
@@ -1709,12 +1802,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
        * delegate accepts the message, so a stopped turn leaves the chat where it was.
        */
       async function resolveDelegate(api: PaseoApi, session: Session, turn: Turn, work: Work): Promise<Resolved | null> {
-        const [values, providers, usageNow] = await Promise.all([readSettings(), knownProviders(api), currentUsage(api)]);
-        await ledger.ready;
+        const [values, providers] = await Promise.all([readSettings(), knownProviders(api), ledger.ready]);
+        const previous = session.state.binding;
+        // A chat that keeps its model needs no new reading.
+        const usageNow = await (!previous || work.reroute ? readings.usageToRoute(api, sourcesOf(values, providers)) : currentUsage(api));
         turn.onQuota = work.command || work.reroute ? "off" : recoveryOf(values);
         // Another model may not have the command, and this one would run it twice.
         turn.onOutage = work.command ? "off" : recoveryOf(values);
-        const previous = session.state.binding;
         const options = planOptions(values, { hasImages: work.images.length > 0, providers, usage: usageNow });
         let approved: { plan: RoutePlan; started: Started; handoff: Handoff | null; cause: Proposal["about"]; by?: "auto" | "user" } | undefined;
         /** The chat's current model, once its delegate is known to be there. */
@@ -1911,7 +2005,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           if (!current(session, turn)) return null;
           recordVerdict(session, judge, "first-message", verdict);
           if (verdict.tier) by = { method: "classifier" };
-          plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, options) : { ...plan, reason: verdict.reason };
+          // The classifier can take seconds. Its own quota, or another chat's, may have run out meanwhile.
+          const now = planOptions(values, { hasImages: options.hasImages, providers, usage: readings.lastUsage ?? usageNow });
+          plan = verdict.tier ? planTier(values, verdict.tier, verdict.reason, now) : { ...planMatched(values, matched, now), reason: verdict.reason };
         }
         if (plan.error) throw new Error(plan.error);
         const firstRun = isUnconfigured(values) && plan.candidates.length === 0;
@@ -2020,6 +2116,20 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         return { ...from, chosenBy: "user", move: { ...left, ...(direction ? { direction } : {}) } };
       }
 
+      /** The file of the workspace that a finished tool call edited. */
+      function editedFile(session: Session, item: ProviderTimelineItem | DelegateItem): string | undefined {
+        if (item.type !== "tool_call" || item.status !== "completed" || (item.detail.type !== "edit" && item.detail.type !== "write")) return undefined;
+        const path = resolve(session.cwd, item.detail.filePath);
+        return path.startsWith(`${resolve(session.cwd)}/`) ? path : undefined;
+      }
+
+      /** Passes a delegate's events to the turn that follows it, or to the plan it left open. */
+      const deliverTo = (session: Session, follow: Follow) => (event: DelegateEvent) => {
+        const open = session.openPlan;
+        if (open?.follow === follow) onPlanEvent(session, open, event);
+        else onDelegateEvent(session, follow.turn, follow.delegate, follow.relay, follow.work, event);
+      };
+
       function onDelegateEvent(session: Session, turn: Turn, delegate: AgentHandle, relay: TimelineRelay, work: Work, event: DelegateEvent) {
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
         turn.lastEventAt = Date.now();
@@ -2038,8 +2148,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             const item = relay.accept(event.item);
             if (item) {
               if (item.type === "compaction" && item.status === "completed") session.state = { ...session.state, compacted: true };
-              const edited = item.type === "tool_call" && item.status === "completed" && (item.detail.type === "edit" || item.detail.type === "write") ? resolve(session.cwd, item.detail.filePath) : undefined;
-              if (turn.sawStart && ours(event.turnId) && edited?.startsWith(`${resolve(session.cwd)}/`)) turn.edited.add(edited);
+              const edited = editedFile(session, item);
+              if (edited && turn.sawStart && ours(event.turnId)) turn.edited.add(edited);
               if (item.type === "assistant_message" && turn.sawStart && ours(event.turnId) && providerOf(turn.binding?.target ?? "") === "antigravity") {
                 turn.quotaWarning = antigravityQuotaWarning(item.text);
               }
@@ -2197,6 +2307,13 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           // Stopped meanwhile: nothing is approved, and the chat stays on the model it had.
           if (!going()) return void (await started?.undo?.());
           await delegate.respondToPermission({ requestId: permissionId, response });
+          // A move to the build model, and that a review follows, must outlast a reload too.
+          if (going() && turn.follow) {
+            const sent = session.state.running?.turn;
+            noteRunning(session, turn, turn.follow.work);
+            if (sent && session.state.running) session.state = { ...session.state, running: { ...session.state.running, turn: sent } };
+            persist(session);
+          }
         } catch (error) {
           turn.builds = false;
           turn.planApproved = false;
@@ -2682,6 +2799,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           outages.add(providerOf(target));
           record(session, { type: "outage", model: target, kind: outage });
         }
+        // Readings lag behind, so the next chat would otherwise run into the same limit.
+        if (quota && target) spentQuotas.add(quotaOf(turn.legModel ?? target), error);
         if (turn.moved && target) {
           finish(session, turn, "failed", `${turn.moved.target} ${turn.moved.why}, and ${target}, which took over, failed too: ${error}`);
           return;
@@ -2788,7 +2907,6 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         );
       }
 
-      /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
       /** A gap in the stream can swallow a turn's start. What runs now is this turn, unless it is an earlier one still ending. */
       function adoptStart(session: Session, turn: Turn, delegate: AgentHandle, turnId: string | undefined) {
         if (turn.sawStart || !turnId || turnId === turn.staleTurnId || turnKey(delegate, turnId) === session.endedTurnId || session.stoppedTurnIds.has(turnKey(delegate, turnId))) return;
@@ -2796,6 +2914,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         turn.delegateTurnId ??= turnId;
       }
 
+      /** After a reconnect the end of the turn may have been missed; the delegate's state says. */
       async function recover(session: Session, turn: Turn, delegate: AgentHandle, work: Work) {
         const refreshed = await delegate.refresh().catch(() => null);
         if (!current(session, turn) || !turn.dispatched || turn.delegate !== delegate) return;
@@ -2854,11 +2973,11 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         const plan = planTier(values, tier, "resuming after quota exhaustion", options);
         const failedProvider = providerOf(previous.target);
         const failedModel = modelIdOf(previous.target) || modelOf(providers?.get(failedProvider), "")?.id || "";
-        // Account-wide or unspecified quota failures may affect both Antigravity pools.
+        // Account-wide quota failures may affect both Antigravity pools, so an unnamed pool must show in the readings.
         const failedPool = failedProvider !== "antigravity" ? undefined
           : isAntigravityThirdPartyLimit(error) ? "3p"
           : /\bmodel quota\b/i.test(error) ? antigravityQuotaPool(failedModel)
-          : undefined;
+          : refusedPool(options.usage, failedModel, { resetsInMs: resetsInMs(error) });
         const candidate = plan.candidates.find((entry) => {
           if (entry.tierId !== tier.id || entry.quota?.level !== "ok" || entry.quota.age) return false;
           if (entry.provider !== failedProvider) return true;
@@ -2978,11 +3097,8 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           session.carriedRows = undefined;
           const follow: Follow = { turn, delegate, relay, work };
           turn.follow = follow;
-          const subscription = delegate.timeline.subscribe(({ event }) => {
-            const open = session.openPlan;
-            if (open?.follow === follow) onPlanEvent(session, open, event);
-            else onDelegateEvent(session, follow.turn, delegate, relay, work, event);
-          });
+          const deliver = deliverTo(session, follow);
+          const subscription = delegate.timeline.subscribe(({ event }) => deliver(event));
           turn.unsubscribe = subscription;
           await subscription.ready;
           if (!current(session, turn)) return;
@@ -3013,6 +3129,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
             lastActivityAt: Date.now(),
             ...(recordRequest ? { lastRequest: instructions.slice(0, FIRST_REQUEST_LIMIT) } : {}),
           };
+          if (current(session, turn) && turn.dispatched) noteRunning(session, turn, work);
           persist(session);
           const kept = resolved.started?.undo !== undefined;
           if (resolved.created || kept) {
@@ -3045,6 +3162,9 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
 
       async function runTurn(session: Session, turn: Turn, work: Work) {
         try {
+          const { unfollowed } = session;
+          session.unfollowed = undefined;
+          if (unfollowed && (await takeUp(session, turn, work, unfollowed))) return;
           if (work.review) return await reviewOnRequest(session, turn, work.review.focus);
           const resolved = await resolveDelegate(deps.host(), session, turn, work);
           if (!resolved) return;
@@ -3109,6 +3229,216 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         void serial(session, () => runTurn(session, turn, work));
       }
 
+      /** Saves what a message that joined a running turn says about the chat. */
+      function noteJoined(session: Session, work: Work) {
+        const { choice } = session.state;
+        session.state = {
+          ...session.state,
+          ...(work.text ? { lastRequest: work.text.slice(0, FIRST_REQUEST_LIMIT) } : {}),
+          ...(work.images.length ? { hasImages: true } : {}),
+          ...(choice ? { choice: { ...choice, messages: choice.messages + 1 } } : {}),
+        };
+        persist(session);
+      }
+
+      /** Waits until Paseo has the reopened chat. What Auto says before that is taken for old history and dropped. */
+      async function untilShown(session: Session, open: () => boolean) {
+        const chat = deps.host().agents.ref(agentIdOf(session));
+        const pause = () => new Promise((done) => setTimeout(done, SHOWN_POLL_MS));
+        let listed = 0;
+        // Paseo lists a chat as open a moment before it listens to it. A message from the user comes only after both.
+        for (let look = 0; look < SHOWN_LOOKS && listed < SHOWN_SETTLES && open() && !session.active; look += 1) {
+          const status = (await chat.refresh().catch(() => null))?.agent.status;
+          listed = status === "idle" || status === "running" ? listed + 1 : 0;
+          await pause();
+        }
+      }
+
+      /**
+       * Goes on with a turn that was cut off when the plugin was reloaded. The model worked on, so the
+       * chat shows what it did since. If it still works, or waits for an answer, a new turn follows it
+       * to its end, which makes Stop and its questions work again.
+       */
+      async function pickUp(session: Session, left: Left, found?: Found) {
+        const { binding } = session.state;
+        const open = () => sessions.get(session.id) === session;
+        await untilShown(session, open);
+        if (!open()) return;
+        if (!binding || binding.delegateId !== left.delegateId) return forgetRunning(session);
+        if (left.stopped) {
+          forgetRunning(session);
+          chatNote(session, "warning", `This chat was closed while ${binding.target} worked on the last message, so that work may be unfinished. Send a message to go on.`);
+          return;
+        }
+        const api = deps.host();
+        const delegate = api.agents.ref(left.delegateId);
+        const values = await readSettings().catch(() => null);
+        /** The turn as the log knows it, when no turn of the chat follows it any more. */
+        const log = (outcome: "completed" | "failed" | "interrupted", endedAt?: number) => {
+          if (left.plan) return;
+          const ended: Turn = { ...newTurn(left.turn), delegate, binding, legModel: left.model, tierName: left.tierName, sentAt: left.sentAt, ...(endedAt ? { endedAt } : {}) };
+          void recordTurn(session, ended, outcome);
+        };
+        const before = (await (found ?? delegate.refresh()))?.agent;
+        if (!open()) return;
+        const lost = !before || Boolean(before.archivedAt);
+        if (lost || before.status === "closed") {
+          // Paseo itself was restarted, which ends every model's session.
+          const [mine, theirs] = lost ? [] : await Promise.all([rowsSince(api.agents.ref(agentIdOf(session)), left), rowsSince(delegate, left)]).catch(() => []);
+          if (!open()) return;
+          if (mine && theirs) showMissed(session, left, mine.items, theirs.items);
+          forgetRunning(session);
+          log("interrupted", theirs?.lastAt);
+          if (!left.plan) chatNote(session, "warning", `Paseo stopped while ${binding.target} worked on the last message, so that work may be unfinished. Send a message to go on.`);
+          return;
+        }
+
+        const waiting: NumberedEvent[] = [];
+        let deliver = (payload: NumberedEvent): void => void waiting.push(payload);
+        const subscription = delegate.timeline.subscribe((payload) => deliver(payload));
+        let kept = false;
+        try {
+          await subscription.ready;
+          // Asked again, since only now is nothing missed between the answer and the events.
+          const agent = (await delegate.refresh())?.agent;
+          const [mine, theirs] = await Promise.all([rowsSince(api.agents.ref(agentIdOf(session)), left), rowsSince(delegate, left)]);
+          if (!open() || !agent) return;
+          const relay = showMissed(session, left, mine.items, theirs.items);
+          const pending = agent.pendingPermissions ?? [];
+          const lastText = theirs.items.filter((item) => item.type === "assistant_message").at(-1)?.text ?? "";
+
+          const adopt = (turn: Turn, work: Work, turnId = agent.activeTurn?.turnId) => {
+            const follow: Follow = { turn, delegate, relay, work };
+            Object.assign(turn, {
+              delegate, binding, follow, unsubscribe: subscription, dispatched: true, sent: true, sawStart: true, sentAt: left.sentAt,
+              legModel: left.model, tierName: left.tierName, delegateTurnId: turnId, onQuota: left.onQuota, onOutage: left.onOutage,
+              afterPlan: values?.afterPlan, builds: left.builds, moved: left.moved,
+              edited: new Set(theirs.items.flatMap((item) => editedFile(session, item) ?? [])),
+              ...(turnId !== agent.activeTurn?.turnId ? { staleTurnId: agent.activeTurn?.turnId } : {}),
+              ...(providerOf(binding.target) === "antigravity" ? { quotaWarning: antigravityQuotaWarning(lastText) } : {}),
+            } satisfies Partial<Turn>);
+            session.state = { ...session.state, running: left };
+            persist(session);
+            const pass = deliverTo(session, follow);
+            for (const request of pending) pass({ type: "permission_requested", provider: agent.provider, request } as DelegateEvent);
+            deliver = ({ event }) => pass(event);
+            for (const { event, seq } of waiting) {
+              const shown = event.type === "timeline" ? seq !== undefined && seq <= theirs.end
+                : event.type === "permission_requested" && pending.some(({ id }) => id === event.request.id);
+              if (!shown) pass(event);
+            }
+            if (current(session, turn)) watch(session, turn, delegate, work);
+          };
+          const resume = () => {
+            const turn = newTurn(`resumed-${randomUUID()}`);
+            const work: Work = { text: left.request, images: [], attachments: [], ...(left.quiet ? { quiet: true } : {}) };
+            session.active = turn;
+            emit({ type: "session.turn", sessionId: session.id, turnId: turn.id, state: "started" });
+            const working = Boolean(agent.activeTurn) || pending.length > 0;
+            if (!left.plan) {
+              note(session, turn, "resumed", "info", working
+                ? `Auto was reloaded while ${binding.target} worked. It follows the model again, and nothing was lost.`
+                : `${binding.target} finished while Auto was reloaded. This chat now has all it did.`);
+            }
+            if (left.plan && !agent.activeTurn) turn.unlogged = true;
+            if (!working && theirs.lastAt) turn.endedAt = theirs.lastAt;
+            adopt(turn, work);
+            if (agent.activeTurn) return;
+            // Codex asks about a plan after its turn, so that one ends here with its card open.
+            const end = () => finishDelegateTurn(session, turn, work, pending.length ? null : agent.lastError);
+            if (turn.card) void turn.card.then(end);
+            else end();
+          };
+
+          if (!session.active) {
+            if (left.plan && !agent.activeTurn && !pending.length) return forgetRunning(session);
+            kept = true;
+            return resume();
+          }
+          // The user's next message is already waiting for this job to end.
+          if (agent.activeTurn) {
+            kept = true;
+            session.unfollowed = { delegate, left, turnId: agent.activeTurn.turnId, adopt, resume, drop: () => void subscription() };
+            return;
+          }
+          forgetRunning(session);
+          if (agent.lastError && isQuotaExhaustion(agent.lastError)) spentQuotas.add(quotaOf(left.model ?? binding.target), agent.lastError);
+          log(agent.lastError ? "failed" : "completed", theirs.lastAt);
+        } finally {
+          if (!kept) subscription();
+        }
+      }
+
+      /** Adds what the model did unseen to the chat. Returns the relay that goes on from there. */
+      function showMissed(session: Session, left: Left, chat: readonly DelegateItem[], model: readonly DelegateItem[]): TimelineRelay {
+        const prefix = `delegate:${left.delegateId}:${left.turn}`;
+        const tools = new Map(chat.flatMap((item) => (item.type === "tool_call" ? [[item.callId, { ...item, id: `${prefix}:tool:${item.callId}` } as ProviderTimelineItem] as const] : [])));
+        const relay = new TimelineRelay(`${prefix}:${randomUUID()}`, tools);
+        for (const item of missedRows(chat, model)) {
+          relay.break();
+          const shown = relay.accept(item);
+          if (shown) row(session, shown);
+        }
+        relay.break();
+        return relay;
+      }
+
+      /**
+       * What the user's message does about a model that still works on a turn from before a reload:
+       * it joins that turn, as it would have without the reload. True when nothing is left to do.
+       */
+      async function takeUp(session: Session, turn: Turn, work: Work, unfollowed: Unfollowed): Promise<boolean> {
+        const { delegate, left } = unfollowed;
+        const ended: Turn = { ...newTurn(left.turn), delegate, binding: session.state.binding, legModel: left.model, tierName: left.tierName, sentAt: left.sentAt };
+        const stop = async () => {
+          unfollowed.drop();
+          if (turn.closed || !turn.canceled) return;
+          // The user pressed Stop, and this is the work they saw.
+          await stopDelegate(session, turn, delegate).catch(() => undefined);
+          void recordTurn(session, ended, "stopped");
+        };
+        if (!current(session, turn)) {
+          await stop();
+          return true;
+        }
+        // The chat moves to another model, which ends the work on this one.
+        if (work.reroute) {
+          unfollowed.drop();
+          void recordTurn(session, ended, "interrupted");
+          return false;
+        }
+        if (work.review || work.command) {
+          turn.unlogged = true;
+          finish(session, turn, "failed", `${session.state.binding?.target ?? "The model"} is still working on the message before. Send this again when it is done.`);
+          if (sessions.get(session.id) === session && !session.active) unfollowed.resume();
+          else unfollowed.drop();
+          return true;
+        }
+        try {
+          await delegate.send(work.text, {
+            messageId: turn.id,
+            activeTurnBehavior: "steer",
+            ...(work.images.length ? { images: work.images } : {}),
+            ...(work.attachments.length ? { attachments: work.attachments } : {}),
+          });
+        } catch {
+          // Sent as a message of its own, which the host may have interrupt the work.
+          unfollowed.drop();
+          void recordTurn(session, ended, "interrupted");
+          return false;
+        }
+        // The work can have ended just before, and then the message began a turn of its own.
+        const turnId = (await delegate.refresh().catch(() => null))?.agent.activeTurn?.turnId ?? unfollowed.turnId;
+        if (!current(session, turn)) {
+          await stop();
+          return true;
+        }
+        noteJoined(session, work);
+        note(session, turn, "resumed", "info", `Auto was reloaded while ${session.state.binding!.target} worked. It follows the model again, and your message joined that work.`);
+        unfollowed.adopt(turn, work, turnId);
+        return true;
+      }
+
       /** A message sent while the delegate works joins its running turn. */
       async function steer(session: Session, turn: Turn, delegate: AgentHandle, message: ProviderPrompt) {
         const work = splitContent(message.input.type === "message" ? message.input.content : []);
@@ -3122,14 +3452,7 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
           // The turn can end before this resolves; the delegate has the message all the same.
           if (sessions.get(session.id) === session) {
             row(session, { id: `user:${message.clientMessageId}`, type: "user_message", text: work.text, clientMessageId: message.clientMessageId });
-            const { choice } = session.state;
-            session.state = {
-              ...session.state,
-              ...(work.text ? { lastRequest: work.text.slice(0, FIRST_REQUEST_LIMIT) } : {}),
-              ...(work.images.length ? { hasImages: true } : {}),
-              ...(choice ? { choice: { ...choice, messages: choice.messages + 1 } } : {}),
-            };
-            persist(session);
+            noteJoined(session, work);
           }
           // Taken after Stop, it would start the delegate again with nobody following.
           if (turn.canceled && !session.active) void stopDelegate(session, turn, delegate).catch(() => undefined);
@@ -3416,6 +3739,14 @@ export function createAutoProvider(deps: AutoProviderDependencies): ProviderRegi
         },
         async close() {
           for (const session of sessions.values()) {
+            const turn = session.active;
+            // No model has the message yet, and nothing can be saved for later any more. One that is
+            // just taking it is stopped. Once a model has it, the chat picks the turn up when it opens again.
+            if (turn && !turn.sent) {
+              turn.canceled = true;
+              if (!turn.unlogged) void recordTurn(session, turn, "interrupted");
+            }
+            session.unfollowed?.drop();
             session.active?.routeChoice?.resolve("cancel");
             clearInterval(session.active?.watchdog);
             session.active?.unsubscribe?.();

@@ -65,6 +65,11 @@ export class TimelineRelay {
     }
   }
 
+  /** What comes next starts a row of its own. */
+  break() {
+    this.open = undefined;
+  }
+
   private text(type: OpenText["type"], delta: string, messageId: string | undefined): ProviderTimelineItem {
     const open = this.open;
     const continues =
