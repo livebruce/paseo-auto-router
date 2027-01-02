@@ -1,6 +1,6 @@
 {
   "name": "paseo-auto-router",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "description": "Make Claude, Codex, and Antigravity quotas last longer: simple tasks go to fast models, hard ones to strong ones, with quota balancing and fallback.",
   "homepage": "https://paseo.sh/plugins/livebruce/auto-router",
   "bugs": {
