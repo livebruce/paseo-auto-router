@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.1
+
+- **Simplified Chinese (`zh-CN`) listing and guide.** Added a Simplified Chinese name, description and overview (`OVERVIEW.zh-CN.md`) for the Paseo plugin directory, and a Chinese guide (`README.zh-CN.md`).
+- **Clearer listing and media.** The directory description now names Claude, Codex, Antigravity and fallback directly, `OVERVIEW.md` opens with a before-and-after workday table, the hero image leads with making quotas last longer, and a new screenshot shows the **Activity** tab's tier and quota breakdown.
+- **Package and listing metadata.** Added documentation and issue links to `paseo-plugin.json`, `homepage`, `bugs` and search `keywords` to `package.json`, and a manifest test that checks descriptions, media files, translations and overview rules before release.
+
 ## 1.11.0
 
 - **Ask now asks on Oh My Pi.** Its default mode runs every tool without asking, and Auto used it for Ask. Auto now uses its strictest mode that can work. On Pi, which has no permission modes, the chat says that it may not ask before it acts.

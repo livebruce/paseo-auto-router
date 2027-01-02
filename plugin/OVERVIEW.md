@@ -1,8 +1,15 @@
 # Auto router
 
-**Make your Claude and Codex quotas last longer.** A typo fix does not need your strongest model. Pick **Auto** in Paseo's model picker, and each new chat goes to a fast, medium or strong model chosen from its first message.
+**Make your Claude, Codex, and Antigravity quotas last longer.** Fixing a typo, renaming a symbol, or asking a quick question does not need your strongest model. Pick **Auto** in Paseo's model picker, and each new chat goes to a fast, medium, or strong model chosen from its first message.
 
-It works as soon as it is installed, with suggested models from the providers you already have. Set the tiers yourself whenever you like, and Auto can also spread chats across providers and have another maker's model review the work.
+**Works right away, with no extra accounts or external servers.** Until you customize tiers, Auto routes with suggested fast, medium, and strong models from the providers and logins you already have in Paseo. Keyword matching runs locally on your daemon, and Auto makes no network requests of its own. Set the tiers yourself whenever you like, and Auto can also spread chats across providers, fall back when a quota runs out or a provider is overloaded, and have another maker's model review the work.
+
+| First message or event | Without Auto | With Auto |
+| --- | --- | --- |
+| "Fix the typo in README.md" | Uses your flagship model quota | Simple tier (fast model), leaving flagship quota untouched |
+| "Add unit tests for parseArgs" | Manual model switch per chat | Medium tier, balancing across providers with room |
+| "Review src/sync.js for offline race conditions" | Same model as small edits | Complex tier (Opus or GPT flagship) with high thinking |
+| Quota exhausted or 529 overload | Turn stops until you move context yourself | Offers or switches to another model in the tier with chat context |
 
 ## How it works
 
