@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.11.0
 
 - **Ask now asks on Oh My Pi.** Its default mode runs every tool without asking, and Auto used it for Ask. Auto now uses its strictest mode that can work. On Pi, which has no permission modes, the chat says that it may not ask before it acts.
 - **Work a model begins by itself shows in the Auto chat,** with its approvals, such as Claude Code's report when a command it left in the background ends. Before, it stayed in the model's own chat.
