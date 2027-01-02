@@ -1,7 +1,8 @@
 /** What the settings screen's parts share: types, small buttons, validation and tier checks. */
-import { type ReactNode } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
+import { withSuggestions } from "../shared/suggest";
 import { providerProblem, quotaState, thresholdOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import { routingSettings, RoutingValuesSchema, type Entry, type RoutingValues, type Tier } from "../shared/settings";
 
@@ -33,6 +34,64 @@ export function errorsOf(values: RoutingValues): Map<string, string> {
   }
   return errors;
 }
+
+/** A second press this soon is a double-click on the first button, not an answer to the question it brought up. */
+const CONFIRM_AFTER_MS = 800;
+const CONFIRM_FOR_MS = 6_000;
+
+/** For a button that deletes: the first press asks, and a later one within a few seconds does it. */
+export function useConfirm(): { confirming: boolean; press(act: () => void): void } {
+  const [confirming, setConfirming] = useState(false);
+  const askedAt = useRef(0);
+  useEffect(() => {
+    if (!confirming) return;
+    const done = setTimeout(() => setConfirming(false), CONFIRM_FOR_MS);
+    return () => clearTimeout(done);
+  }, [confirming]);
+  const press = useCallback((act: () => void) => {
+    if (!confirming) {
+      askedAt.current = Date.now();
+      setConfirming(true);
+    } else if (Date.now() - askedAt.current >= CONFIRM_AFTER_MS) {
+      setConfirming(false);
+      act();
+    }
+  }, [confirming]);
+  return { confirming, press };
+}
+
+interface WebElement {
+  focus(): void;
+  matches(selector: string): boolean;
+  querySelector(selector: string): WebElement | null;
+}
+const FOCUSABLE = 'button:not([disabled]), input, textarea, [tabindex="0"]:not([aria-disabled="true"]):not([disabled])';
+
+/**
+ * Puts keyboard focus on the first of these parts that is there and can take it, once the screen has
+ * changed. On the web, focus is lost when the control that had it goes away, moves or is disabled.
+ */
+export function focusSoon(...testIDs: string[]) {
+  const { document } = globalThis as { document?: { querySelector(selector: string): WebElement | null } };
+  if (!document) return;
+  setTimeout(() => {
+    for (const id of testIDs) {
+      const found = document.querySelector(`[data-testid="${id}"]`);
+      const target = found?.matches(FOCUSABLE) ? found : found?.querySelector(FOCUSABLE);
+      if (target) return target.focus();
+    }
+  }, 0);
+}
+
+/** What keys do on the web in a view around a pressable, which itself knows only Enter unless it is a button. */
+export const onKeys = (act: (key: string, testID: string | undefined) => (() => void) | undefined) => ({
+  onKeyDown: (event: { key: string; target?: { dataset?: { testid?: string } }; preventDefault(): void }) => {
+    const run = act(event.key, event.target?.dataset?.testid);
+    if (!run) return;
+    event.preventDefault();
+    run();
+  },
+}) as object;
 
 /** A small text button for rows that need more than one action. */
 export function Button({ label, a11y, onPress, disabled, theme, testID, tone }: {
@@ -81,6 +140,7 @@ export function Toggle({ value, onValueChange, label, disabled, theme, testID }:
   testID?: string;
 }) {
   return (
+    <View {...onKeys((key) => (key === " " && !disabled ? () => onValueChange(!value) : undefined))}>
     <Pressable
       role="switch"
       aria-checked={value}
@@ -101,12 +161,19 @@ export function Toggle({ value, onValueChange, label, disabled, theme, testID }:
           padding: 2,
           justifyContent: "center",
           alignItems: value ? "flex-end" : "flex-start",
-          backgroundColor: value ? theme.colors.statusSuccess : theme.colors.border,
+          // The border color is too faint to tell an off switch from the card.
+          borderWidth: value ? 0 : 1.5,
+          borderColor: theme.colors.foregroundMuted,
+          paddingHorizontal: value ? 2 : 1.5,
+          backgroundColor: value ? theme.colors.statusSuccess : "transparent",
         }}
       >
-        <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: "#ffffff", shadowColor: "#000", shadowOpacity: 0.2, shadowRadius: 1, shadowOffset: { width: 0, height: 1 } }} />
+        <View style={value
+          ? { width: 18, height: 18, borderRadius: 9, backgroundColor: "#ffffff", shadowColor: "#000", shadowOpacity: 0.2, shadowRadius: 1, shadowOffset: { width: 0, height: 1 } }
+          : { width: 14, height: 14, borderRadius: 7, marginLeft: 1, backgroundColor: theme.colors.foregroundMuted }} />
       </View>
     </Pressable>
+    </View>
   );
 }
 
@@ -119,6 +186,9 @@ export function tierProblem(tier: Tier, values: RoutingValues, providers: Provid
   const on = tier.entries.filter((entry) => entry.enabled);
   if (tier.entries.length > 0 && on.every((entry) => providerProblem(providers, entry.provider) !== null)) {
     return "No model in this tier can start.";
+  }
+  if (!tier.entries.length && tier.id === values.defaultTierId && providers?.size && !withSuggestions(values, [...providers.values()])) {
+    return "Add a model, so chats have somewhere to go.";
   }
   if (on.length > 0 && on.every((entry) => quotaState(usage, entry, thresholdOf(entry, values.quotaThreshold), { providers }).level === "over")) {
     return "Every model is over its usage limit.";

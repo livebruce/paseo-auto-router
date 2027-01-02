@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { type Arrival } from "../shared/activity";
 import { type ProviderMap, type UsageMap } from "../shared/catalog";
-import { suggestTiers } from "../shared/suggest";
+import { withSuggestions } from "../shared/suggest";
 import { defaultTier, isUnconfigured, isUndecided, matchTier, planMatched, type RoutePlan, type TierChoice as FullChoice } from "../shared/routing";
 import { matchRoute, tryClassifier } from "../shared/rpc";
 import { type RoutingValues } from "../shared/settings";
@@ -95,16 +95,19 @@ function useRecent(values: RoutingValues, needed: boolean): Recent {
   return recent;
 }
 
-export function Preview({ values: saved, providers, usage, theme }: { values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
-  // With no models set up, show what Auto does then: the suggested ones, in the host's order.
+/** What is typed in Try it. The screen keeps it while another tab is open. */
+export interface Draft {
+  message: string;
+  hasImages: boolean;
+}
+
+export function Preview({ values: saved, providers, usage, theme, draft, onDraft }: { draft: Draft; onDraft(draft: Draft): void; values: RoutingValues; providers: ProviderMap | null; usage: UsageMap | null; theme: Theme }) {
+  // Without models of its own, a tier shows what Auto does then: the suggested ones, in the host's order.
   const values = useMemo(
-    () => (isUnconfigured(saved) && providers
-      ? { ...saved, tiers: suggestTiers(saved, [...providers.values()]).map((tier) => ({ ...tier, pick: "order" as const })) }
-      : saved),
+    () => (providers ? withSuggestions(saved, [...providers.values()]) : null) ?? saved,
     [saved, providers],
   );
-  const [message, setMessage] = useState("");
-  const [hasImages, setHasImages] = useState(false);
+  const { message, hasImages } = draft;
   const ask = useRpc(tryClassifier);
   const [asked, setAsked] = useState<{ text: string; line: string } | null>(null);
   const [asking, setAsking] = useState(false);
@@ -150,13 +153,14 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
             accessibilityLabel="Message to try"
             placeholder="Review the payment flow"
             placeholderTextColor={theme.colors.foregroundMuted}
-            onChangeText={setMessage}
+            defaultValue={message}
+            onChangeText={(text) => onDraft({ ...draft, message: text })}
             testID="auto-router-preview-input"
             style={{
               minHeight: 64,
               color: theme.colors.foreground,
               borderWidth: 1,
-              borderColor: theme.colors.border,
+              borderColor: theme.colors.foregroundMuted,
               borderRadius: 6,
               padding: 8,
               fontSize: 14,
@@ -164,7 +168,7 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
             }}
           />
         </View>
-        <SettingsSwitch label="With an image" value={hasImages} onValueChange={setHasImages} testID="auto-router-preview-images" />
+        <SettingsSwitch label="With an image" value={hasImages} onValueChange={(on) => onDraft({ ...draft, hasImages: on })} testID="auto-router-preview-images" />
         <SettingsRow label="Auto would use" testID="auto-router-preview-result">
           <View style={{ gap: 2 }}>
             {lines.map((line, lineIndex) => (

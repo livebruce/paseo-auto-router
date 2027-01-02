@@ -118,6 +118,8 @@ export interface Work {
   text: string;
   images: Array<{ data: string; mimeType: string }>;
   attachments: SendAttachment[];
+  /** Images of earlier messages that no model got. They go along to a model that reads images. */
+  carried?: Array<{ data: string; mimeType: string }>;
   /** Present for `/reroute`; the rest is filled in once the arguments are parsed: what they name, if anything. */
   reroute?: { args: string; instructions: string; names?: "tier" | "target" };
   /** Present for `/cross-review`. */
@@ -140,13 +142,7 @@ export function controlsFrom(source: { mode?: unknown; thinking?: unknown; speed
   };
 }
 
-export function providerModesOf(providerId: string, info: Pick<ProviderInfo, "modes" | "defaultModeId"> | undefined): ProviderModes {
-  return {
-    providerId,
-    modes: info?.modes?.map((mode) => mode.id) ?? [],
-    defaultModeId: info?.defaultModeId ?? null,
-  };
-}
+export { providerModesOf } from "../shared/controls";
 
 export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -157,7 +153,7 @@ export function describeError(error: unknown): string {
  * those names ("session", then "5-hour"), so any name is accepted except the limits that are not a
  * plan's: a rate, one request's size, or fast mode.
  */
-export { isAntigravityThirdPartyLimit, isQuotaExhaustion } from "./quota-failure";
+export { isAntigravityThirdPartyLimit, isQuotaExhaustion, refusedQuota } from "./quota-failure";
 
 /** Antigravity can end the turn successfully with this CLI warning as its last line. */
 export function antigravityQuotaWarning(text: string): string | undefined {
@@ -187,6 +183,8 @@ export function mapPermission(request: DelegatePermission): ProviderPermissionRe
   };
 }
 
+/** The name that an earlier chat's history has among a message's attachments. */
+export const SWITCH_HISTORY_TITLE = "Chat history";
 /** Paseo's chat history from switching an existing chat to Auto. It arrives inlined in the prompt text. */
 const SWITCH_HISTORY = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
 
@@ -199,7 +197,7 @@ export function splitContent(content: readonly ProviderContent[]): Omit<Work, "r
     if (block.type === "text" && !("mimeType" in block)) {
       // The history is context for the delegate. Routing and the shown message use only what the user typed.
       for (const history of block.text.match(SWITCH_HISTORY) ?? []) {
-        attachments.push({ type: "text", mimeType: "text/plain", title: "Chat history", text: history.trim() } as SendAttachment);
+        attachments.push({ type: "text", mimeType: "text/plain", title: SWITCH_HISTORY_TITLE, text: history.trim() } as SendAttachment);
       }
       const typed = block.text.replace(SWITCH_HISTORY, "").trim();
       if (typed) text.push(typed);

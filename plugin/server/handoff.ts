@@ -35,6 +35,8 @@ export interface HandoffInput {
   title?: string | null;
   cwd: string;
   budgetChars: number;
+  /** No model has the chat yet: `entries` hold messages that reached none. */
+  unsent?: boolean;
   /** The model already has the chat up to here, and `entries` are only what happened since. */
   returning?: boolean;
 }
@@ -93,7 +95,9 @@ export function buildHandoff(input: HandoffInput): { text: string; includedItems
   if (lines.length === 0) return null;
 
   const header = [
-    input.returning
+    input.unsent
+      ? "Earlier messages of this Paseo conversation. No model got the last of them, so nothing was done about those yet."
+      : input.returning
       ? `You worked on this Paseo conversation earlier and still have it up to that point. Auto has now moved it back to you (${input.toTarget}) from ${input.fromTarget ?? "an unavailable delegate"}. This is what happened in between.`
       : `Chat history from this Paseo conversation before Auto moved it from ${input.fromTarget ?? "an unavailable delegate"} to ${input.toTarget}.`,
     ...(input.title?.trim() ? [`Conversation: ${input.title.trim().slice(0, 1_000)}`] : []),

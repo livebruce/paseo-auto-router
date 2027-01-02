@@ -61,7 +61,7 @@ export default function contribute(server: PluginServerContext) {
     // Paseo registers the Auto provider only once this plugin has started.
     for (let attempt = 0; attempt < 15 && !stopped; attempt += 1) {
       await new Promise((done) => setTimeout(done, 1_000));
-      if (!stopped && (await reopenChats(paseo).catch(() => false))) return;
+      if (!stopped && (await reopenChats(paseo, unfinished.asking()).catch(() => false))) return;
     }
   };
   // Paseo 0.23 gives plugins its API at once; before that, the first agent that opens brings it.

@@ -8,6 +8,7 @@ import * as changes from "./changes";
 import { closeClassifiers } from "./classifier";
 import { Outages } from "./outages";
 import { createPatternTester } from "./pattern";
+import { spentQuotas } from "./spent";
 import { Unfinished } from "./unfinished";
 import { setPatternTester } from "../shared/routing";
 import type { RouteEvent } from "./route-log";
@@ -3113,8 +3114,10 @@ describe("what the log records", () => {
     await t.prompt("mid", "also this", { delivery: "steer" });
     await settle();
     delegate.emit({ type: "turn_completed", turnId: "a" });
-    await until(() => t.turnState("a").includes("completed"));
+    // The message can have begun a new turn there, so the end waits for it.
+    expect(t.turnState("a")).toEqual(["started"]);
     held.release();
+    await until(() => t.turnState("a").includes("completed"));
     await until(() => t.persisted()!.persistence.data.choice.messages === 3);
     expect(JSON.stringify(t.events)).toContain('"text":"also this"');
   });
@@ -3380,7 +3383,8 @@ describe("moves that keep the conversation, and building a plan", () => {
     t.d.emit({ type: "turn_completed", turnId: "d-build" });
     expect(t.turnState(build)).toEqual(["started", "completed"]);
     expect(t.events.some((event) => event.type === "timeline.item" && event.item.type === "assistant_message" && event.item.text === "Built")).toBe(true);
-    expect(t.d.listeners.size).toBe(0);
+    // It goes on following the model, which can go to work by itself later.
+    expect(t.d.listeners.size).toBe(1);
     await t.prompt("next", "thanks");
     await until(() => t.d.sent.length === 2);
   });
@@ -4220,7 +4224,7 @@ describe("with no models set up", () => {
     await t.prompt("task", text);
     await until(() => t.created[0]?.sent.length === 1);
     expect(t.created[0]!.config.provider).toBe(target);
-    expect(t.notes().join("\n")).toContain("suggested models, as none are set up");
+    expect(t.notes().join("\n")).toContain("a suggested model, as this tier has none set up");
     expect(t.notes()).toContain("Choose where Auto sends chats in Settings → Plugins → Auto router.");
   });
 });
@@ -4414,7 +4418,7 @@ describe("a plugin reload while a model works", () => {
     await t.reconnect(t.saved, () => t.prompt("next", "Add a summary"));
     await until(() => t.turnState("next").includes("failed"));
     expect(turns(t.recorded)).toContain("interrupted");
-    expect(t.delegate.listeners.size).toBe(0);
+    expect(t.delegate.listeners.size).toBe(1);
   });
 
   it("keeps following when the message is a command that has to wait", async () => {
@@ -4496,5 +4500,334 @@ describe("a plugin reload while a model works", () => {
     await until(() => delegate.answers.length === 1);
     expect(t.events.some((event) => event.type === "session.turn" && event.turnId.startsWith("build-") && event.state === "started")).toBe(true);
     expect(turns(t.recorded)).toEqual(["completed"]);
+  });
+});
+
+const pause = (ms = 20) => new Promise((done) => setTimeout(done, ms));
+const fits = (id: string, provider: string, model: string, extra = {}) => ({ id, provider, model, ...extra });
+const room = (provider: string, usedPct: number) => ({ providerId: provider, fetchedAt: new Date().toISOString(), windows: [{ id: "five_hour", label: "5-hour", usedPct }] }) as unknown as UsageInfo;
+const MANY = [
+  { provider: "claude", label: "Claude", status: "ready", enabled: true, modes: [{ id: "default" }, { id: "plan" }], defaultModeId: "default", models: [{ id: "opus", isDefault: true }, { id: "sonnet" }] },
+  ...["codex", "gemini"].map((provider) => ({ provider, label: provider, status: "ready", enabled: true, modes: [{ id: "auto" }], defaultModeId: "auto", models: [{ id: "m", isDefault: true }] })),
+];
+const said = (events: ProviderEvent[]) => events.flatMap((event) => (event.type === "timeline.item" && event.item.type === "assistant_message" ? [event.item.text] : []));
+const cards = (events: ProviderEvent[]) => events.flatMap((event) => (event.type === "session.permission" ? [event.request] : []));
+const ownTurns = (events: ProviderEvent[]) => events.flatMap((event) => (event.type === "session.turn" && event.turnId.startsWith("own-") ? [event.state] : []));
+const IMAGE = { type: "image", data: "AAAA", mimeType: "image/png" };
+const withImage = (text: string) => ({ input: { type: "message", content: [{ type: "text", text }, IMAGE] } });
+const row = (id: string, text: string) => ({ item: { type: "user_message", text, clientMessageId: id }, timestamp: new Date().toISOString() });
+
+describe("work a model begins by itself", () => {
+  async function idle() {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "hello there");
+    await until(() => t.created[0]?.sent.length === 1);
+    const model = t.created[0]!;
+    model.emit({ type: "turn_started", turnId: "x" });
+    model.emit({ type: "turn_completed", turnId: "x" });
+    await until(() => t.turnState("m1").includes("completed"));
+    return { ...t, model };
+  }
+  const wake = (model: FakeAgent, turnId = "wake") => {
+    model.emit({ type: "turn_started", turnId });
+    model.emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "The tests are done." } });
+  };
+
+  it("shows it in a turn of its own", async () => {
+    const t = await idle();
+    wake(t.model);
+    expect(ownTurns(t.events)).toEqual(["started"]);
+    expect(said(t.events)).toEqual(["The tests are done."]);
+    t.model.emit({ type: "turn_completed", turnId: "wake" });
+    expect(ownTurns(t.events)).toEqual(["started", "completed"]);
+    wake(t.model, "again");
+    expect(ownTurns(t.events)).toHaveLength(3);
+  });
+
+  it("can be stopped, and shows nothing of it after that", async () => {
+    const t = await idle();
+    wake(t.model);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    await until(() => ownTurns(t.events).includes("canceled"));
+    wake(t.model);
+    expect(ownTurns(t.events)).toEqual(["started", "canceled"]);
+    expect(said(t.events)).toHaveLength(1);
+  });
+
+  it("passes on its questions, inside a turn and outside one", async () => {
+    const t = await idle();
+    const ask = (id: string) => t.model.emit({ type: "permission_requested", request: { id, provider: "fake", name: "Edit", kind: "tool", title: "Edit orders.ts?" } });
+    ask("outside");
+    wake(t.model);
+    ask("inside");
+    expect(cards(t.events).map(({ id }) => id)).toEqual(["outside", "inside"]);
+    for (const permissionId of ["outside", "inside"]) await t.send({ type: "session.permission", sessionId: "s1", permissionId, response: { behavior: "allow" } });
+    await until(() => t.model.answers.length === 2);
+    await t.send({ type: "session.can_stop_runtime", requestId: "q", sessionId: "s1" });
+    await until(() => t.events.some((event) => event.type === "session.can_stop_runtime"));
+    expect(t.events.find((event) => event.type === "session.can_stop_runtime")).toMatchObject({ canStop: false });
+  });
+
+  it("lets the next message join it", async () => {
+    const t = await idle();
+    wake(t.model);
+    await t.prompt("m2", "Fix them", { delivery: "steer" });
+    await until(() => t.model.sent.length === 2);
+    expect(t.model.sent[1]!.options).toMatchObject({ activeTurnBehavior: "steer" });
+  });
+
+  it("leaves out what someone asks for in the model's own chat", async () => {
+    const t = await idle();
+    t.model.emit({ type: "timeline", item: { type: "user_message", text: "Just between us" } });
+    wake(t.model, "theirs");
+    t.model.emit({ type: "turn_completed", turnId: "theirs" });
+    expect(ownTurns(t.events)).toEqual([]);
+    expect(said(t.events)).toEqual([]);
+    wake(t.model);
+    expect(ownTurns(t.events)).toEqual(["started"]);
+  });
+
+  it("shows what it did while the chat was closed", async () => {
+    const t = await idle();
+    const saved = await t.disconnect();
+    saved.lastActivityAt = Date.now() - 60_000;
+    t.agents.get("auto-1")!.rows = [row("m1", "hello there")];
+    t.model.rows = [{ item: { type: "assistant_message", text: "The tests are done." }, timestamp: new Date().toISOString() }];
+    await t.reconnect(saved);
+    await until(() => said(t.events).length > 0);
+    expect(said(t.events)).toEqual(["The tests are done."]);
+    expect(t.notes().join()).toContain("went on by itself");
+  });
+});
+
+describe("a mid-turn message that begins a new turn", () => {
+  const steerInto = async (before: (model: FakeAgent, release: () => void) => void | Promise<void>, error?: Error) => {
+    const t = await setup();
+    await t.open();
+    await t.prompt("m1", "hello there");
+    await until(() => t.created[0]?.sent.length === 1);
+    const model = t.created[0]!;
+    model.emit({ type: "turn_started", turnId: "x" });
+    const held = gate();
+    model.sendGate = held.promise;
+    if (error) model.sendError = error;
+    await t.prompt("m2", "Also add an index", { delivery: "steer" });
+    await before(model, held.release);
+    held.release();
+    await pause();
+    return { ...t, model };
+  };
+  const answer = (model: FakeAgent) => {
+    model.emit({ type: "timeline", turnId: "y", item: { type: "assistant_message", text: "Index added." } });
+    model.emit({ type: "turn_completed", turnId: "y" });
+  };
+
+  it("goes on with the turn when the provider replaces its own", async () => {
+    const t = await steerInto((model) => {
+      model.emit({ type: "turn_canceled", turnId: "x" });
+      model.emit({ type: "turn_started", turnId: "y" });
+    });
+    expect(t.turnState("m1")).toEqual(["started"]);
+    answer(t.model);
+    expect(said(t.events)).toEqual(["Index added."]);
+    await until(() => t.turnState("m1").includes("completed"));
+    await until(() => t.recorded.some((event) => event.type === "turn"));
+    expect(t.recorded.filter((event) => event.type === "turn").map((event) => event.type === "turn" && event.outcome)).toEqual(["completed"]);
+  });
+
+  it("finds the new turn when its start was not heard", async () => {
+    const t = await steerInto((model) => {
+      model.emit({ type: "turn_completed", turnId: "x" });
+      model.activeTurn = { turnId: "y" };
+    });
+    answer(t.model);
+    expect(said(t.events)).toEqual(["Index added."]);
+    expect(t.turnState("m1")).toEqual(["started", "completed"]);
+  });
+
+  it("ends the turn when nothing follows, also when the message was refused", async () => {
+    const t = await steerInto((model) => model.emit({ type: "turn_completed", turnId: "x" }), new Error("no turn"));
+    expect(t.turnState("m1")).toEqual(["started", "completed"]);
+  });
+
+  it("shows the answer to a refused message that the model took after all", async () => {
+    const t = await steerInto((model) => model.emit({ type: "turn_completed", turnId: "x" }), new Error("Active turn changed before steering could be delivered"));
+    t.model.emit({ type: "timeline", item: { type: "user_message", text: "Also add an index", messageId: "m2" } });
+    t.model.emit({ type: "turn_started", turnId: "y" });
+    answer(t.model);
+    expect(said(t.events)).toEqual(["Index added."]);
+    expect(ownTurns(t.events)).toEqual(["started", "completed"]);
+  });
+});
+
+describe("messages that no model got", () => {
+  const sentTo = (t: { created: FakeAgent[] }) => t.created.filter((agent) => agent.sent.length).at(-1)?.sent[0];
+
+  it("passes on a first message that was stopped while the model started", async () => {
+    const held = gate();
+    const t = await setup({ create: () => held.promise });
+    await t.open();
+    t.agents.get("auto-1")!.rows = [row("m1", "Build a CSV importer for orders")];
+    await t.prompt("m1", "Build a CSV importer for orders");
+    await until(() => t.created.length === 1);
+    await t.send({ type: "session.interrupt", requestId: "stop", sessionId: "s1" });
+    held.release();
+    await t.prompt("m2", "Use semicolons as the separator");
+    await until(() => sentTo(t) !== undefined);
+    expect(JSON.stringify(sentTo(t)!.options.attachments)).toContain("CSV importer");
+    expect(sentTo(t)!.text).toBe("Use semicolons as the separator");
+    expect(t.persisted()!.persistence.data.unsent).toBeUndefined();
+  });
+
+  const blind = RoutingValuesSchema.parse({ tiers: [{ id: "all", name: "All", entries: [fits("a", "claude", "opus", { readsImages: false })] }], defaultTierId: "all" });
+
+  it("sends the question and its image with a bare /reroute", async () => {
+    const t = await setup({ values: blind, snapshot: () => MANY });
+    await t.open();
+    await t.prompt("m1", "", withImage("What is wrong in this screenshot?"));
+    await until(() => t.turnState("m1").includes("failed"));
+    await t.command("m2", "reroute", "codex/m");
+    await until(() => sentTo(t) !== undefined);
+    expect(sentTo(t)).toMatchObject({ text: "What is wrong in this screenshot?", options: { images: [{ data: "AAAA" }] } });
+  });
+
+  it("goes on without the image, and says so, when no model reads images", async () => {
+    const t = await setup({ values: blind, snapshot: () => MANY });
+    await t.open();
+    await t.prompt("m1", "", withImage("What is wrong in this screenshot?"));
+    await until(() => t.turnState("m1").includes("failed"));
+    await t.prompt("m2", "It is the order form");
+    await until(() => sentTo(t) !== undefined);
+    expect(sentTo(t)!.options.images).toBeUndefined();
+    expect(t.notes().join()).toContain("The image from your earlier message was left out");
+  });
+
+  it("keeps the history of a chat that was switched to Auto", async () => {
+    let broken = true;
+    const t = await setup({ create: async () => { if (broken) throw new Error("no login"); } });
+    await t.open();
+    await t.prompt("m1", "<chat-history-summary>\nThe launch code name is Bluebird\n</chat-history-summary>\n\nWrite the launch notes");
+    await until(() => t.turnState("m1").includes("failed"));
+    broken = false;
+    await t.prompt("m2", "Try again");
+    await until(() => sentTo(t) !== undefined);
+    const attached = JSON.stringify(sentTo(t)!.options.attachments);
+    expect(attached).toContain("Bluebird");
+    expect(attached).toContain("Write the launch notes");
+  });
+});
+
+describe("recovery from the 1.10.2 review", () => {
+  beforeEach(() => spentQuotas.clear());
+  const recovery = (onOutage: "ask" | "auto") => RoutingValuesSchema.parse({
+    tiers: [{ id: "all", name: "All", entries: [fits("a", "claude", "opus"), fits("b", "codex", "m"), fits("c", "gemini", "m", { readsImages: false })] }],
+    defaultTierId: "all", onOutage, resumeOnQuota: onOutage === "auto", askOnQuota: true,
+  });
+  const usage = [room("claude", 10), room("codex", 10), room("gemini", 20)];
+  const LIMIT = "You've hit your 5-hour limit · resets 1:20pm (America/Los_Angeles)";
+  const OVERLOADED = "API Error: Repeated 529 Overloaded errors";
+  async function working(values: RoutingValues, options: Parameters<typeof setup>[0] = {}) {
+    const t = await setup({ values, snapshot: () => MANY, usage, ...options });
+    await t.open();
+    await t.prompt("m1", "hello there");
+    await until(() => t.created[0]?.sent.length === 1);
+    t.created[0]!.emit({ type: "turn_started", turnId: "x" });
+    return { ...t, fails: (error: string, code?: string) => t.created[0]!.emit({ type: "turn_failed", turnId: "x", error, ...(code ? { code } : {}) }) };
+  }
+
+  it("asks again when the model the user agreed to can no longer take over", async () => {
+    const values = recovery("ask");
+    const t = await working(values);
+    t.fails(LIMIT);
+    await until(() => cards(t.events).length === 1);
+    values.tiers[0]!.entries[1]!.enabled = false;
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: cards(t.events)[0]!.id, response: { behavior: "allow", selectedActionId: "continue" } });
+    await until(() => cards(t.events).length === 2);
+    expect(t.created).toHaveLength(1);
+    expect(JSON.stringify(cards(t.events)[1])).toContain("gemini");
+  });
+
+  it("asks when the setting changed to Ask first during the turn", async () => {
+    const values = recovery("auto");
+    const t = await working(values);
+    Object.assign(values, recovery("ask"), { tiers: values.tiers });
+    t.fails(OVERLOADED);
+    await until(() => cards(t.events).length === 1);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("takes an image sent mid-turn along, past models that cannot read it", async () => {
+    const values = recovery("auto");
+    values.tiers[0]!.entries.reverse();
+    values.tiers[0]!.entries = [values.tiers[0]!.entries[2]!, values.tiers[0]!.entries[0]!, values.tiers[0]!.entries[1]!];
+    const t = await working(values);
+    await t.prompt("m2", "", { delivery: "steer", ...withImage("Match this screenshot") });
+    await until(() => t.created[0]!.sent.length === 2);
+    await pause();
+    t.fails(OVERLOADED);
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("codex/m");
+    expect(t.created[1]!.sent[0]!.options.images).toHaveLength(1);
+  });
+
+  it("moves to the provider's other model when only one model's own limit ran out", async () => {
+    const values = RoutingValuesSchema.parse({
+      tiers: [{ id: "all", name: "All", entries: [fits("a", "claude", "opus"), fits("b", "claude", "sonnet")] }], defaultTierId: "all", onOutage: "auto", resumeOnQuota: true,
+    });
+    const t = await working(values);
+    t.fails("You've hit your Opus weekly limit");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.created[1]!.config.provider).toBe("claude/sonnet");
+    expect(spentQuotas.recent()).toEqual(["claude#Opus"]);
+  });
+
+  it("knows a used-up quota by its code", async () => {
+    const t = await working(recovery("auto"));
+    t.fails("Something changed the words", "usageLimitExceeded");
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(t.notes().join()).toContain("exhausted its quota");
+  });
+
+  it("asks its question again after a reload, and the answer works", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "auto-asked-")), "unfinished.json");
+    const unfinished = new Unfinished(path);
+    /** The chats that Auto would open again if it started now. */
+    const asking = async () => {
+      await unfinished.flush();
+      return new Unfinished(path).asking();
+    };
+    const t = await working(recovery("ask"), { unfinished });
+    t.fails(OVERLOADED);
+    await until(() => cards(t.events).length === 1);
+    expect(await asking()).toEqual(["auto-1"]);
+    await t.reconnect(await t.disconnect());
+    await until(() => cards(t.events).length === 1);
+    await t.send({ type: "session.permission", sessionId: "s1", permissionId: cards(t.events)[0]!.id, response: { behavior: "allow", selectedActionId: "continue" } });
+    await until(() => t.created[1]?.sent.length === 1);
+    expect(JSON.stringify(t.created[1]!.sent[0])).toContain("hello there");
+    expect(await asking()).toEqual([]);
+  });
+
+  it("says that a question and a review are gone when they cannot come back", async () => {
+    const t = await working(recovery("ask"));
+    const saved = { ...(await t.disconnect()), running: undefined, asked: { kind: "findings" }, reviewing: { trigger: "command", files: 2 } };
+    await t.reconnect(saved);
+    await until(() => t.notes().length === 2);
+    expect(t.notes()[0]).toContain("ended the review");
+    expect(t.notes()[1]).toContain("sending the review's findings");
+    expect(t.recorded.at(-1)).toEqual(expect.objectContaining({ type: "review", trigger: "command", outcome: "failed", files: 2 }));
+    expect(t.persisted()!.persistence.data).not.toHaveProperty("reviewing.trigger");
+  });
+
+  it("does not say that a model finished when it failed during a reload", async () => {
+    const t = await working(recovery("ask"));
+    await until(() => Boolean(t.persisted()?.persistence.data.running));
+    const saved = await t.disconnect();
+    t.created[0]!.lastError = "Login expired";
+    await t.reconnect(saved);
+    await until(() => t.events.some((event) => event.type === "session.turn" && event.state === "failed"));
+    expect(t.notes().join()).toContain("stopped with an error while Auto was reloaded");
+    expect(t.notes().join()).not.toContain("finished while");
   });
 });

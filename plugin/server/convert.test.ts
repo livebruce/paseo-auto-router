@@ -28,7 +28,16 @@ describe("isQuotaExhaustion", () => {
     "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription.",
     "Individual quota reached. Please upgrade your subscription.",
     "Your AI credits balance is too low to continue",
+    "Your workspace is out of credits. Add credits to continue.",
+    "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+    "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+    "Credit balance is too low",
   ])("accepts %j", (error) => expect(isQuotaExhaustion(error)).toBe(true));
+
+  it("goes by Codex's code, whatever the words are", () => {
+    expect(isQuotaExhaustion("Something new", "usageLimitExceeded")).toBe(true);
+    expect(isQuotaExhaustion("Something new", "serverOverloaded")).toBe(false);
+  });
 
   it.each([
     undefined,

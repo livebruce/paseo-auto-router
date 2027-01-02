@@ -153,7 +153,7 @@ async function scenarios() {
   const freshText = "Reply with exactly the word: ready";
   const fresh = run(freshText);
   assert.match(await turn(fresh, freshText, { fresh: true }), /ready/i);
-  assert.match(await notes(fresh), /suggested models, as none are set up/);
+  assert.match(await notes(fresh), /a suggested model, as this tier has none set up/);
   console.log(`PASS: with no settings, Auto answered through ${(await notes(fresh)).match(/Auto → (\S+)/)?.[1]} and pointed to its settings`);
 
   const entry = (id, target) => ({ id, provider: target.split("/")[0], model: target.split("/").slice(1).join("/") });

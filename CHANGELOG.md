@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Ask now asks on Oh My Pi.** Its default mode runs every tool without asking, and Auto used it for Ask. Auto now uses its strictest mode that can work. On Pi, which has no permission modes, the chat says that it may not ask before it acts.
+- **Work a model begins by itself shows in the Auto chat,** with its approvals, such as Claude Code's report when a command it left in the background ends. Before, it stayed in the model's own chat.
+- **A message that replaces a running turn is followed to its answer,** on providers that take no messages mid-turn.
+- **Messages that no model got are not lost.** After a failed start, or an image nobody could read, the next model gets the earlier messages and images too. So does a chat's history from before it was switched to Auto.
+- **One model's own limit no longer blocks its provider.** When only Opus or Codex Spark is used up, other models there can still take over. Limits for other things, such as code review, no longer count, and more of the providers' ways to say "used up", and when it resets, are recognized.
+- **After a plugin reload,** Auto's own question comes back and its answer works, a review that the reload ended is said to be over, a line the model said twice is shown twice, and a model that failed meanwhile is not called finished.
+- **Thinking is never turned off unless you choose that,** and the chat says when a level is not offered.
+- **Adding your first model to one tier no longer stops the suggestions in the others.**
+- **Settings are harder to lose.** A double-click on **Remove tier** or **Reset** deletes nothing, a mistake in one field no longer holds up every other change and is named where you can see it, and a failed save says so and is tried again.
+- **Settings work from the keyboard:** Space and the arrow keys do what they should, and focus stays where you were working. Checkboxes, switches and greyed-out text stand out more.
+- The classifier list leaves out providers that cannot classify.
+
 ## 1.10.2
 
 - **A plugin reload no longer cuts a chat off from its model.** The model works on while the plugin reloads, such as for an update. The chat now follows it again by itself: it shows what it missed, **Stop** works, open approvals come back, and a message you send meanwhile joins the work. Before, the chat ended with "Provider connection closed" and the model went on unseen.

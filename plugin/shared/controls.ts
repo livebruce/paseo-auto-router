@@ -4,6 +4,8 @@
  * compatible set of modes, and the catalog determines which translations are available.
  */
 
+import type { ProviderInfo } from "./catalog";
+
 export const AUTO_MODES = [
   { id: "ask", label: "Ask", description: "The provider's standard mode, which asks before risky actions", icon: "Shield", colorTier: "safe" },
   { id: "accept-edits", label: "Accept edits", description: "Edit files without asking; ask before other tools", icon: "ShieldPlus", colorTier: "moderate" },
@@ -75,7 +77,8 @@ function familyOf(provider: ProviderModes): Family {
   // Keep compatibility with custom providers that expose a built-in family's modes.
   const has = (mode: string) => provider.modes.includes(mode);
   if (has("bypassPermissions") || has("acceptEdits")) return "claude";
-  if (provider.defaultModeId === "auto" && has("auto-review") && has("full-access")) return "codex";
+  // Codex's own default was Default Permissions, then Auto-review.
+  if ((provider.defaultModeId === "auto" || provider.defaultModeId === "auto-review") && has("auto") && has("auto-review") && has("full-access")) return "codex";
   if (has("build")) return "opencode";
   return "generic";
 }
@@ -83,9 +86,27 @@ function familyOf(provider: ProviderModes): Family {
 export interface ProviderModes {
   /** The provider ID used in the routing target. */
   providerId: string;
-  /** Mode IDs the provider reports. Empty when unknown. */
+  /** Mode IDs the provider reports. Empty when unknown, or when it has none. */
   modes: readonly string[];
   defaultModeId?: string | null;
+  /** The provider has finished loading, so that no modes means it has none. */
+  loaded?: boolean;
+  /** What each mode allows, as far as the host says. */
+  allows?: Readonly<Record<string, { tier?: string; unattended?: boolean }>>;
+}
+
+/** The mode runs everything without asking. Where the host does not say so, a mode it marks as dangerous counts as one. */
+const isUnattended = ({ allows }: ProviderModes, id: string) => allows?.[id]?.unattended ?? allows?.[id]?.tier === "dangerous";
+
+/** A provider's own mode for Ask: its default, unless that never asks. Then the strictest mode that lets it work, or else one that only plans. */
+function askMode(provider: ProviderModes): string | undefined {
+  const { defaultModeId, modes, allows, providerId } = provider;
+  if (!defaultModeId || !isUnattended(provider, defaultModeId)) return defaultModeId ?? undefined;
+  const found = ["safe", "moderate", "planning"].map((tier) => modes.find((id) => allows?.[id]?.tier === tier && !isUnattended(provider, id))).find(Boolean)
+    ?? modes.find((id) => id === "ask");
+  if (!found && !allows?.[defaultModeId]?.unattended) return defaultModeId;
+  if (!found) throw new Error(`${providerId} has no permission mode that asks before risky actions. Set Permissions to Full access to use it`);
+  return found;
 }
 
 export interface ModeTranslation {
@@ -101,7 +122,8 @@ export interface ModeTranslation {
 
 function nativeOf(family: Family, mode: AutoMode, provider: ProviderModes): string | undefined | null {
   if (family === "generic") {
-    if (mode === "ask") return provider.defaultModeId ?? undefined;
+    if (mode === "ask") return askMode(provider);
+    if (mode === "full-access" && provider.defaultModeId && isUnattended(provider, provider.defaultModeId)) return provider.defaultModeId;
     return provider.modes.includes(mode) ? mode : null;
   }
   // Paseo can default to unattended Full access on Antigravity. Always select an
@@ -116,10 +138,14 @@ function nativeOf(family: Family, mode: AutoMode, provider: ProviderModes): stri
   return provider.modes.includes(id) ? id : null;
 }
 
+/** What the chat says on a provider such as Pi, which runs every tool without asking. */
+export const NO_MODES = "this provider has no permission modes, so it works in its own way and may not ask before it acts";
+
 export function translateMode(mode: AutoMode, provider: ProviderModes): ModeTranslation {
   const family = familyOf(provider);
   // Without the provider's modes there is nothing to translate to; it keeps its own default.
   if (provider.modes.length === 0 && family !== "antigravity") {
+    if (provider.loaded) return { options: {}, effective: mode === "full-access" ? "full-access" : "ask", fallback: NO_MODES };
     return mode === "ask"
       ? { options: {}, effective: "ask" }
       : { options: {}, effective: "ask", fallback: `the provider has not reported its modes yet, so ${modeLabel(mode)} could not be applied and it runs with its default` };
@@ -148,7 +174,7 @@ export function modeFromNative(modeId: string | null | undefined, options: Reado
   const family = familyOf(provider);
   if (family === "codex" && options.plan_mode === true) return "plan";
   if (family === "opencode" && options.auto_accept === true && modeId === "build") return "full-access";
-  if (family === "generic") return modeId && isMode(modeId) ? modeId : DEFAULT_MODE;
+  if (family === "generic") return modeId && isMode(modeId) ? modeId : modeId && isUnattended(provider, modeId) ? "full-access" : DEFAULT_MODE;
   return (modeId && INVERSE[family][modeId]) || DEFAULT_MODE;
 }
 const INVERSE: Record<Exclude<Family, "generic">, Record<string, AutoMode>> = {
@@ -164,8 +190,11 @@ export function speedOptions(speed: Speed, provider: ProviderModes): Record<stri
   return { service_tier: { normal: "default", flex: "flex", fast: "priority" }[speed] };
 }
 
-/** Every thinking ID providers use, from least to most. */
+/** Every thinking ID that says how hard to think, from least to most. Others, such as "default", "auto" or "true", have no place in it. */
 const LADDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+/** Levels at which the model does not reason at all. Nobody gets these without choosing them. */
+const NO_REASONING: ReadonlySet<string> = new Set(["off", "none"]);
+const byLevel = (offered: readonly string[]) => offered.filter((id) => LADDER.includes(id)).sort((a, b) => LADDER.indexOf(a) - LADDER.indexOf(b));
 
 export interface ThinkingChoice {
   /** The provider's thinking ID to start with, or undefined to keep the model's default. */
@@ -175,8 +204,9 @@ export interface ThinkingChoice {
 }
 
 /**
- * The thinking a chat starts its model with. Auto uses the entry's setting, else Medium. A level
- * the model does not offer becomes the nearest lower one it has, or its lowest when none is lower.
+ * The thinking a chat starts its model with. Auto uses the entry's setting, else Medium. A level the
+ * model does not offer becomes the nearest lower one it has. When none is lower, a level the user chose
+ * becomes the lowest there is, and Auto keeps the model's default. Reasoning is never turned off for it.
  */
 export function resolveThinking(choice: AutoThinking, entryThinking: string, offered: readonly string[] | null): ThinkingChoice {
   // The entry's own value was chosen from this model's list in Settings, so it is used as is.
@@ -184,14 +214,13 @@ export function resolveThinking(choice: AutoThinking, entryThinking: string, off
   // While the model's levels are unknown, Auto keeps the model's default rather than guess.
   if (!offered) return choice === "auto" ? {} : { id: choice };
   const wanted = choice === "auto" ? AUTO_THINKING_FALLBACK : choice;
-  if (offered.length === 0) return {};
   if (offered.includes(wanted)) return { id: wanted };
   const rank = LADDER.indexOf(wanted);
-  const ranked = offered.filter((id) => LADDER.includes(id)).sort((a, b) => LADDER.indexOf(a) - LADDER.indexOf(b));
+  const ranked = byLevel(offered).filter((id) => !NO_REASONING.has(id));
   const lower = ranked.filter((id) => LADDER.indexOf(id) < rank).at(-1);
-  const id = lower ?? ranked[0];
-  if (!id) return {};
+  const id = lower ?? (choice === "auto" ? undefined : ranked[0]);
   const label = AUTO_THINKING.find((option) => option.id === wanted)?.label ?? wanted;
+  if (!id) return choice === "auto" ? {} : { stepDown: `${label} not offered` };
   return { id, stepDown: `${label} not offered` };
 }
 
@@ -228,7 +257,29 @@ export function nativeModeLabel(translation: ModeTranslation, modes: ReadonlyArr
 export const speedApplies = (provider: ProviderModes) => provider.modes.length > 0 && familyOf(provider) === "codex";
 
 /** The lowest thinking level a model offers, for quick helper calls. Undefined when it has none. */
-export function lowestThinking(offered: readonly string[]): string | undefined {
-  const ranked = offered.filter((id) => LADDER.includes(id)).sort((a, b) => LADDER.indexOf(a) - LADDER.indexOf(b));
-  return ranked[0] ?? offered[0];
+export function lowestThinking(offered: readonly string[], defaultId?: string): string | undefined {
+  const lowest = byLevel(offered)[0];
+  if (lowest && LADDER.indexOf(lowest) <= LADDER.indexOf(AUTO_THINKING_FALLBACK)) return lowest;
+  // A default outside the ladder, as OpenCode's, can think less than High. A switch has "false" for off.
+  if (offered.includes("false")) return "false";
+  if (defaultId && offered.includes(defaultId) && !LADDER.includes(defaultId)) return defaultId;
+  return lowest ?? offered[0];
+}
+
+/** What a provider's catalog says about its permission modes. */
+export function providerModesOf(providerId: string, info: Pick<ProviderInfo, "modes" | "defaultModeId" | "status"> | undefined): ProviderModes {
+  return {
+    providerId,
+    modes: info?.modes?.map((mode) => mode.id) ?? [],
+    defaultModeId: info?.defaultModeId ?? null,
+    // A catalog that could not be read says nothing about the modes.
+    loaded: info?.status === "ready" && Array.isArray(info.modes),
+    allows: Object.fromEntries((info?.modes ?? []).map(({ id, permissionTier, colorTier, isUnattended }) => [id, { tier: permissionTier ?? colorTier, unattended: isUnattended }])),
+  };
+}
+
+/** Whether a provider's models can classify: that runs in Plan mode, which keeps them from acting on a message. True while the modes are unknown. */
+export function canClassify(info: Pick<ProviderInfo, "provider" | "modes" | "defaultModeId" | "status">): boolean {
+  const modes = providerModesOf(info.provider, info);
+  return !modes.loaded || translateMode("plan", modes).effective === "plan";
 }

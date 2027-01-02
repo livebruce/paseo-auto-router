@@ -139,7 +139,7 @@ try {
   // "Tier 5" says nothing about its level of work, so its Advanced fields are already open.
   await (await field("auto-router-tier-4-pattern")).fill("(");
   await page.getByText("Enter a valid regular expression").first().waitFor();
-  await page.getByText("Fix the highlighted fields to save").waitFor();
+  await page.getByTestId("auto-router-status").getByText(/Regular expression: Enter a valid regular expression\. This field is not saved/).waitFor();
   await (await field("auto-router-tier-4-pattern")).fill("\\bchangelog\\b");
   await page.getByTestId("auto-router-tab-overview").click();
   await page.getByTestId("auto-router-overview-tier-4-up").click();
@@ -430,6 +430,7 @@ try {
   await page.getByTestId("auto-router-advanced").getByRole("button").first().click();
   await page.getByTestId("auto-router-reset").getByRole("button").first().click();
   await page.getByText("Reset every tier and setting?").waitFor();
+  await page.waitForTimeout(900); // A press right after the first counts as a double-click.
   await page.getByTestId("auto-router-reset").getByRole("button", { name: "Confirm reset" }).click();
   await scratch.eventually(() => !readFileSync(join(scratch.home, "plugin-settings/auto-router/routing.json"), "utf8").includes("Docs"), "the reset");
   await page.reload();

@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { describeEntry, providerChoices, providerLabel, targetOf, type ProviderMap, type UsageMap } from "../shared/catalog";
 import { makerOf } from "../shared/makers";
 import { buildTier, defaultTier, findTier, isUnconfigured, KEEPS_CONVERSATION, planBuild, planBuildElsewhere, planReview, quotaOf } from "../shared/routing";
-import { MAX_TIERS, recoveryOf, routingSettings, RoutingValuesSchema, withRecovery, type Recovery, type Entry, type RoutingValues, type Tier } from "../shared/settings";
-import { Button, Buttons, errorsOf, move, newId, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, type Theme, type Ready } from "./parts";
+import { MAX_TIERS, recoveryOf, routingSettings, savable, withRecovery, type FieldProblem, type Recovery, type Entry, type RoutingValues, type Tier } from "../shared/settings";
+import { Button, Buttons, errorsOf, focusSoon, move, newId, onKeys, TEXT_SAVE_DELAY_MS, THRESHOLDS, tierProblem, useConfirm, type Theme, type Ready } from "./parts";
 import { ActivityTab } from "./activity-tab";
-import { suggestTiers } from "../shared/suggest";
+import { withSuggestions } from "../shared/suggest";
 import { ClassifierSelect } from "./classifier-section";
-import { Preview } from "./preview";
+import { Preview, type Draft } from "./preview";
 import { TierTab } from "./tier-tab";
 import { useCatalog } from "./use-catalog";
 
@@ -26,6 +26,11 @@ interface EditorProps {
 /** Not a tier ID: those are the built-in names or start with "tier-". */
 const ACTIVITY_TAB = ":activity";
 
+/** A save that failed is tried again by itself this often. */
+const SAVE_RETRY_MS = 10_000;
+/** What went wrong stays in view on the web, however far down the screen is. */
+const IN_VIEW = (Platform.OS === "web" ? { position: "sticky", top: 0, zIndex: 1 } : {}) as ViewStyle;
+
 function RoutingEditor({ settings, theme, providers, usage, catalogError, compact }: EditorProps) {
   const [values, setValues] = useState(settings.values);
   // Bumped to remount uncontrolled text inputs when values change from outside them.
@@ -33,7 +38,8 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const [pending, setPending] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [openAdvanced, setOpenAdvanced] = useState<ReadonlySet<string>>(new Set());
-  const [confirmReset, setConfirmReset] = useState(false);
+  const { confirming: confirmReset, press: pressReset } = useConfirm();
+  const [draft, setDraft] = useState<Draft>({ message: "", hasImages: false });
   /** "overview", ACTIVITY_TAB or a tier ID. Kept only while the screen is open; the screen opens on Overview. */
   const [tab, setTab] = useState("overview");
   const latest = useRef(values);
@@ -46,16 +52,21 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   // Saves run one at a time; a change made during a save is saved against the next revision.
   useEffect(() => {
     if (!pending || settings.saving || timer.current) return;
-    const next = latest.current;
-    if (errorsOf(next).size > 0) {
-      setPending(false);
-      return;
-    }
     setPending(false);
-    const parsed = RoutingValuesSchema.parse(next);
-    lastSaved.current = JSON.stringify(parsed);
-    void settings.save(parsed, settings.revision);
+    // A wrong field keeps its saved value and holds up no other change.
+    const next = savable(latest.current, settings.values).values;
+    if (!next) return;
+    const text = JSON.stringify(next);
+    if (text === JSON.stringify(settings.values) && !settings.saveError) return;
+    lastSaved.current = text;
+    void settings.save(next, settings.revision);
   }, [pending, settings, settings.saving, settings.revision]);
+
+  useEffect(() => {
+    if (!settings.saveError || settings.saving) return;
+    const again = setTimeout(() => setPending(true), SAVE_RETRY_MS);
+    return () => clearTimeout(again);
+  }, [settings.saveError, settings.saving, settings]);
 
   // A new revision that is not this screen's own save came from another client. It replaces what
   // is shown unless a change here is still waiting, which then saves over it.
@@ -71,17 +82,17 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
     setGeneration((value) => value + 1);
   }, [settings.revision, settings.values, pending]);
 
-  // Leaving the screen while a typed change waits saves it now rather than dropping it.
+  // Leaving the screen while a typed change waits, or after a save that failed, saves it now rather than dropping it.
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   useEffect(
     () => () => {
-      if (!timer.current) return;
+      const { saveError, values: saved, revision, save } = settingsRef.current;
+      if (!timer.current && !saveError) return;
       clearTimeout(timer.current);
       timer.current = undefined;
-      const next = latest.current;
-      if (errorsOf(next).size > 0) return;
-      void settingsRef.current.save(RoutingValuesSchema.parse(next), settingsRef.current.revision);
+      const next = savable(latest.current, saved).values;
+      if (next) void save(next, revision);
     },
     [],
   );
@@ -123,32 +134,33 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
 
   // A fresh install already routes by tier with suggested models. The screen offers to save them,
   // and saves nothing until asked.
-  const starter = isUnconfigured(values) && providers && firstChoice(true) ? suggestTiers(values, [...providers.values()]) : null;
-  const starterNames = [...new Set(starter?.flatMap((tier) => tier.entries.map((entry) => providerLabel(providers, entry.provider))))];
+  const filled = providers && firstChoice(true) ? withSuggestions(values, [...providers.values()]) : null;
+  const starter = filled?.tiers.map((tier, index) => ({ ...tier, pick: values.tiers[index]!.pick })) ?? null;
+  const starting = filled?.tiers.filter((tier, index) => tier !== values.tiers[index]) ?? [];
+  const starterNames = [...new Set(starting.flatMap((tier) => tier.entries.map((entry) => providerLabel(providers, entry.provider))))];
 
   const resetAll = useCallback(async () => {
-    setConfirmReset(false);
     clearTimeout(timer.current);
     timer.current = undefined;
     if (await settings.reset()) setGeneration((value) => value + 1);
   }, [settings]);
-  useEffect(() => {
-    if (!confirmReset) return;
-    const done = setTimeout(() => setConfirmReset(false), 6000);
-    return () => clearTimeout(done);
-  }, [confirmReset]);
 
   const fallbackTier = defaultTier(values);
   const otherTiersEmpty = values.tiers.every((tier) => tier.id === fallbackTier.id || tier.entries.length === 0);
   const others = values.tiers.filter((tier) => tier.id !== fallbackTier.id).map((tier) => tier.name);
   const otherTierNames = others.length > 1 ? `${others.slice(0, -1).join(", ")} and ${others.at(-1)}` : (others[0] ?? "more tiers");
-  const showBanner = !values.setupBannerDismissed && fallbackTier.entries.length > 0 && otherTiersEmpty;
+  const showBanner = !starter && !values.setupBannerDismissed && fallbackTier.entries.length > 0 && otherTiersEmpty;
   /** Tiers kept in order whose models draw on more than one quota, so that balancing would spread their chats. */
   const unbalanced = values.balanceTipDismissed ? [] : values.tiers.filter((tier) =>
     tier.pick === "order" && new Set(tier.entries.filter((entry) => entry.enabled).map((entry) => quotaOf(targetOf(entry), providers))).size > 1);
-  const status =
-    errors.size > 0
-      ? "Fix the highlighted fields to save"
+  const { values: canSave, problems } = useMemo(() => savable(values, settings.values), [values, settings.values]);
+  const problemAt = (tierId: string) => problems.find((problem) => problem.tierId === tierId);
+  const [problem] = problems;
+  const wrongTier = settings.values.tiers.find((tier) => tier.id === problem?.tierId)?.name;
+  const status = settings.saveError
+    ? `Not saved: ${settings.saveError.replace(/\.$/, "")}. Auto tries again every ${SAVE_RETRY_MS / 1_000} seconds while this screen is open.`
+    : problem
+      ? `${wrongTier ? `${wrongTier} · ` : ""}${problem.field}: ${messageFor(problem)}. ${canSave ? "This field is not saved; your other changes are." : "Nothing is saved until this is fixed."}`
       : settings.saving || pending || timer.current
         ? "Saving…"
         : "Saved. Changes apply to new chats.";
@@ -164,8 +176,19 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
       return { ...current, tiers: [...current.tiers, { id, name: `Tier ${number}`, keywords: [], pattern: "", entries: [], pick: "balance", description: "", level: "auto" }] };
     });
     setTab(id);
+    focusSoon(`auto-router-tab-tier-${values.tiers.length}`);
   };
-  const moveTier = (index: number, by: -1 | 1) => change((current) => ({ ...current, tiers: move(current.tiers, index, by) }));
+  const moveTier = (index: number, by: -1 | 1) => {
+    change((current) => ({ ...current, tiers: move(current.tiers, index, by) }));
+    const to = `auto-router-overview-tier-${index + by}`;
+    focusSoon(`${to}-${by < 0 ? "up" : "down"}`, `${to}-${by < 0 ? "down" : "up"}`);
+  };
+  const openTab = (id: string) => {
+    setTab(id);
+    const at = values.tiers.findIndex((tier) => tier.id === id);
+    focusSoon(at === -1 ? "auto-router-tab-overview" : `auto-router-tab-tier-${at}`);
+  };
+  const failing = settings.saveError !== null || problem !== undefined;
   const shared = { values, errors, theme, providers, usage, change, changeTier, changeEntry, compact };
 
   return (
@@ -178,7 +201,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           ...values.tiers.map((tier, index) => ({
             id: tier.id,
             label: tier.name || `Tier ${index + 1}`,
-            warning: tierProblem(tier, values, providers, usage),
+            warning: problemAt(tier.id) ? "A field in this tier is not saved." : tierProblem(tier, values, providers, usage),
             testID: `auto-router-tab-tier-${index}`,
           })),
         ]}
@@ -186,12 +209,19 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
         onSelect={setTab}
         onAdd={values.tiers.length < MAX_TIERS ? addTier : undefined}
       />
-      <View testID="auto-router-status" style={{ gap: 2, marginTop: -8 }}>
-        <Text style={errors.size > 0 ? { color: theme.colors.statusDanger, fontSize: 13 } : muted}>{status}</Text>
-        {settings.saveError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{settings.saveError}</Text> : null}
+      <View
+        testID="auto-router-status"
+        role="status"
+        aria-live="polite"
+        style={[{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: -8 }, failing ? { ...IN_VIEW, paddingVertical: 8, backgroundColor: theme.colors.surface0 } : null]}
+      >
+        <Text style={failing ? { color: theme.colors.statusDanger, fontSize: 13, flexShrink: 1 } : muted}>{status}</Text>
+        {settings.saveError ? <Button label="Try again" theme={theme} disabled={settings.saving} onPress={() => setPending(true)} testID="auto-router-save-again" />
+          : problem?.tierId && problem.tierId !== tab ? <Button label={`Open ${wrongTier ?? "the tier"}`} theme={theme} onPress={() => openTab(problem.tierId!)} testID="auto-router-open-problem" /> : null}
       </View>
+      <View role="tabpanel" accessibilityLabel={openTier ? openTier.name : tab === ACTIVITY_TAB ? "Activity" : "Overview"} style={{ gap: 20 }}>
       {openTier ? (
-        <TierTab key={openTier.id} {...shared} tier={openTier} index={tierIndex} onRemoved={() => setTab("overview")} advancedOpen={openAdvanced.has(openTier.id)} onToggleAdvanced={() =>
+        <TierTab key={openTier.id} {...shared} tier={openTier} index={tierIndex} onRemoved={() => openTab("overview")} advancedOpen={openAdvanced.has(openTier.id)} onToggleAdvanced={() =>
           setOpenAdvanced((current) => {
             const next = new Set(current);
             if (next.has(openTier.id)) next.delete(openTier.id);
@@ -207,10 +237,13 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             <SettingsSection title="Getting started" testID="auto-router-starter">
               <SettingsCard>
                 <SettingsAction
-                  label="Auto already sorts chats by tier, using suggested models."
+                  label={starting.length === values.tiers.length ? "Auto already sorts chats by tier, using suggested models." : `Suggested models still fill in for ${starting.map((tier) => tier.name).join(", ")}.`}
                   hint={`Save them to your tiers to change them. This adds a fast, medium or strong model from ${starterNames.join(", ")}, and tiers that balance quotas will then share new chats between them.`}
                   actionLabel="Use suggested models"
-                  onPress={() => change((current) => ({ ...current, tiers: starter }))}
+                  onPress={() => {
+                    change((current) => ({ ...current, tiers: starter }));
+                    focusSoon("auto-router-tab-overview");
+                  }}
                   testID="auto-router-starter-use"
                 />
               </SettingsCard>
@@ -253,19 +286,21 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           >
             <SettingsCard>
               {values.tiers.map((tier, index) => {
-                const warning = tierProblem(tier, values, providers, usage);
+                const wrong = problemAt(tier.id);
+                const warning = wrong ? `${wrong.field}: ${messageFor(wrong)}. This field is not saved.` : tierProblem(tier, values, providers, usage);
+                const summary = tierSummary(tier, values, providers, filled?.tiers[index]);
                 return (
                   <SettingsRow
                     key={tier.id}
                     label={tier.id === values.defaultTierId ? `${tier.name} · default` : tier.name}
-                    hint={warning ? undefined : tierSummary(tier, values, providers)}
-                    error={warning ? `${tierSummary(tier, values, providers)}. ${warning}` : null}
+                    hint={warning ? undefined : summary}
+                    error={warning ? `${summary}. ${warning}` : null}
                     testID={`auto-router-overview-tier-${index}`}
                   >
                     <Buttons>
                       <Button label="↑" a11y={`Move ${tier.name} up`} theme={theme} disabled={index === 0} onPress={() => moveTier(index, -1)} testID={`auto-router-overview-tier-${index}-up`} />
                       <Button label="↓" a11y={`Move ${tier.name} down`} theme={theme} disabled={index === values.tiers.length - 1} onPress={() => moveTier(index, 1)} testID={`auto-router-overview-tier-${index}-down`} />
-                      <Button label="Open" a11y={`Open ${tier.name}`} theme={theme} onPress={() => setTab(tier.id)} testID={`auto-router-overview-tier-${index}-open`} />
+                      <Button label="Open" a11y={`Open ${tier.name}`} theme={theme} onPress={() => openTab(tier.id)} testID={`auto-router-overview-tier-${index}-open`} />
                     </Buttons>
                   </SettingsRow>
                 );
@@ -427,17 +462,17 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
             </SettingsCard>
           </SettingsSection>
 
-          <Preview values={values} providers={providers} usage={usage} theme={theme} />
+          <Preview values={values} providers={providers} usage={usage} theme={theme} draft={draft} onDraft={setDraft} />
 
           <SettingsSection title="Advanced">
             <SettingsCard>
-              <SettingsAction
+              {errors.has("handoffBudgetChars") ? null : <SettingsAction
                 label="Subagents, handoff size and reset"
                 actionLabel={showAdvanced ? "Hide" : "Show"}
                 onPress={() => setShowAdvanced((value) => !value)}
                 testID="auto-router-advanced"
-              />
-              {showAdvanced ? (
+              />}
+              {showAdvanced || errors.has("handoffBudgetChars") ? (
                 <>
                   <SettingsSwitch
                     label="Route subagents by task"
@@ -450,15 +485,15 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
                     label="Handoff size"
                     hint="Characters of chat history a replacement model receives (2,000–100,000)."
                     initialValue={String(values.handoffBudgetChars)}
-                    onChangeText={(value) => change((current) => ({ ...current, handoffBudgetChars: Number(value.replace(/[^0-9]/g, "")) }), true)}
-                    error={errors.get("handoffBudgetChars") ? "Enter a number from 2,000 to 100,000" : null}
+                    onChangeText={(value) => change((current) => ({ ...current, handoffBudgetChars: wholeNumber(value) }), true)}
+                    error={errors.has("handoffBudgetChars") ? HANDOFF_RANGE : null}
                     testID="auto-router-handoff-budget"
                   />
                   <SettingsAction
                     label={confirmReset ? "Reset every tier and setting?" : "Reset to defaults"}
                     hint={confirmReset ? "This removes all your tiers and models. Press again to confirm." : "Restores Simple, Medium and Complex with no models."}
                     actionLabel={confirmReset ? "Confirm reset" : "Reset"}
-                    onPress={() => (confirmReset ? void resetAll() : setConfirmReset(true))}
+                    onPress={() => pressReset(() => void resetAll())}
                     testID="auto-router-reset"
                   />
                 </>
@@ -467,9 +502,16 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
           </SettingsSection>
         </>
       )}
+      </View>
     </View>
   );
 }
+
+const HANDOFF_RANGE = "Enter a whole number from 2,000 to 100,000";
+const messageFor = ({ path, message }: FieldProblem) => (path === "handoffBudgetChars" ? HANDOFF_RANGE : message);
+
+/** "24000" or "24,000". Anything else is not a whole number, which the settings refuse. */
+const wholeNumber = (text: string) => (/^\d{1,3}(,\d{3})+$|^\d+$/.test(text.trim()) ? Number(text.replace(/,/g, "")) : Number.NaN);
 
 const IDLE_ROUTE_HOURS = [0, 6, 12, 24, 48, 72, 168];
 
@@ -526,12 +568,14 @@ function reviewSummary(values: RoutingValues, providers: ProviderMap | null, usa
     .join(" ");
 }
 
-function tierSummary(tier: Tier, values: RoutingValues, providers: ProviderMap | null): string {
-  const on = tier.entries.filter((entry) => entry.enabled);
+/** `used` is the tier as Auto routes with it, which has suggested models while it has none of its own. */
+function tierSummary(tier: Tier, values: RoutingValues, providers: ProviderMap | null, used: Tier = tier): string {
+  const on = used.entries.filter((entry) => entry.enabled);
+  const suggested = used !== tier && !tier.entries.some((entry) => entry.enabled);
   const main = on[0] ? describeEntry(on[0], providers) : `no models, so chats go to ${defaultTier(values).name}`;
   const keywords = tier.id === values.defaultTierId ? "catches everything else" : `${tier.keywords.length} keyword${tier.keywords.length === 1 ? "" : "s"}${tier.pattern ? " + pattern" : ""}`;
   const more = on.length > 1 ? ` + ${on.length - 1} more` : "";
-  return [`${on[0] ? "Main: " : ""}${main}${more}`, keywords, tier.pick === "balance" ? "balances quotas" : "in order"].join(" · ");
+  return [`${!on[0] ? "" : suggested ? "Suggested: " : "Main: "}${main}${more}`, keywords, !suggested && tier.pick === "balance" ? "balances quotas" : "in order"].join(" · ");
 }
 
 interface TabSpec {
@@ -543,14 +587,28 @@ interface TabSpec {
 
 /** The SDK has no tab component and tier tabs follow your tiers, so the bar is drawn here. */
 function TabBar({ tabs, active, onSelect, onAdd, theme }: { tabs: TabSpec[]; active: string; onSelect(id: string): void; onAdd?: () => void; theme: Theme }) {
+  const go = (id: string) => {
+    onSelect(id);
+    focusSoon(tabs.find((tab) => tab.id === id)!.testID);
+  };
+  /** Arrow keys move between tabs; Home and End go to the first and last. */
+  const keys = onKeys((key, testID) => {
+    const focused = tabs.find((tab) => tab.testID === testID);
+    if (key === " ") return focused && (() => go(focused.id));
+    const at = tabs.findIndex((tab) => tab.id === active);
+    const to = key === "ArrowRight" ? (at + 1) % tabs.length : key === "ArrowLeft" ? (at - 1 + tabs.length) % tabs.length : key === "Home" ? 0 : key === "End" ? tabs.length - 1 : -1;
+    return to < 0 ? undefined : () => go(tabs[to]!.id);
+  });
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 4, paddingVertical: 2 }}>
-      <View role="tablist" style={{ flexDirection: "row", gap: 4, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+      <View style={{ flexDirection: "row", gap: 4, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+        <View role="tablist" {...keys} style={{ flexDirection: "row", gap: 4 }}>
         {tabs.map((tab) => {
           const selected = tab.id === active;
           return (
             <Pressable
               key={tab.id}
+              tabIndex={selected ? 0 : -1}
               role="tab"
               aria-selected={selected}
               accessibilityLabel={tab.warning ? `${tab.label}, needs attention` : tab.label}
@@ -574,6 +632,7 @@ function TabBar({ tabs, active, onSelect, onAdd, theme }: { tabs: TabSpec[]; act
             </Pressable>
           );
         })}
+        </View>
         {onAdd ? (
           <Pressable
             accessibilityRole="button"
@@ -592,7 +651,7 @@ function TabBar({ tabs, active, onSelect, onAdd, theme }: { tabs: TabSpec[]; act
 
 export function RoutingSettings({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(routingSettings);
-  const [confirmReset, setConfirmReset] = useState(false);
+  const { confirming: confirmReset, press: pressReset } = useConfirm();
   const { providers, usage, loadError } = useCatalog();
   const style = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") return <Text style={style}>Loading settings…</Text>;
@@ -606,7 +665,7 @@ export function RoutingSettings({ theme, layout }: PluginSurfaceProps) {
             label={confirmReset ? "Replace the saved settings with the defaults?" : "Restore default settings"}
             hint={confirmReset ? "Your tiers and models are lost. Press again to confirm." : undefined}
             actionLabel={confirmReset ? "Confirm reset" : "Reset"}
-            onPress={() => (confirmReset ? void settings.reset() : setConfirmReset(true))}
+            onPress={() => pressReset(() => void settings.reset())}
           />
         ) : null}
       </SettingsSection>

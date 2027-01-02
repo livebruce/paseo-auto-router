@@ -86,7 +86,11 @@ interface Active {
  * built, leaves `built-by-<provider>.txt` in the workspace. Asked for a review, a fixture writes to its working directory,
  * asks for a permission and then reports one finding that says what it saw there, or none with `[review-clean]`.
  * `claude-fixture`, `gpt-fixture` and `gemini-fixture` have names that tell who made them. It offers a `/tidy` command, takes a
- * message mid-turn as a steer, and reports usage and a metric when a turn completes.
+ * message mid-turn as a steer, and reports usage and a metric when a turn completes. fixture-planner takes none while
+ * `fixture-no-steer` is in the daemon's home as it connects, so Paseo replaces its turn instead.
+ * `[wakes]` begins a turn by itself 2 s after its own ends, as Claude Code does when a command it left in the background
+ * ends, and `[wakes-asks]` asks for a permission in that turn. `[repeats]` says the same thing twice, and waits in between
+ * for `fixture-go` and then `fixture-end` in the daemon's home.
  */
 export function createFixtureProvider(id: string): ProviderRegistration {
   const profile = profileOf(id);
@@ -100,7 +104,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
         "prompt.message",
         "prompt.image",
         "prompt.command",
-        "prompt.steer",
+        ...(id === "fixture-planner" && existsSync(join(process.env.PASEO_HOME ?? "", "fixture-no-steer")) ? [] : ["prompt.steer" as const]),
         "session.metrics",
         "session.persistence",
         "session.configure",
@@ -364,6 +368,41 @@ export function createFixtureProvider(id: string): ProviderRegistration {
             session.plan = { respond, dismiss: () => { card("completed"); emit({ type: "session.permission_resolved", sessionId, permissionId }); } };
             finish(sessionId, active, "completed");
           } else active.respond = respond;
+        } else if (text.includes("[repeats]")) {
+          const say = (key: string, line: string) => item(sessionId, { id: `${key}:${active.id}`, type: "assistant_message", text: line });
+          const ran = (key: string, shell: string) =>
+            item(sessionId, { id: `${key}:${active.id}`, type: "tool_call", callId: `${key}-${active.id}`, name: "shell", status: "completed", error: null, detail: { type: "shell", command: shell } });
+          const when = (name: string, step: () => void) => later(100, () => (existsSync(join(process.env.PASEO_HOME ?? "", name)) ? step() : when(name, step)));
+          say("one", "All tests pass.");
+          ran("edit", "edit parser");
+          when("fixture-go", () => {
+            say("two", "I changed the parser.");
+            ran("test", "npm test");
+            say("three", "All tests pass.");
+            when("fixture-end", () => finish(sessionId, active, "completed"));
+          });
+        } else if (text.includes("[wakes")) {
+          later(200, () => {
+            item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: "The tests run in the background." });
+            finish(sessionId, active, "completed");
+            setTimeout(() => {
+              const turn: Active = { id: `autonomous-${randomUUID()}`, timers: [] };
+              session.active = turn;
+              emit({ type: "session.turn", sessionId, turnId: turn.id, state: "started" });
+              const end = () => {
+                item(sessionId, { id: `wake:${turn.id}`, type: "assistant_message", text: "The background tests are done: 3 failures." });
+                finish(sessionId, turn, "completed");
+              };
+              if (!text.includes("[wakes-asks]")) return void turn.timers.push(setTimeout(end, 3_000));
+              const permissionId = `permission:${turn.id}`;
+              emit({ type: "session.permission", sessionId, request: { id: permissionId, name: "fixture_action", kind: "tool", title: "Edit orders.ts?" } });
+              turn.respond = (response) => {
+                if (response.permissionId !== permissionId) return;
+                emit({ type: "session.permission_resolved", sessionId, permissionId });
+                end();
+              };
+            }, 2_000);
+          });
         } else if (text.includes("[approve]")) {
           const permissionId = `permission:${active.id}`;
           emit({ type: "session.permission", sessionId, request: { id: permissionId, name: "fixture_action", kind: "tool", title: "Allow the fixture to finish?" } });

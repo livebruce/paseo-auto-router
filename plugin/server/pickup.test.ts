@@ -60,3 +60,23 @@ describe("chats to open again after a reload", () => {
     expect((await run({ a: chat() }, [of("a")], vi.fn(async () => Promise.reject(new Error("unknown provider"))))).done).toBe(false);
   });
 });
+
+describe("missedRows, from the 1.10.2 review", () => {
+  const say = (text: string) => ({ type: "assistant_message", text }) as never;
+  const tool = (callId: string) => ({ type: "tool_call", callId, name: "test", status: "completed", error: null, detail: { type: "shell", command: "npm test" } }) as never;
+
+  it("shows a message that repeats an earlier one", () => {
+    const shown = [say("All tests pass."), tool("1")];
+    const model = [...shown, say("I changed the parser."), tool("2"), say("All tests pass.")];
+    expect(missedRows(shown, model)).toEqual(model.slice(2));
+  });
+
+  it("does not repeat text after the turn moved to another model", () => {
+    expect(missedRows([say("Model one began."), say("Model two reads the")], [say("Model two reads the workspace.")])).toEqual([say(" workspace.")]);
+  });
+
+  it("does not take a few equal letters for the same text", () => {
+    const model = [say("The parser is fixed.")];
+    expect(missedRows([say("I use T")], model)).toEqual(model);
+  });
+});
