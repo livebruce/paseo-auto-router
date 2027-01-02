@@ -75,12 +75,14 @@ interface Recent {
   paces: ReadonlyArray<{ quota: string; window: string; perHour: number }>;
   /** Providers that had an outage lately, which go last. */
   troubled: readonly string[];
+  /** Quotas that just refused a message. */
+  spent: readonly string[];
 }
 
 /** What the daemon knows of the last while. Read once, when first needed. */
 function useRecent(values: RoutingValues, needed: boolean): Recent {
   const match = useRpc(matchRoute);
-  const [recent, setRecent] = useState<Recent>({ arrivals: [], paces: [], troubled: [] });
+  const [recent, setRecent] = useState<Recent>({ arrivals: [], paces: [], troubled: [], spent: [] });
   useEffect(() => {
     if (!needed) return;
     let live = true;
@@ -109,13 +111,13 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
   const classifierOn = values.classifier.mode === "model";
   const { choice, error: matchError } = useTierChoice(values, message);
   const undecided = choice !== null && isUndecided(choice);
-  const { arrivals, paces, troubled } = useRecent(values, message.trim() !== "");
+  const { arrivals, paces, troubled, spent } = useRecent(values, message.trim() !== "");
   const lines = useMemo(() => {
     if (!message.trim()) return ["Type a message to see where Auto would send it."];
     if (isUnconfigured(values)) return ["Auto has no models yet, so it would use the first available provider."];
     if (!choice) return ["Checking patterns…"];
     const plan = describePlan(planMatched(values, choice, {
-      hasImages, providers, usage, troubled,
+      hasImages, providers, usage, troubled, spent,
       sentSince: (quota, at) => arrivals.filter((item) => item.quota === quota && item.at >= at).length,
       perHour: (quota, window) => paces.find((item) => item.quota === quota && item.window === window)?.perHour,
     }));
@@ -125,7 +127,7 @@ export function Preview({ values: saved, providers, usage, theme }: { values: Ro
       plan.push(`${why}, so the classifier model decides this one. Press Ask to try it.`);
     }
     return plan;
-  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals, paces, troubled]);
+  }, [message, hasImages, values, providers, usage, classifierOn, undecided, choice, matchError, arrivals, paces, troubled, spent]);
   const runAsk = async () => {
     setAsking(true);
     const text = message.trim();

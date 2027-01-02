@@ -62,6 +62,8 @@ export interface PlanOptions {
   stayOn?: string;
   /** Providers that had an outage lately, which go last. */
   troubled?: readonly string[];
+  /** Quotas that just refused a message, which count as over their limit. */
+  spent?: readonly string[];
 }
 
 export function providerOf(target: string): string {
@@ -264,16 +266,19 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
       continue;
     }
     candidate.quota = quotaState(options.usage, entry, thresholdOf(entry, values.quotaThreshold), options);
+    if (options.spent?.includes(quotaOf(candidate.target, options.providers))) candidate.quota = { ...candidate.quota, level: "over", spent: true };
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
     plan.candidates = troubledLast(byBalance(fine, entries, options), options, plan.notes);
     for (const candidate of over) {
-      const peak = candidate.quota!.peak!;
-      plan.skipped.push({ label: candidate.label, reason: `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
+      const { spent, peak } = candidate.quota!;
+      plan.skipped.push({ label: candidate.label, reason: spent || !peak ? "ran out of quota" : `${peak.label} usage at ${Math.round(peak.usedPct)}%` });
     }
   } else if (over.length > 0) {
-    plan.candidates = over.sort((a, b) => a.quota!.peak!.usedPct - b.quota!.peak!.usedPct);
+    // One that just refused a message has no room, whatever its reading says.
+    const used = ({ quota }: Candidate) => (quota!.spent ? 1_000 : 0) + (quota!.peak?.usedPct ?? 100);
+    plan.candidates = over.sort((a, b) => used(a) - used(b));
     plan.notes.push(
       over.length === 1
         ? `${plan.candidates[0]!.label} is over its usage limit, but it is the only model left.`

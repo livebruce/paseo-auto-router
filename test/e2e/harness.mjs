@@ -133,6 +133,38 @@ export async function openBrowser(scratch, chromium) {
   }
 }
 
+/**
+ * Ends a daemon when this process does, also when it is interrupted: a detached one would run on
+ * unseen. `current` gives the daemon, which a restart replaces. A suite with signal handlers of its
+ * own gets to stop the daemon itself. Nothing can be done when this process is killed outright.
+ */
+export function endWithProcess(current) {
+  const end = () => {
+    const child = current();
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      // The whole group, as the daemon runs under a supervisor. SIGTERM lets it end its own processes.
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      // It ended meanwhile.
+    }
+  };
+  process.on("exit", end);
+  const signals = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+  const handlers = Object.entries(signals).map(([signal, code]) => {
+    const handler = () => {
+      if (process.listenerCount(signal) === 1) process.exit(code);
+    };
+    process.on(signal, handler);
+    return [signal, handler];
+  });
+  /** Stops watching, once the daemon has ended. */
+  return () => {
+    process.off("exit", end);
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+  };
+}
+
 async function loopbackAddress() {
   const server = createServer();
   server.listen(0, "127.0.0.1");
@@ -172,6 +204,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   if (expectedVersion) assert.equal(version, expectedVersion);
   const endpoint = web ? await loopbackAddress() : join(home, "paseo.sock");
   let daemon;
+  const release = endWithProcess(() => daemon);
 
   const command = (args, timeout = 20_000) => {
     try {
@@ -213,7 +246,13 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     }, "the daemon to report ready");
   }
 
+  /** Ends the daemon for good. */
   async function stop() {
+    await halt();
+    release();
+  }
+
+  async function halt() {
     await closeClient();
     if (!daemon || daemon.exitCode !== null || daemon.signalCode !== null) return;
     const exited = once(daemon, "exit");
@@ -224,7 +263,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
     }
     const done = await Promise.race([exited.then(() => true), delay(8000, false, { ref: false })]);
     if (!done) {
-      daemon.kill("SIGTERM");
+      process.kill(-daemon.pid, "SIGKILL");
       await exited;
     }
   }
@@ -251,8 +290,7 @@ export async function createScratch({ prefix, web = false, expectedVersion, rout
   async function restart(keeps = keepsConversation, between) {
     keepsConversation = keeps;
     const previous = daemon.pid;
-    await closeClient();
-    await stop();
+    await halt();
     await between?.();
     await start();
     assert.notEqual(daemon.pid, previous);

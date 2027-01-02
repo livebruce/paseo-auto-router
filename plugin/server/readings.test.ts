@@ -35,6 +35,49 @@ describe("usage readings", () => {
     expect(listUsage).toHaveBeenCalledTimes(12);
   });
 
+  /** A host whose Antigravity reading is `ageHours` old until asked for a new one, which takes `delayMs`. */
+  function manualHost(ageHours: number, delayMs = 0) {
+    const report = (usedPct: number, hours: number): UsageReport => ({
+      id: "agy", sourceId: "antigravity", refresh: "manual", fetchedAt: new Date(Date.now() - hours * 60 * MINUTE).toISOString(),
+      report: { status: "available", windows: [{ id: "gemini-weekly", label: "Gemini weekly", usedPct }] },
+    });
+    const list = vi.fn(async (options?: { forceRefresh?: boolean }) => {
+      if (!options?.forceRefresh) return { reports: [report(10, ageHours)] };
+      await new Promise((done) => setTimeout(done, delayMs));
+      return { reports: [report(95, 0)] };
+    });
+    const forced = () => list.mock.calls.filter(([options]) => options?.forceRefresh).length;
+    return { api: { providers: {}, usage: { list } } as unknown as PaseoApi, forced };
+  }
+  const gemini = (usage: Awaited<ReturnType<HostReadings["usageNow"]>>) => usage?.get("antigravity")?.windows[0]?.usedPct;
+  const SOURCES = new Set(["antigravity"]);
+
+  it("reads a manual source again before it chooses a model by a reading from days ago", async () => {
+    const { api, forced } = manualHost(5 * 24);
+    const readings = new HostReadings();
+    const first = readings.usageToRoute(api, SOURCES);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(gemini(await first)).toBe(95);
+    await readings.usageToRoute(api, SOURCES);
+    expect(forced()).toBe(1);
+  });
+
+  it("uses the old reading when a new one takes longer than a few seconds", async () => {
+    const { api } = manualHost(5 * 24, 10_000);
+    const readings = new HostReadings();
+    const first = readings.usageToRoute(api, SOURCES);
+    await vi.advanceTimersByTimeAsync(3_001);
+    expect(gemini(await first)).toBe(10);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(gemini(readings.lastUsage)).toBe(95);
+  });
+
+  it("leaves a manual reading from the last hour alone", async () => {
+    const { api, forced } = manualHost(0.5);
+    expect(gemini(await new HostReadings().usageToRoute(api, SOURCES))).toBe(10);
+    expect(forced()).toBe(0);
+  });
+
   it("passes on each new reading once, and gives the last one without asking", async () => {
     const { api, listUsage } = host([claude(20)]);
     const seen = vi.fn();

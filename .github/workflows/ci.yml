@@ -45,10 +45,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The two parts of the cli suite need a daemon each.
-        suite: [cli-main, cli-makers, ui]
+        # The parts of the cli suite need a daemon each.
+        suite: [cli-main, cli-makers, cli-reload, ui]
         # The oldest version Auto supports, and one that can cancel turns and delete agents.
-        paseo: ["0.19.0", "0.23.2"]
+        paseo: ["0.19.0", "0.23.3"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -100,9 +100,13 @@ jobs:
       - name: Install the ${{ matrix.tag }} Paseo
         run: |
           prefix="$RUNNER_TEMP/paseo"
-          npm install --prefix "$prefix" --no-audit --no-fund @getpaseo/cli@${{ matrix.tag }}
+          npm install --prefix "$prefix" --no-audit --no-fund @getpaseo/cli@${{ matrix.tag }} playwright-core@$PLAYWRIGHT_CORE_VERSION
           echo "PASEO_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "Testing against Paseo $(npm view @getpaseo/cli@${{ matrix.tag }} version)"
       - name: Run the cli suite
         run: node test/e2e/cli.test.mjs "$PASEO_PREFIX"
+        timeout-minutes: 20
+      - name: Run the ui suite
+        if: success() || failure()
+        run: node test/e2e/ui.test.mjs "$PASEO_PREFIX"
         timeout-minutes: 15

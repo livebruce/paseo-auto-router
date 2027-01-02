@@ -2,7 +2,7 @@
  * Cached readings of the host's providers and usage. The provider list changes rarely and usage
  * slowly, while fetching usage can be slow, so turns reuse recent readings.
  */
-import { hostUsage, USAGE_TTL_MS, usageMap, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { hostUsage, USAGE_TTL_MS, usageMap, usageReadAt, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import type { PaseoApi } from "./types";
 
 /** After a failed first lookup, or when a quota just ran out, usage is asked for again this soon. */
@@ -10,6 +10,8 @@ const USAGE_RETRY_MS = 60_000;
 const USAGE_WAIT_MS = 3_000;
 /** A usage lookup that has not answered by then counts as failed, so a later one can try again. */
 const USAGE_GIVE_UP_MS = 20_000;
+/** A source that Paseo reads only on request is read again for a new chat when its reading is older than this, and asked at most this often. */
+export const MANUAL_MAX_AGE_MS = 60 * 60_000;
 /** The provider list changes rarely; a chat's turns reuse one reading for this long. */
 const PROVIDERS_TTL_MS = 10_000;
 
@@ -35,6 +37,7 @@ export class HostReadings {
   private freshAt: number | undefined;
   private freshManual: true | Set<string> | undefined;
   private freshLoad: { manual: true | Set<string>; promise: Promise<UsageMap | null> } | undefined;
+  private manualAskedAt = -Infinity;
   private usageSeq = 0;
   private appliedSeq = 0;
 
@@ -69,6 +72,24 @@ export class HostReadings {
     const load = this.freshLoad?.promise ?? (this.usageLoad ??= this.startLoad(api, false));
     if (usage) return Promise.resolve(usage.value);
     return Promise.race([load, new Promise<null>((done) => setTimeout(() => done(null), USAGE_WAIT_MS).unref?.())]);
+  }
+
+  /**
+   * Usage for choosing a model, which a reading from days ago would mislead. When the reading of one
+   * of these manual sources is old, a new one is asked for, and the message waits for it at most a
+   * few seconds. One that has never been read is asked for in the background. Either at most once an hour.
+   */
+  async usageToRoute(api: PaseoApi, sources: ReadonlySet<string>): Promise<UsageMap | null> {
+    const usage = await this.usageNow(api);
+    const now = Date.now();
+    if (now - this.manualAskedAt < MANUAL_MAX_AGE_MS) return usage;
+    const reports = [...sources].map((source) => usage?.get(source));
+    const old = reports.some((report) => report?.manual && !(now - usageReadAt(report) <= MANUAL_MAX_AGE_MS));
+    if (!old && reports.every(Boolean)) return usage;
+    this.manualAskedAt = now;
+    const load = this.usageFresh(api, sources);
+    if (!old) return usage;
+    return Promise.race([load, new Promise<UsageMap | null>((done) => setTimeout(() => done(this.lastUsage), USAGE_WAIT_MS).unref?.())]);
   }
 
   /**

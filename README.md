@@ -30,6 +30,9 @@ The media come from a scratch daemon with real Claude Code and Codex logins and 
 | `plugin/shared/subagents.ts` | The subagent instruction for Claude Code, Codex and Muse delegates. |
 | `plugin/shared/rpc.ts` | The settings screen's RPCs: **Ask** tries the classifier, `routing.match` checks tier patterns on the daemon for **Try it**, and `activity.read` and `activity.clear` serve **Activity**. |
 | `plugin/server/relay.ts` | Turns the delegate's stream (text deltas, tool states) into complete timeline snapshots. |
+| `plugin/server/pickup.ts` | After a plugin reload: which chats to open again, and what their models did meanwhile. |
+| `plugin/server/unfinished.ts` | The state of chats whose turn is not over, for when Paseo stops before it saved that. |
+| `plugin/server/spent.ts` | Quotas that refused a message lately, which chats and the classifier avoid. |
 | `plugin/server/handoff.ts` | Builds the handoff summary for a replacement delegate. |
 | `plugin/server/route-log.ts` | The local [routing log](#routing-log): decisions, turn ends and timings, never message text. |
 | `plugin/shared/activity.ts` | Counts the routing log for the **Activity** tab, including what is a correction. |
@@ -132,6 +135,8 @@ Older settings migrate on first read. A tier set to **Most usage headroom** befo
 - **Loading providers.** Right after Paseo starts, a new delegate waits for its provider to load, for up to 30 s, or 10 s for an Ask chat. After that, Full access and Plan skip the model, and other modes start it with its own defaults.
 - **Lost delegate.** If the delegate was archived or deleted, the next message starts a new one in the same tier with a handoff summary, or in the default tier if the chat's tier was removed. Summaries keep the chat's first request and what each tool acted on. Auto replaces a delegate only when Paseo reports it gone; any other error reading it is shown, and nothing new is started.
 - **Watchdog.** While a turn runs and the delegate has sent nothing for 20 s, Auto checks on it. A delegate deleted or archived mid-turn ends the turn with a failure that says so, and the next message starts a new one. A delegate found idle twice in a row means Auto missed the end of the turn: the turn ends with a note, and the delegate chat has its full output. A long tool call or a pending approval counts as working.
+- **Plugin reload.** A model works on while the plugin reloads. Within a few seconds the chat opens again and follows it: a turn of its own shows what was missed and goes on to the end, with Stop, approvals and recovery. Before Paseo 0.23, this waits until any agent opens. A message sent in the meantime joins the running work; a slash command has to wait for it. Paseo's line "Provider connection closed" stays in the chat.
+- **Restart of Paseo.** This ends the models' sessions too. The chat's next message goes on with the same model, after a note that the last work may be unfinished.
 - **Stop while starting.** Stopping a turn while its model is still starting leaves the chat where it was; the half-started delegate is archived. An existing delegate whose session is still opening, as after a daemon restart, is stopped as soon as it takes the message; your next message waits for that. Routing and control changes in one chat run one at a time.
 - **Archive.** Archiving the Auto chat archives its delegates (Paseo archives child agents).
 
@@ -158,10 +163,12 @@ The same setting lets Auto offer an **easier tier** at a good moment: when the c
 **When a model runs out or is overloaded** (Off, Ask first, or Switch automatically; Ask first by default) covers three cases:
 
 - **Over the usage limit, before a follow-up.** Auto asks before sending if another model in the same tier has known room, unless the current model's limit resets within the hour: keep using the current model, switch, or cancel the message. On Paseo 0.23.4 or later, if no alternative has a known reading, it refreshes manual-only usage sources (such as Antigravity) once when their reading is missing or over 20 minutes old. It asks in Switch automatically too, since nothing has failed yet.
-- **Quota ran out, after sending.** Auto takes one other model from the same tier with known, recent headroom, skipping models that share the exhausted quota. On Paseo 0.23.4 or later, it refreshes manual-only usage sources (such as Antigravity) once when their reading is missing or over 20 minutes old, even right after a turn-start usage read. When Antigravity reports that its third-party pool has reached its limit, Gemini can take over if its own usage reading shows room. **Ask first** shows a card with **Continue on** that model or **Stop**; with no such model there is no card. The replacement receives the original request as context, its images and attachments, a chat summary, and an instruction to inspect the workspace before continuing. Temporary rate limits are handled normally.
+- **Quota ran out, after sending.** Auto takes one other model from the same tier with known, recent headroom, skipping models that share the exhausted quota. On Paseo 0.23.4 or later, it refreshes manual-only usage sources (such as Antigravity) once when their reading is missing or over 20 minutes old, even right after a turn-start usage read. Antigravity has two quotas, Gemini and Claude with GPT, and a model on the other one can take over if its own usage reading shows room. When the error does not say which one ran out, Auto goes by the reset time in it or a current reading that shows it used up; if neither tells, the limit may cover both, and no Antigravity model takes over. **Ask first** shows a card with **Continue on** that model or **Stop**; with no such model there is no card. The replacement receives the original request as context, its images and attachments, a chat summary, and an instruction to inspect the workspace before continuing. Temporary rate limits are handled normally.
 - **Overload or server error**, below.
 
 With **Off**, chats stay on their model.
+
+Whatever the setting, other chats skip a quota that just ran out while another model in the tier can start: until the reset named in the error, else for 10 minutes. It ends early when a turn on that quota completes, or when a usage reading taken at least 10 minutes later shows room. A restart or plugin reload forgets it.
 
 ### Outages
 
@@ -196,6 +203,8 @@ A tier set to **Balance quotas** picks a model for a new chat, a new task after 
 
 6. A quota whose limit of a day or less, such as a 5-hour one, would be full within the hour goes behind those that last, unless it resets first. Auto learns how fast each fills while in use from the readings it takes anyway, over the last 7 days, and needs at least 10 minutes of use to tell. **Clear** on Activity starts this again too.
 
+On Paseo 0.23.4 or later, Antigravity's usage is read only on request. When its last reading is over an hour old, a new chat or `/reroute` asks for a new one and waits up to 3 seconds for it, at most once an hour.
+
 The chat's note gives the reason, such as `balanced: Weekly 29% used, resets in 3 days`. A reading counts until its limit resets; after that the quota counts as unused. Chats that are running are never moved to balance quotas. A move to a harder tier, or `/reroute <tier>`, in a Claude or Codex chat stays with that provider while it has room, because the conversation can then go along. Builds of a plan and subagents do not change either.
 
 ## Reviews by another maker
@@ -220,7 +229,7 @@ Auto runs Git only to read. It writes the state of your files to a store of its 
 
 The **Activity** tab in Auto's settings counts the last 30 days of the routing log, to help you tune tiers and the classifier:
 
-- **By tier:** how often Auto chose it, corrections up and down, work that grew, failed and stopped turns, and the median time of a completed turn. A turn that none of the tier's models could start counts as failed.
+- **By tier:** how often Auto chose it, corrections up and down, work that grew, failed, stopped and interrupted turns, and the median time of a completed turn. A turn is interrupted when a restart, a reload or closing the chat cut it off. A turn that none of the tier's models could start counts as failed.
 - **How the tier was chosen:** by a keyword, a pattern, the classifier or the default tier, with the corrections for each.
 - **Classifier:** answers, failures, skipped checks, its median answer time, why checks failed, and harder-tier and easier-tier offers you accepted or declined.
 - **By quota:** chats that started on a quota or moved to it.
@@ -237,6 +246,8 @@ The tab reads the log when it opens, when settings are saved and on **Refresh**.
 ## Routing log
 
 Auto writes its decisions to `~/.paseo/plugin-data/auto-router/routing.jsonl` (under `PASEO_HOME` if you set it), one JSON object per line. It records which model a chat got and why, how each turn ended and how long it took, classifier outcomes and times, skipped checks, summary sizes, quota decisions, how fast each short usage limit fills, chats you moved to another provider, why a classifier question failed (such as `timeout` or `quota`), the kind of outage a provider had, reviews and how they ended, and your answers to switch questions and findings, with chat IDs, tier names and model names. It never holds message text, code, a provider's error text, a review's findings, the text a pattern matched, or a classifier's words about a message. A keyword that matched is recorded as you wrote it in the settings. The file stays on your machine, only your user can read it, and it is rotated at 1 MB with one old copy kept. Deleting it is safe.
+
+While a turn runs, Auto also keeps that chat's state, including up to 4,000 characters each of its first and latest request, in `unfinished.json` in the same folder. Only your user can read it, and the chat is removed from it when the turn ends. A chat closed or archived mid-turn stays there for up to 30 days, in case you open it again.
 
 A `turn` entry's `usage` holds tokens and cost exactly as the provider reports them. **Do not add these up:** depending on the provider they cover one request, the turn or the whole session. For example, Claude's tokens are per turn but its cost is a running total. Failed and stopped turns have none, because Paseo may still hold an earlier turn's.
 
@@ -288,9 +299,9 @@ cd plugin && npm install && npm run typecheck && npm test
 
 # End-to-end tests need an npm prefix with the Paseo CLI (and playwright-core for the UI test).
 prefix=$(mktemp -d)
-npm install --prefix "$prefix" @getpaseo/cli@0.23.2 playwright-core@1.56.1   # also run the first two with @0.19.0
+npm install --prefix "$prefix" @getpaseo/cli@0.23.3 playwright-core@1.56.1   # also run the first two with @0.19.0
 node --test test/e2e/harness.test.mjs   # scratch daemon helpers
-node test/e2e/cli.test.mjs "$prefix"     # 60 scenarios, fixture providers, no credentials; --part=main and --part=makers can run at the same time
+node test/e2e/cli.test.mjs "$prefix"     # 67 scenarios, fixture providers, no credentials; --part=main, --part=makers and --part=reload can run at the same time
 node test/e2e/ui.test.mjs "$prefix"      # 13 scenarios in the bundled web UI, needs Google Chrome
 node test/e2e/live.mjs "$prefix"         # Claude Code and Codex, incl. a real permission prompt; uses your logins and usage
 node test/e2e/live-moves.mjs "$prefix"   # moves inside Claude and Codex, and their plans approved through Auto; real usage
@@ -305,9 +316,9 @@ node test/e2e/cli.test.mjs "$prefix" --serve-ui   # starts the scratch daemon fo
 
 Scratch daemons ask no provider for usage (`test/e2e/no-provider-usage.mjs`). Paseo's built-in usage sources read the logins on this machine even in tests with fixture providers, and enough runs make a provider refuse your own Paseo too.
 
-Each run uses a new scratch directory and stops its own daemon. The UI test saves screenshots there.
+Each run uses a new scratch directory and stops its own daemon, also when you interrupt it. The UI test saves screenshots there.
 
-CI runs the typecheck, unit tests, and the CLI and UI suites on Paseo 0.19.0 and 0.23.2 for every push to `main` and pull request, and the CLI suite weekly on the latest and nightly Paseo. The live tests stay manual because they need logins. In a live test that uses several providers, one that is out of usage shows its checks as `BLOCKED` and the others still run; the script then exits with 3, or with 1 if a check failed.
+CI runs the typecheck, unit tests, and the CLI and UI suites on Paseo 0.19.0 and 0.23.3 for every push to `main` and pull request, and both suites weekly on the latest and nightly Paseo. The live tests stay manual because they need logins. In a live test that uses several providers, one that is out of usage shows its checks as `BLOCKED` and the others still run; the script then exits with 3, or with 1 if a check failed.
 
 ## License
 

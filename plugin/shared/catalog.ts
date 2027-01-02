@@ -44,6 +44,8 @@ export interface UsageInfo {
   windows: readonly UsageWindowInfo[];
   /** When Auto got this reading, in case the host does not date it. */
   seenAt?: number;
+  /** Paseo reads this source only when asked to, so its reading can be days old. */
+  manual?: boolean;
 }
 
 export type ProviderMap = ReadonlyMap<string, ProviderInfo>;
@@ -89,10 +91,12 @@ export function usageFromReports(reports: readonly UsageReport[], now = Date.now
     const known = chosen.get(report.sourceId);
     if (!known || (isOwn(report) && !isOwn(known))) chosen.set(report.sourceId, report);
   }
-  return [...chosen.values()].map(({ sourceId: providerId, report, fetchedAt, successfulAt, lastSuccessful }) =>
-    report.status === "error" && lastSuccessful && now - Date.parse(lastSuccessful.fetchedAt) <= KEEP_USAGE_MS
+  return [...chosen.values()].map(({ sourceId: providerId, report, fetchedAt, successfulAt, lastSuccessful, refresh }) => ({
+    ...(report.status === "error" && lastSuccessful && now - Date.parse(lastSuccessful.fetchedAt) <= KEEP_USAGE_MS
       ? { providerId, status: "available", windows: lastSuccessful.report.windows, fetchedAt: lastSuccessful.fetchedAt }
-      : { providerId, status: report.status, windows: report.windows ?? [], fetchedAt: successfulAt ?? fetchedAt });
+      : { providerId, status: report.status, windows: report.windows ?? [], fetchedAt: successfulAt ?? fetchedAt }),
+    ...(refresh === "manual" ? { manual: true } : {}),
+  }));
 }
 
 interface UsageHost {
@@ -132,13 +136,16 @@ export async function hostUsage(
   return usageFromReports(merged, options.now ?? Date.now());
 }
 
+/** When a reading was taken, or when Auto got it if the host does not say. NaN when neither is known. */
+export const usageReadAt = ({ fetchedAt, seenAt }: UsageInfo): number => (fetchedAt ? Date.parse(fetchedAt) : NaN) || (seenAt ?? NaN);
+
 /**
  * Usage is reported per usage source; a source whose ID names a provider covers that provider. One
  * that could not be read, such as when the provider limits requests, keeps its reading in `previous`,
  * dated: usage only grows until a limit resets, so an old reading still says more than none.
  */
 export function usageMap(providers: readonly UsageInfo[], previous?: UsageMap | null, now = Date.now()): UsageMap {
-  const readAt = ({ fetchedAt, seenAt }: UsageInfo) => (fetchedAt ? Date.parse(fetchedAt) : NaN) || (seenAt ?? now);
+  const readAt = (report: UsageInfo) => usageReadAt(report) || now;
   const map = new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [entry.providerId, { ...entry, seenAt: now }]));
   for (const { providerId, status } of providers) {
     const last = previous?.get(providerId);
@@ -226,11 +233,13 @@ export interface QuotaState {
    * a running chat loses less by staying than by moving to another model.
    */
   resetsSoon?: boolean;
+  /** It just refused a message, whatever the reading says. */
+  spent?: boolean;
 }
 
 const RESET_SOON_MS = 60 * 60_000;
 /** Above this a model is too close to stopping to wait for its reset. */
-const NEARLY_EXHAUSTED_PCT = 97;
+export const NEARLY_EXHAUSTED_PCT = 97;
 
 function resetsIn(resetsAt: string | null | undefined, now: number): string | undefined {
   const ms = resetsAt ? Date.parse(resetsAt) - now : NaN;
@@ -269,6 +278,41 @@ function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, mod
 
   const pool = antigravityQuotaPool(model);
   return pool ? windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id)) : [];
+}
+
+/** The usage windows that limit a quota, named as `quotaKey` does. */
+export function windowsOfQuota(quota: string, { windows }: Pick<UsageInfo, "windows">): readonly UsageWindowInfo[] {
+  const [provider = quota, pool] = quota.split(":");
+  // Any model of a pool stands for it.
+  return quotaWindows(windows, provider, pool === "3p" ? "claude-" : pool ? "gemini-" : "");
+}
+
+/** A reset that a refusal names and one in a reading are the same when they are this close. */
+const SAME_RESET_MS = 2 * 60_000;
+
+/**
+ * The Antigravity pool that refused a message, when the refusal does not name one. It is the model's
+ * own pool if the named reset is that pool's and not the other's, or if a current reading shows that
+ * pool used up. Otherwise the limit could be the whole account's, so the answer is undefined.
+ */
+export function refusedPool(
+  usage: UsageMap | null | undefined,
+  model: string,
+  { resetsInMs, now = Date.now() }: { resetsInMs?: number; now?: number } = {},
+): keyof typeof ANTIGRAVITY_WINDOWS | undefined {
+  const pool = antigravityQuotaPool(model);
+  const report = usage?.get("antigravity");
+  if (!pool || !report) return undefined;
+  const own = report.windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id));
+  const others = report.windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool === "3p" ? "gemini" : "3p"].includes(id));
+  const named = ({ resetsAt }: UsageWindowInfo) =>
+    resetsInMs !== undefined && Boolean(resetsAt) && Math.abs(Date.parse(resetsAt!) - now - resetsInMs) <= SAME_RESET_MS;
+  const mine = own.some(named);
+  const theirs = others.some(named);
+  if (mine !== theirs) return mine ? pool : undefined;
+  if (!(now - usageReadAt(report) <= STALE_MS)) return undefined;
+  const usedUp = own.some(({ usedPct, resetsAt }) => (usedPct ?? 0) >= NEARLY_EXHAUSTED_PCT && !(resetsAt && Date.parse(resetsAt) <= now));
+  return usedUp ? pool : undefined;
 }
 
 /** What names a quota: its provider, and for Antigravity which of its two pools. */

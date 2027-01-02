@@ -54,7 +54,7 @@ const EntrySchema = z.discriminatedUnion("type", [
     at: z.string(),
     tier: z.string().optional(),
     tierId: z.string().optional(),
-    outcome: z.enum(["completed", "failed", "stopped"]),
+    outcome: z.enum(["completed", "failed", "stopped", "interrupted"]),
     ms: z.number().optional(),
   }),
   z.object({ type: z.literal("choice"), at: z.string(), about: z.string(), choice: z.string() }),
@@ -138,6 +138,8 @@ export const ActivitySchema = z.object({
       grew: count,
       failed: count,
       stopped: count,
+      /** Cut off by a restart or reload, or by closing the chat. */
+      interrupted: count,
       typicalMs: z.number().nullable(),
     }),
   ),
@@ -177,7 +179,7 @@ export function summarize(log: readonly LogEntry[], values: Pick<RoutingValues, 
   const entries = log.filter((entry) => Date.parse(entry.at) >= start).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 
   const row = (key: string, name: string, removed: boolean): TierActivity & { times: number[] } =>
-    ({ key, name, removed, chosen: 0, up: 0, down: 0, grew: 0, failed: 0, stopped: 0, typicalMs: null, times: [] });
+    ({ key, name, removed, chosen: 0, up: 0, down: 0, grew: 0, failed: 0, stopped: 0, interrupted: 0, typicalMs: null, times: [] });
   const tiers = new Map(values.tiers.map((tier) => [tier.id, row(tier.id, tier.name, false)]));
   // The last name each ID had, and the last ID each name had, from every entry that says both. A
   // move also names the tier it left, but by its name when Auto chose it, which can be an older one.

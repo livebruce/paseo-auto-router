@@ -507,6 +507,26 @@ describe("settings", () => {
   });
 });
 
+describe("a quota that just refused a message", () => {
+  const tiers = RoutingValuesSchema.parse({
+    defaultTierId: "medium",
+    tiers: [{ id: "medium", name: "Medium", entries: [entry("antigravity", "gemini-4-neon"), entry("antigravity", "claude-opus-5-5"), entry("codex", "gpt")] }],
+  });
+  const plan = (spent: string[], usedPct = 95) => planMatched(tiers, matchTier(tiers, "Hello"), {
+    hasImages: false, spent, usage: usageMap([{ providerId: "codex", windows: [{ id: "w", label: "Weekly", usedPct }] }]),
+  });
+
+  it("is skipped like one over its limit, with the other models of its quota only", () => {
+    const { candidates, skipped } = plan(["antigravity:gemini"], 10);
+    expect(candidates.map(({ target }) => target)).toEqual(["antigravity/claude-opus-5-5", "codex/gpt"]);
+    expect(skipped).toEqual([{ label: "antigravity/gemini-4-neon", reason: "ran out of quota" }]);
+  });
+
+  it("is tried last when every model is over its limit", () => {
+    expect(plan(["antigravity:gemini", "antigravity:3p"]).candidates.map(({ target }) => target)).toEqual(["codex/gpt", "antigravity/gemini-4-neon", "antigravity/claude-opus-5-5"]);
+  });
+});
+
 describe("a provider with a recent outage", () => {
   const tiers = RoutingValuesSchema.parse({
     defaultTierId: "medium",

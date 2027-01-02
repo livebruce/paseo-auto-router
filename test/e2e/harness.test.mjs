@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import test from "node:test";
 import { checkAgent, configuredProviders, liveChecks, openBrowser, outOfUsage } from "./harness.mjs";
 
@@ -67,3 +69,30 @@ test("a provider out of usage blocks its checks, and the others still run", asyn
   assert.deepEqual(ran, ["first", "third", "fourth"]);
   assert.deepEqual(lines.map((line) => line.split(":")[0]), ["BLOCKED", "BLOCKED", "FAIL"]);
 });
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  test(`${signal} ends the scratch daemon with the suite`, async () => {
+    const harness = new URL("harness.mjs", import.meta.url).href;
+    const script = `
+      import { spawn } from "node:child_process";
+      import { endWithProcess } from ${JSON.stringify(harness)};
+      const daemon = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+      endWithProcess(() => daemon);
+      console.log(daemon.pid);
+      setInterval(() => {}, 1000);`;
+    const suite = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+    const pid = Number(String((await once(suite.stdout, "data"))[0]));
+    const alive = () => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    assert(alive());
+    suite.kill(signal);
+    await once(suite, "exit");
+    for (let wait = 0; wait < 100 && alive(); wait += 1) await new Promise((done) => setTimeout(done, 50));
+    assert(!alive(), "the daemon is gone");
+  });
+}
