@@ -13,12 +13,18 @@ const KEEP_MS = 30 * 24 * 60 * 60_000;
 
 export class Unfinished {
   private readonly chats = new Map<string, { at: number; state: unknown }>();
+  /** Chats in the file when Auto started that have not been heard of since, so nothing has them open. */
+  private readonly left = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
 
   constructor(private readonly path: string) {
     try {
       const saved = JSON.parse(readFileSync(path, "utf8")) as Record<string, { at: number; state: unknown }>;
-      for (const [chat, entry] of Object.entries(saved)) if (Date.now() - entry.at < KEEP_MS) this.chats.set(chat, entry);
+      for (const [chat, entry] of Object.entries(saved)) {
+        if (Date.now() - entry.at >= KEEP_MS) continue;
+        this.chats.set(chat, entry);
+        this.left.add(chat);
+      }
     } catch {
       // There is none yet, or it is damaged, which leaves only what Paseo saved.
     }
@@ -28,8 +34,18 @@ export class Unfinished {
     return this.chats.get(chat)?.state;
   }
 
+  /** Chats that a reload left with a question of Auto's own open, or a review running. Nothing else would open them again. */
+  asking(): string[] {
+    return [...this.chats].flatMap(([chat, { state }]) => {
+      if (!this.left.has(chat)) return [];
+      const { asked, reviewing } = state as { asked?: unknown; reviewing?: unknown };
+      return asked || reviewing ? [chat] : [];
+    });
+  }
+
   /** Keeps a chat's state while `state` is given, and forgets the chat otherwise. */
   save(chat: string, state: unknown) {
+    this.left.delete(chat);
     if (state === undefined && !this.chats.has(chat)) return;
     if (state === undefined) this.chats.delete(chat);
     else this.chats.set(chat, { at: Date.now(), state });

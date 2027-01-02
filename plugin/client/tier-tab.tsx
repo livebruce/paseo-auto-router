@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Text, View } from "react-native";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { describeEntry, modelChoices, modelOf, providerLabel, providerProblem, quotaState, thinkingChoices, thresholdOf } from "../shared/catalog";
@@ -6,7 +6,8 @@ import { defaultTier, parseKeywords } from "../shared/routing";
 import { AUTO_THINKING_FALLBACK } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, isRiskyPattern, MAX_ENTRIES, type Entry, type Tier } from "../shared/settings";
 import { tierLevel } from "../shared/subagents";
-import { Button, Buttons, move, THRESHOLDS, tierProblem, Toggle, type SharedProps } from "./parts";
+import { withSuggestions } from "../shared/suggest";
+import { Button, Buttons, focusSoon, move, THRESHOLDS, tierProblem, Toggle, useConfirm, type SharedProps } from "./parts";
 import { ModelPicker } from "./model-picker";
 
 const LEVEL_NAMES = { 0: "none", 1: "Simple", 2: "Medium", 3: "Complex" } as const;
@@ -23,12 +24,7 @@ export function TierTab(props: TierTabProps) {
   const { tier, index, values, errors, theme, providers, advancedOpen, onToggleAdvanced, change, changeTier, onRemoved } = props;
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
-  useEffect(() => {
-    if (!confirmRemove) return;
-    const done = setTimeout(() => setConfirmRemove(false), 6000);
-    return () => clearTimeout(done);
-  }, [confirmRemove]);
+  const { confirming: confirmRemove, press: pressRemove } = useConfirm();
   const isDefault = tier.id === values.defaultTierId;
   const id = `auto-router-tier-${index}`;
   const path = `tiers.${index}`;
@@ -39,7 +35,10 @@ export function TierTab(props: TierTabProps) {
   // A setting that needs a look is not left folded away. Decided when the tab opens, so that
   // choosing a level or clearing a pattern does not fold the field away under the user.
   const [needsAdvanced] = useState(() => (!isDefault && tier.pattern !== "") || (values.routeSubagents && tier.level === "auto" && namedLevel === null));
-  const unfolded = advancedOpen || needsAdvanced;
+  // A wrong pattern is never folded away.
+  const wrong = errors.has(`${path}.pattern`);
+  const unfolded = advancedOpen || needsAdvanced || wrong;
+  const suggestions = tier.entries.length || !providers ? undefined : withSuggestions(values, [...providers.values()])?.tiers[index]?.entries;
 
   return (
     <>
@@ -95,7 +94,7 @@ export function TierTab(props: TierTabProps) {
             onValueChange={(pick) => changeTier(tier.id, () => ({ pick }))}
             testID={`${id}-pick`}
           />
-          {hasAdvanced && !needsAdvanced ? (
+          {hasAdvanced && !needsAdvanced && !wrong ? (
             <SettingsAction
               label="Advanced"
               hint={isDefault ? "Level of work." : values.routeSubagents ? "Pattern and level of work." : "Pattern."}
@@ -142,12 +141,12 @@ export function TierTab(props: TierTabProps) {
                 theme={theme}
                 disabled={isDefault || values.tiers.length === 1}
                 onPress={() => {
-                  if (!confirmRemove && tier.entries.length > 0) {
-                    setConfirmRemove(true);
-                    return;
-                  }
-                  onRemoved();
-                  change((current) => ({ ...current, tiers: current.tiers.filter((candidate) => candidate.id !== tier.id) }));
+                  const remove = () => {
+                    onRemoved();
+                    change((current) => ({ ...current, tiers: current.tiers.filter((candidate) => candidate.id !== tier.id) }));
+                  };
+                  if (tier.entries.length > 0) pressRemove(remove);
+                  else remove();
                 }}
                 testID={`${id}-remove`}
               />
@@ -163,7 +162,7 @@ export function TierTab(props: TierTabProps) {
       >
         <SettingsCard>
           {tier.entries.length === 0 ? (
-            <SettingsRow label="No models yet" hint={isDefault ? "Add a model so chats have somewhere to go." : `Matching chats go to ${defaultTier(values).name} until you add one.`} />
+            <SettingsRow label="No models yet" hint={suggestions?.length ? `Until you add one, chats here use suggested models: ${suggestions.map((entry) => describeEntry(entry, providers)).join(", ")}.` : isDefault ? "Add a model so chats have somewhere to go." : `Matching chats go to ${defaultTier(values).name} until you add one.`} />
           ) : null}
           {tier.entries.map((entry, entryIndex) => (
             <ModelRow
@@ -223,12 +222,18 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
   const usageText = [quota.summary, quota.age].filter(Boolean).join(", ");
   const extras = [entry.readsImages ? null : "no images", entry.enabled ? null : "off"].filter(Boolean);
   const muted = theme.colors.foregroundMuted;
-  const dim = entry.enabled ? 1 : 0.55;
+  /** A model that is off is greyed out, but still easy to read. */
+  const strong = entry.enabled ? theme.colors.foreground : muted;
+  const reorder = (by: -1 | 1) => {
+    changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, by) }));
+    const to = `auto-router-tier-${index}-entry-${entryIndex + by}`;
+    focusSoon(`${to}-${by < 0 ? "up" : "down"}`, `${to}-${by < 0 ? "down" : "up"}`);
+  };
 
   const order = (
     <>
-      <Button label="↑" a11y={`Move ${name} up`} theme={theme} disabled={entryIndex === 0} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, -1) }))} testID={`${id}-up`} />
-      <Button label="↓" a11y={`Move ${name} down`} theme={theme} disabled={entryIndex === last} onPress={() => changeTier(tier.id, (current) => ({ entries: move(current.entries, entryIndex, 1) }))} testID={`${id}-down`} />
+      <Button label="↑" a11y={`Move ${name} up`} theme={theme} disabled={entryIndex === 0} onPress={() => reorder(-1)} testID={`${id}-up`} />
+      <Button label="↓" a11y={`Move ${name} down`} theme={theme} disabled={entryIndex === last} onPress={() => reorder(1)} testID={`${id}-down`} />
     </>
   );
 
@@ -237,14 +242,14 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
       <View testID={id} style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 16, minHeight: 52 }}>
         <View
           accessibilityLabel={entryIndex === 0 ? "Main model" : `Fallback ${entryIndex}`}
-          style={{ width: 24, height: 24, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, alignItems: "center", justifyContent: "center", opacity: dim }}
+          style={{ width: 24, height: 24, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, alignItems: "center", justifyContent: "center" }}
         >
           <Text style={{ color: muted, fontSize: 12, fontWeight: "600" }}>{entryIndex + 1}</Text>
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500", opacity: dim }}>{title}</Text>
-          <Text numberOfLines={2} style={{ color: muted, fontSize: 12, opacity: dim }}>
-            {entryIndex === 0 ? <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>Main · </Text> : null}
+          <Text numberOfLines={2} style={{ color: strong, fontSize: 14, fontWeight: "500" }}>{title}</Text>
+          <Text numberOfLines={2} style={{ color: muted, fontSize: 12 }}>
+            {entryIndex === 0 ? <Text style={{ color: strong, fontWeight: "600" }}>Main · </Text> : null}
             {details}
           </Text>
           {problem ? (
@@ -317,7 +322,10 @@ function ModelRow({ tier, index, entry, entryIndex, values, theme, providers, us
                 a11y={`Remove ${name}`}
                 tone="danger"
                 theme={theme}
-                onPress={() => changeTier(tier.id, (current) => ({ entries: current.entries.filter((candidate) => candidate.id !== entry.id) }))}
+                onPress={() => {
+                  changeTier(tier.id, (current) => ({ entries: current.entries.filter((candidate) => candidate.id !== entry.id) }));
+                  focusSoon(`${id}-edit`, `auto-router-tier-${index}-entry-${entryIndex - 1}-edit`, `auto-router-tier-${index}-add-models`);
+                }}
                 testID={`${id}-remove`}
               />
             </Buttons>

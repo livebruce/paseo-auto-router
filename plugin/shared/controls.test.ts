@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modeFromNative, nativeModeLabel, raisedThinking, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
+import { canClassify, lowestThinking, modeFromNative, nativeModeLabel, raisedThinking, resolveThinking, speedOptions, thinkingFromNative, translateMode } from "./controls";
 
 const claude = { providerId: "claude", modes: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"], defaultModeId: "default" };
 const codex = { providerId: "codex", modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto" };
@@ -89,7 +89,52 @@ describe("translateMode", () => {
   });
 });
 
+describe("providers whose default never asks", () => {
+  const omp = {
+    providerId: "omp", modes: ["full", "write", "ask"], defaultModeId: "full", loaded: true,
+    allows: { full: { tier: "dangerous", unattended: true }, write: { tier: "moderate" }, ask: { tier: "safe" } },
+  };
+  it.each(["ask", "plan", "accept-edits", "auto-review"] as const)("runs %s in the strictest mode that asks", (mode) => {
+    expect(translateMode(mode, omp)).toMatchObject({ modeId: "ask", effective: "ask" });
+  });
+
+  it("runs Full access in that default, and reads it back as Full access", () => {
+    expect(translateMode("full-access", omp)).toEqual({ modeId: "full", options: {}, effective: "full-access" });
+    expect(modeFromNative("full", {}, omp)).toBe("full-access");
+    expect(modeFromNative("ask", {}, omp)).toBe("ask");
+  });
+
+  it("goes to Write Approval, then to planning, when that is all there is", () => {
+    expect(translateMode("ask", { ...omp, modes: ["full", "write"] }).modeId).toBe("write");
+    expect(translateMode("plan", { ...omp, modes: ["full", "look"], allows: { ...omp.allows, look: { tier: "planning" } } }).modeId).toBe("look");
+  });
+
+  it("refuses to run Ask and Plan where every mode is unattended", () => {
+    for (const mode of ["ask", "plan"] as const) expect(() => translateMode(mode, { ...omp, modes: ["full"] })).toThrow(/no permission mode that asks/);
+    expect(translateMode("full-access", { ...omp, modes: ["full"] }).modeId).toBe("full");
+  });
+
+  it("keeps a default that is only marked as dangerous when there is no other", () => {
+    expect(translateMode("ask", { providerId: "mock", modes: ["default"], defaultModeId: "default", allows: { default: { tier: "dangerous" } } }).modeId).toBe("default");
+  });
+});
+
+describe("a second Codex account", () => {
+  const work = { providerId: "codex-work", modes: ["auto", "auto-review", "full-access"], defaultModeId: "auto-review" };
+  it("gets Codex's own table, whatever its default is now", () => {
+    expect(translateMode("ask", work)).toEqual({ modeId: "auto", options: { plan_mode: false }, effective: "ask" });
+    expect(translateMode("plan", work)).toEqual({ modeId: "auto", options: { plan_mode: true }, effective: "plan" });
+    expect(speedOptions("fast", work)).toEqual({ service_tier: "priority" });
+  });
+});
+
 describe("translateMode with unknown modes", () => {
+  it("says that a provider has no modes, rather than not yet, and also for Ask", () => {
+    const pi = { providerId: "pi", modes: [], loaded: true };
+    for (const mode of ["ask", "plan", "accept-edits"] as const) expect(translateMode(mode, pi)).toMatchObject({ effective: "ask", fallback: expect.stringMatching(/has no permission modes/) });
+    expect(translateMode("full-access", pi).effective).toBe("full-access");
+  });
+
   it("keeps the provider's default and says why", () => {
     expect(translateMode("ask", { providerId: "other", modes: [] })).toEqual({ options: {}, effective: "ask" });
     expect(translateMode("plan", { providerId: "other", modes: [] }).fallback).toMatch(/has not reported its modes yet, so Plan could not be applied/);
@@ -133,11 +178,36 @@ describe("resolveThinking", () => {
     expect(resolveThinking("low", "", ["high", "max"])).toEqual({ id: "high", stepDown: "Low not offered" });
   });
 
-  it("passes an explicit level as is when the model's list is unknown, and nothing when it has none", () => {
+  it("keeps the model's default rather than turn reasoning off or up when Auto may choose", () => {
+    expect(resolveThinking("auto", "", ["off", "high", "xhigh"])).toEqual({});
+    expect(resolveThinking("auto", "", ["default", "high", "max"])).toEqual({});
+    expect(resolveThinking("auto", "", ["default", "none", "high"])).toEqual({});
+    expect(resolveThinking("auto", "", ["false", "true"])).toEqual({});
+  });
+
+  it("never answers a chosen level with no reasoning at all, and says when it could not be applied", () => {
+    expect(resolveThinking("low", "", ["off", "high", "xhigh"])).toEqual({ id: "high", stepDown: "Low not offered" });
+    expect(resolveThinking("max", "", ["false", "true"])).toEqual({ stepDown: "Max not offered" });
+  });
+
+  it("passes an explicit level as is when the model's list is unknown, and says that it has none", () => {
     expect(resolveThinking("high", "", null)).toEqual({ id: "high" });
     expect(resolveThinking("auto", "", null)).toEqual({});
-    expect(resolveThinking("high", "", [])).toEqual({});
+    expect(resolveThinking("high", "", [])).toEqual({ stepDown: "High not offered" });
+    expect(resolveThinking("auto", "", [])).toEqual({});
   });
+});
+
+describe("lowestThinking", () => {
+  it.each([
+    [["low", "medium", "high"], "medium", "low"],
+    [["off", "high", "xhigh"], "high", "off"],
+    [["default", "high", "max"], "default", "default"],
+    [["auto", "high"], "auto", "auto"],
+    [["false", "true"], "true", "false"],
+    [["high", "max"], "high", "high"],
+    [[], undefined, undefined],
+  ])("is, among %j with %s as the default, %s", (offered, defaultId, lowest) => expect(lowestThinking(offered, defaultId)).toBe(lowest));
 });
 
 describe("thinkingFromNative", () => {
@@ -155,5 +225,22 @@ describe("nativeModeLabel", () => {
     expect(nativeModeLabel(translateMode("full-access", codex), modes)).toBe("“Full access”");
     expect(nativeModeLabel(translateMode("full-access", opencode), [{ id: "build" }])).toBe("“build” with Auto-accept on");
     expect(nativeModeLabel(translateMode("ask", { providerId: "other", modes: [] }), [])).toBe("");
+  });
+});
+
+describe("canClassify", () => {
+  const info = (provider: string, modes: string[] | undefined, defaultModeId?: string) =>
+    ({ provider, status: "ready", ...(modes ? { modes: modes.map((id) => ({ id })) } : {}), ...(defaultModeId ? { defaultModeId } : {}) }) as Parameters<typeof canClassify>[0];
+  it.each([
+    ["claude", claude.modes, "default", true],
+    ["codex", codex.modes, "auto", true],
+    ["opencode", opencode.modes, "build", true],
+    ["omp", ["full", "write"], "full", false],
+  ] as const)("%s", (provider, modes, defaultModeId, can) => {
+    expect(canClassify(info(provider, [...modes], defaultModeId))).toBe(can);
+  });
+
+  it("does not rule a provider out while its modes are unknown", () => {
+    expect(canClassify({ ...info("omp", undefined), status: "loading" })).toBe(true);
   });
 });

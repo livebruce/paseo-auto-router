@@ -64,7 +64,7 @@ export const TierSchema = z.object({
   id: z.string().min(1),
   name: z.string().trim().min(1, "Name the tier").max(30, "Use 30 characters or fewer"),
   /** Whole words or phrases, matched case-insensitively. */
-  keywords: z.array(z.string().trim().min(1)).max(40).default([]),
+  keywords: z.array(z.string().trim().min(1)).max(40, "Use 40 keywords or fewer").default([]),
   /** Optional case-insensitive regular expression, checked after the keywords. */
   pattern: z.string().default("").refine((value) => value === "" || isValidPattern(value), "Enter a valid regular expression"),
   entries: z.array(EntrySchema).max(MAX_ENTRIES, `A tier holds at most ${MAX_ENTRIES} models`).default([]),
@@ -171,6 +171,44 @@ export const RoutingValuesSchema = z
       context.addIssue({ code: "custom", path: ["classifier", "provider"], message: "Choose the classifier's provider" });
     }
   });
+
+const FIELD_NAMES: Readonly<Record<string, string>> = {
+  name: "Name", keywords: "Keywords", pattern: "Regular expression", description: "Description", entries: "Models",
+  handoffBudgetChars: "Handoff size", defaultTierId: "Default tier", classifier: "Classifier model",
+};
+
+export interface FieldProblem {
+  /** As in `tiers.1.name`. */
+  path: string;
+  /** The tier it is in, if any, and the field's name on the screen. */
+  tierId?: string;
+  field: string;
+  message: string;
+}
+
+/**
+ * What can be saved of settings with a wrong field in them: everything else, with each wrong field as
+ * it was `saved`. Null when that is not enough.
+ */
+export function savable(values: RoutingValues, saved: RoutingValues): { values: RoutingValues | null; problems: FieldProblem[] } {
+  const parsed = RoutingValuesSchema.safeParse(values);
+  if (parsed.success) return { values: parsed.data, problems: [] };
+  const problems = new Map<string, FieldProblem>();
+  const next = { ...values, tiers: values.tiers.map((tier) => ({ ...tier })) } as RoutingValues & Record<string, unknown>;
+  for (const { path, message } of parsed.error.issues) {
+    const [top, index, key] = path;
+    const tier = top === "tiers" && typeof index === "number" ? values.tiers[index] : undefined;
+    const field = String(tier && key !== undefined ? key : top);
+    const id = tier ? `tiers.${String(index)}.${field}` : field;
+    if (!problems.has(id)) problems.set(id, { path: id, ...(tier ? { tierId: tier.id } : {}), field: FIELD_NAMES[field] ?? field, message });
+    if (tier) {
+      const before = saved.tiers.find((item) => item.id === tier.id) as Record<string, unknown> | undefined;
+      if (before) (next.tiers[index as number] as Record<string, unknown>)[field] = before[field];
+    } else (next as Record<string, unknown>)[field] = (saved as Record<string, unknown>)[field];
+  }
+  const fixed = RoutingValuesSchema.safeParse(next);
+  return { values: fixed.success ? fixed.data : null, problems: [...problems.values()] };
+}
 
 export type Recovery = NonNullable<z.infer<typeof RoutingValuesSchema>["recovery"]>;
 

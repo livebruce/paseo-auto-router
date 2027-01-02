@@ -1,5 +1,7 @@
 import {
   describeEntry,
+  isSpent,
+  limitsOf,
   modelIdOf,
   providerLabel,
   providerProblem,
@@ -8,6 +10,7 @@ import {
   quotaStanding,
   quotaState,
   runsOutSoon,
+  sharingProviders,
   targetOf,
   thresholdOf,
   type PerHour,
@@ -266,7 +269,7 @@ function rank(values: RoutingValues, tier: Tier, entries: ReadonlyArray<{ entry:
       continue;
     }
     candidate.quota = quotaState(options.usage, entry, thresholdOf(entry, values.quotaThreshold), options);
-    if (options.spent?.includes(quotaOf(candidate.target, options.providers))) candidate.quota = { ...candidate.quota, level: "over", spent: true };
+    if (isSpent(options.spent, entry.provider, modelIn(candidate.target, options.providers), options.usage)) candidate.quota = { ...candidate.quota, level: "over", spent: true };
     (candidate.quota.level === "over" ? over : fine).push(candidate);
   }
   if (fine.length > 0) {
@@ -303,11 +306,12 @@ function troubledLast(candidates: Candidate[], { troubled = [], providers }: Pla
 /** How far back chats count towards a quota's turn. */
 export const TURNS_FOR_MS = 7 * 24 * 60 * 60_000;
 
-/** The quota a target draws on. A bare provider uses its default model's. */
-export function quotaOf(target: string, providers?: ProviderMap | null): string {
-  const provider = providerOf(target);
-  return quotaKey(provider, modelIdOf(target) || modelOf(providers?.get(provider), "")?.id || "");
-}
+/** The model a target runs. A bare provider runs its default one. */
+export const modelIn = (target: string, providers?: ProviderMap | null): string =>
+  modelIdOf(target) || modelOf(providers?.get(providerOf(target)), "")?.id || "";
+
+/** The quota a target draws on. */
+export const quotaOf = (target: string, providers?: ProviderMap | null): string => quotaKey(providerOf(target), modelIn(target, providers));
 
 /**
  * In a tier that balances quotas, the one with the most left per day until its reset comes first. A
@@ -331,14 +335,23 @@ function byBalance(fine: Candidate[], entries: ReadonlyArray<{ entry: Entry; tie
 
 function balance(run: Candidate[], { providers, usage, sentSince = () => 0, perHour = () => undefined, stayOn, now = Date.now() }: PlanOptions): Candidate[] {
   const quotas = new Map<string, Candidate[]>();
+  /** Providers on one account share its quota, and so the chats it had. */
+  const keysOf = ({ provider, target }: Candidate) => {
+    const model = modelIn(target, providers);
+    return sharingProviders(usage, provider, model).map((id) => quotaKey(id, model));
+  };
   for (const candidate of run) {
-    const key = quotaOf(candidate.target, providers);
+    // A model with a limit of its own can have less room than the others on its quota.
+    const model = modelIn(candidate.target, providers);
+    const key = [...keysOf(candidate), limitsOf(usage, candidate.provider, model)].join("|");
     quotas.set(key, [...(quotas.get(key) ?? []), candidate]);
   }
-  const judged = [...quotas].map(([key, candidates]) => {
+  const judged = [...quotas.values()].map((candidates) => {
     const { provider, target } = candidates[0]!;
-    const model = modelIdOf(target) || modelOf(providers?.get(provider), "")?.id || "";
-    return { candidates, chats: sentSince(key, now - TURNS_FOR_MS), standing: quotaStanding(usage, { provider, model }, { now, sentSince: (at) => sentSince(key, at) }), soon: runsOutSoon(usage, { provider, model }, perHour, now) };
+    const model = modelIn(target, providers);
+    const keys = keysOf(candidates[0]!);
+    const sent = (at: number) => keys.reduce((sum, key) => sum + sentSince(key, at), 0);
+    return { candidates, chats: sent(now - TURNS_FOR_MS), standing: quotaStanding(usage, { provider, model }, { now, sentSince: sent }), soon: runsOutSoon(usage, { provider, model }, perHour, now) };
   });
   const share = judged.reduce((sum, { chats }) => sum + chats, 0) / judged.length;
   const known = judged.filter(({ standing }) => standing).sort((a, b) => b.standing!.perDay - a.standing!.perDay);
@@ -540,7 +553,7 @@ export function isUnconfigured(values: RoutingValues): boolean {
 
 export const FIRST_RUN_REASON = "Auto has no models yet, so it used the first available provider";
 /** Added to the reason when the tiers' models are Auto's suggestions. */
-export const SUGGESTED_REASON = "suggested models, as none are set up";
+export const SUGGESTED_REASON = "a suggested model, as this tier has none set up";
 
 /**
  * Candidates for a host where Auto has no models: every enabled provider that is not known to be

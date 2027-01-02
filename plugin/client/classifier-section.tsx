@@ -1,12 +1,16 @@
 import { SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { modelChoices, providerChoices, providerProblem, type ProviderMap } from "../shared/catalog";
 import { type RoutingValues } from "../shared/settings";
+import { canClassify } from "../shared/controls";
 import { modelForLevel } from "../shared/suggest";
 import { type SharedProps } from "./parts";
 
+/** The providers whose models can classify, which takes a Plan mode. */
+const classifiers = (providers: ProviderMap | null) => (providers ? providerChoices(providers).filter(canClassify) : []);
+
 /** The first model that looks fast. */
 function fastModel(providers: ProviderMap | null): { provider: string; model: string } | null {
-  const choices = providers ? providerChoices(providers) : [];
+  const choices = classifiers(providers);
   for (const provider of choices) {
     const model = modelForLevel(provider, 1);
     if (model) return { provider: provider.provider, model };
@@ -18,7 +22,7 @@ function fastModel(providers: ProviderMap | null): { provider: string; model: st
 /** The classifier as one choice: none, or a provider's model. */
 export function ClassifierSelect({ values, providers, errors, change }: Pick<SharedProps, "values" | "providers" | "errors" | "change">) {
   const { classifier } = values;
-  const choices = providers ? providerChoices(providers) : [];
+  const choices = classifiers(providers);
   const options = choices.flatMap((choice) => {
     const name = choice.label ?? choice.provider;
     return [
@@ -34,7 +38,8 @@ export function ClassifierSelect({ values, providers, errors, change }: Pick<Sha
   }
   const value = classifier.mode !== "model" ? "" : classifier.model ? `${classifier.provider}/${classifier.model}` : classifier.provider;
   if (value && !options.some((option) => option.value === value)) {
-    const problem = providerProblem(providers, classifier.provider);
+    const chosen = providers?.get(classifier.provider);
+    const problem = providerProblem(providers, classifier.provider) ?? (chosen && !canClassify(chosen) ? "has no Plan mode, so it cannot classify" : null);
     options.push({ label: `${value} (${problem ?? "not in your list"})`, value });
   }
   return (

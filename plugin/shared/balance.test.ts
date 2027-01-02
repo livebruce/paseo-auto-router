@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { providerMap, quotaKey, quotaLabel, quotaStanding, usageMap, type UsageInfo } from "./catalog";
+import { providerMap, quotaKey, quotaLabel, quotaStanding, quotaState, usageMap, type UsageInfo } from "./catalog";
 import { makerOf } from "./makers";
 import { planBuildElsewhere, planReroute, planReview, planTier, type PlanOptions } from "./routing";
 import { RoutingValuesSchema } from "./settings";
@@ -140,6 +140,40 @@ describe("balancing quotas", () => {
     expect([quotaKey("antigravity", "gpt-6"), quotaKey("antigravity", "odd"), quotaKey("claude", "x")]).toEqual(["antigravity:3p", "antigravity", "claude"]);
     expect(quotaLabel(providers, "antigravity:3p")).toBe("Antigravity · Claude and GPT");
     expect(quotaLabel(providers, "claude")).toBe("claude");
+  });
+});
+
+describe("limits of one model or feature", () => {
+  const usage = usageMap([
+    { providerId: "claude", fetchedAt: read, windows: [five("five_hour", "Session", 5), week("weekly", "Weekly", 20, inDays(5)), week("weekly_model_fable", "Weekly · Fable", 100, inDays(5)), week("weekly_surface_cowork", "Weekly · Cowork", 100, inDays(5))] },
+    { providerId: "codex", fetchedAt: read, windows: [
+      five("five_hour", "5-hour", 100, inDays(0.1)), week("weekly", "Weekly", 40, inDays(5)),
+      five("spark_5h", "GPT-5.3-Codex-Spark · 5-hour", 3, inDays(0.1)), week("spark_weekly", "GPT-5.3-Codex-Spark · Weekly", 8, inDays(5)),
+      week("review_weekly", "Code review · Weekly", 100, inDays(5)),
+    ] },
+    { providerId: "copilot", fetchedAt: read, windows: [{ id: "premium_interactions", label: "Premium requests", usedPct: 10 }, { id: "completions", label: "Inline completions", usedPct: 100 }] },
+  ], null, NOW);
+  const state = (provider: string, model: string) => quotaState(usage, { provider, model }, 90, { now: NOW });
+
+  it("limits only the models it is for", () => {
+    expect(state("claude", "claude-haiku-5-5")).toMatchObject({ level: "ok", summary: "Session 5% · Weekly 20%" });
+    expect(state("claude", "claude-fable-5-2")).toMatchObject({ level: "over", summary: "Session 5% · Weekly 20% · Weekly · Fable 100%" });
+    expect(state("copilot", "claude-sonnet-5")).toMatchObject({ level: "ok", summary: "Premium requests 10%" });
+  });
+
+  it("keeps a model with a quota of its own apart from the plan's", () => {
+    expect(state("codex", "gpt-5.3-codex-spark")).toMatchObject({ level: "ok", summary: "GPT-5.3-Codex-Spark · 5-hour 3% · GPT-5.3-Codex-Spark · Weekly 8%" });
+    expect(state("codex", "gpt-6-sol")).toMatchObject({ level: "over", summary: "5-hour 100% · Weekly 40%" });
+  });
+
+  it("balances by the same windows", () => {
+    expect(quotaStanding(usage, { provider: "claude", model: "claude-haiku-5-5" }, { now: NOW })).toMatchObject({ summary: "Weekly 20% used, resets in 5 days", perDay: 16 });
+    expect(quotaStanding(usage, { provider: "claude", model: "claude-fable-5-2" }, { now: NOW })?.perDay).toBe(0);
+  });
+
+  it("counts every window of a plan that names other models only", () => {
+    const minimax = usageMap([{ providerId: "minimax", fetchedAt: read, windows: [week("weekly_x", "Speech-02 · Weekly", 95)] }], null, NOW);
+    expect(quotaState(minimax, { provider: "minimax", model: "other" }, 90, { now: NOW }).level).toBe("over");
   });
 });
 

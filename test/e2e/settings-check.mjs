@@ -99,7 +99,9 @@ async function turn(id, text, { fresh = false } = {}) {
       throw Object.assign(new Error(`turn failed: ${(await client.fetchAgent({ agentId: id })).agent.lastError || said || agent.Status}`), { fatal: true });
     }
     if (status !== "idle") return false;
-    const reply = items.slice(start + 1).filter((item) => item.type === "assistant_message").map((item) => item.text).join("");
+    // Read again now that the chat is idle: the first read can hold the start of a reply that was still coming.
+    const all = await timeline(id);
+    const reply = all.slice(all.findLastIndex((item) => item.type === "user_message" && item.text.trim() === text.trim()) + 1).filter((item) => item.type === "assistant_message").map((item) => item.text).join("");
     return reply.length > 0 ? reply : false;
   }, text.slice(0, 50));
 }

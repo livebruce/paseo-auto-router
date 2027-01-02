@@ -12,6 +12,16 @@ export interface ModelInfo {
   thinkingOptions?: ReadonlyArray<{ id: string; label?: string; isDefault?: boolean }>;
 }
 
+export interface ModeInfo {
+  id: string;
+  label?: string;
+  /** How much the mode allows: "planning", "safe", "moderate" or "dangerous". Older hosts give only the colour, which says the same. */
+  permissionTier?: string;
+  colorTier?: string;
+  /** The mode never asks for an approval. */
+  isUnattended?: boolean;
+}
+
 export interface ProviderInfo {
   provider: string;
   label?: string;
@@ -22,7 +32,7 @@ export interface ProviderInfo {
   /** Models ticked in Settings → Providers. Empty or missing means the user has not chosen. */
   shownModels?: readonly string[];
   /** Permission modes, which decide how Auto's own modes translate. */
-  modes?: ReadonlyArray<{ id: string; label?: string }>;
+  modes?: readonly ModeInfo[];
   defaultModeId?: string | null;
 }
 
@@ -37,8 +47,14 @@ export interface UsageWindowInfo {
 }
 
 export interface UsageInfo {
-  /** The usage source ID. Auto matches it to the provider with the same ID. */
+  /** The provider this usage limits. Hosts before 0.23 name the usage source, which has its provider's ID. */
   providerId: string;
+  /** The usage source, when it is not named like the provider: a second Claude login, or a Claude plan that OpenCode uses. */
+  sourceId?: string;
+  /** Names the account, which several providers can run on. */
+  account?: string;
+  /** Readings of the other accounts that this provider's models run on, by source. */
+  others?: readonly UsageInfo[];
   status?: string;
   fetchedAt?: string | null;
   windows: readonly UsageWindowInfo[];
@@ -82,21 +98,38 @@ export interface UsageReport {
   lastSuccessful?: { fetchedAt: string; report: { windows: readonly UsageWindowInfo[] } };
 }
 
-/** Each source's usage with the time of its reading. A source with several accounts counts by the one its provider runs on. */
-export function usageFromReports(reports: readonly UsageReport[], now = Date.now()): UsageInfo[] {
-  const chosen = new Map<string, UsageReport>();
-  const isOwn = ({ sourceId, providerInstances }: UsageReport) => providerInstances?.some(({ id }) => id === sourceId) ?? false;
+/** The providers that run on a report's account. A host that names none leaves only the source's own ID. */
+const providersOf = ({ sourceId, providerInstances }: UsageReport): readonly string[] =>
+  providerInstances?.length ? providerInstances.map(({ id }) => id) : [sourceId];
+
+/**
+ * The report that counts for each provider and source. Among several accounts of one source, one that
+ * names the provider goes before one that only has its ID.
+ */
+function chosenReports(reports: readonly UsageReport[]): Array<{ provider: string; report: UsageReport }> {
+  const chosen = new Map<string, { provider: string; report: UsageReport }>();
+  const names = ({ providerInstances }: UsageReport, provider: string) => providerInstances?.some(({ id }) => id === provider) ?? false;
   for (const report of reports) {
-    if (report.report.status === "not_fetched") continue;
-    const known = chosen.get(report.sourceId);
-    if (!known || (isOwn(report) && !isOwn(known))) chosen.set(report.sourceId, report);
+    for (const provider of providersOf(report)) {
+      const key = `${provider}|${report.sourceId}`;
+      const known = chosen.get(key);
+      if (!known || (names(report, provider) && !names(known.report, provider))) chosen.set(key, { provider, report });
+    }
   }
-  return [...chosen.values()].map(({ sourceId: providerId, report, fetchedAt, successfulAt, lastSuccessful, refresh }) => ({
-    ...(report.status === "error" && lastSuccessful && now - Date.parse(lastSuccessful.fetchedAt) <= KEEP_USAGE_MS
-      ? { providerId, status: "available", windows: lastSuccessful.report.windows, fetchedAt: lastSuccessful.fetchedAt }
-      : { providerId, status: report.status, windows: report.windows ?? [], fetchedAt: successfulAt ?? fetchedAt }),
-    ...(refresh === "manual" ? { manual: true } : {}),
-  }));
+  return [...chosen.values()];
+}
+
+/** Each provider's usage with the time of its reading, once for each source that it runs on. */
+export function usageFromReports(reports: readonly UsageReport[], now = Date.now()): UsageInfo[] {
+  return chosenReports(reports.filter(({ report }) => report.status !== "not_fetched"))
+    .map(({ provider: providerId, report: { id, sourceId, report, fetchedAt, successfulAt, lastSuccessful, refresh } }) => ({
+      ...(report.status === "error" && lastSuccessful && now - Date.parse(lastSuccessful.fetchedAt) <= KEEP_USAGE_MS
+        ? { providerId, status: "available", windows: lastSuccessful.report.windows, fetchedAt: lastSuccessful.fetchedAt }
+        : { providerId, status: report.status, windows: report.windows ?? [], fetchedAt: successfulAt ?? fetchedAt }),
+      ...(sourceId !== providerId ? { sourceId } : {}),
+      ...(id ? { account: id } : {}),
+      ...(refresh === "manual" ? { manual: true } : {}),
+    }));
 }
 
 interface UsageHost {
@@ -114,15 +147,10 @@ export async function hostUsage(
   const listed = (await usage.list()).reports as UsageReport[];
   if (!options?.refreshManual) return usageFromReports(listed, options?.now);
   const now = options.now ?? Date.now();
-  const isOwn = ({ sourceId, providerInstances }: UsageReport) => providerInstances?.some(({ id }) => id === sourceId) ?? false;
-  const preferred = new Map<string, UsageReport>();
-  for (const report of listed) {
-    const known = preferred.get(report.sourceId);
-    if (!known || (isOwn(report) && !isOwn(known))) preferred.set(report.sourceId, report);
-  }
   const reportIds: string[] = [];
-  for (const entry of preferred.values()) {
-    if (options.refreshManual !== true && !options.refreshManual.has(entry.sourceId)) continue;
+  for (const { provider, report: entry } of chosenReports(listed)) {
+    if (options.refreshManual !== true && !options.refreshManual.has(provider)) continue;
+    if (entry.id && reportIds.includes(entry.id)) continue;
     if (entry.refresh !== "manual" || typeof entry.id !== "string" || entry.id.length === 0 || entry.defaultEnabled === false) continue;
     const readAt = entry.report.status === "available" ? Date.parse(entry.successfulAt ?? entry.fetchedAt) : NaN;
     if (Number.isFinite(readAt) && now - readAt <= STALE_MS) continue;
@@ -139,20 +167,67 @@ export async function hostUsage(
 /** When a reading was taken, or when Auto got it if the host does not say. NaN when neither is known. */
 export const usageReadAt = ({ fetchedAt, seenAt }: UsageInfo): number => (fetchedAt ? Date.parse(fetchedAt) : NaN) || (seenAt ?? NaN);
 
+const sourceOf = ({ providerId, sourceId }: UsageInfo) => sourceId ?? providerId;
+
 /**
- * Usage is reported per usage source; a source whose ID names a provider covers that provider. One
- * that could not be read, such as when the provider limits requests, keeps its reading in `previous`,
- * dated: usage only grows until a limit resets, so an old reading still says more than none.
+ * Usage by provider. An account that could not be read, such as when its source limits requests, keeps
+ * its reading in `previous`, dated: usage only grows until a limit resets, so an old reading still says
+ * more than none. A provider that runs on several sources has the one named like it first.
  */
 export function usageMap(providers: readonly UsageInfo[], previous?: UsageMap | null, now = Date.now()): UsageMap {
   const readAt = (report: UsageInfo) => usageReadAt(report) || now;
-  const map = new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [entry.providerId, { ...entry, seenAt: now }]));
-  for (const { providerId, status } of providers) {
-    const last = previous?.get(providerId);
-    if (status !== "error" || map.has(providerId) || last?.seenAt === undefined || now - readAt(last) > KEEP_USAGE_MS) continue;
-    map.set(providerId, { ...last, seenAt: last.seenAt, fetchedAt: last.fetchedAt ?? new Date(last.seenAt).toISOString() });
+  const keyOf = (report: UsageInfo) => `${report.providerId}|${sourceOf(report)}`;
+  const kept = new Map(providers.filter((entry) => entry.status !== "error").map((entry) => [keyOf(entry), { ...entry, seenAt: now }]));
+  for (const entry of providers) {
+    const before = previous?.get(entry.providerId);
+    const last = [...(before ? [before] : []), ...(before?.others ?? [])].find((report) => sourceOf(report) === sourceOf(entry));
+    if (entry.status !== "error" || kept.has(keyOf(entry)) || last?.seenAt === undefined || now - readAt(last) > KEEP_USAGE_MS) continue;
+    const { others: _others, ...own } = last;
+    kept.set(keyOf(entry), { ...own, seenAt: last.seenAt, fetchedAt: last.fetchedAt ?? new Date(last.seenAt).toISOString() });
+  }
+  const map = new Map<string, UsageInfo>();
+  for (const report of kept.values()) {
+    const known = map.get(report.providerId);
+    if (!known) map.set(report.providerId, report);
+    else {
+      const { others = [], ...first } = known;
+      const [main, ...rest] = !report.sourceId ? [report, first, ...others] : [first, ...others, report];
+      map.set(report.providerId, { ...main!, others: rest });
+    }
   }
   return map;
+}
+
+/** How OpenCode, Pi and the like name the makers whose plans a usage source reads, at the start of a model's ID. */
+const VENDORS: Readonly<Record<string, readonly string[]>> = {
+  claude: ["anthropic"],
+  codex: ["openai"],
+  copilot: ["github-copilot", "copilot"],
+  grok: ["xai", "grok"],
+  kimi: ["kimi", "moonshot"],
+  zai: ["zai", "z-ai"],
+};
+
+/** Whether a model of a provider that offers several makers' models draws on this source. A plain model ID, as Claude's and Codex's are, always does. */
+function drawsOn(report: UsageInfo, model: string): boolean {
+  const { sourceId } = report;
+  if (!sourceId || !model.includes("/")) return true;
+  const vendor = model.split("/", 1)[0]!.toLowerCase();
+  return (VENDORS[sourceId] ?? [sourceId]).some((name) => vendor.startsWith(name));
+}
+
+/** The reading that limits a model: its provider's, or the one of the account that serves this model there. */
+function reportFor(usage: UsageMap | null | undefined, provider: string, model: string): UsageInfo | undefined {
+  const main = usage?.get(provider);
+  return main && [main, ...(main.others ?? [])].find((report) => drawsOn(report, model));
+}
+
+/** The providers whose models draw on the same account as this one, itself included, in a fixed order. */
+export function sharingProviders(usage: UsageMap | null | undefined, provider: string, model: string): string[] {
+  const account = reportFor(usage, provider, model)?.account;
+  if (!account) return [provider];
+  const sharing = [...usage!.values()].filter((main) => [main, ...(main.others ?? [])].some((report) => report.account === account)).map(({ providerId }) => providerId);
+  return [...new Set([provider, ...sharing])].sort();
 }
 
 export function providerLabel(providers: ProviderMap | null | undefined, id: string): string {
@@ -195,6 +270,10 @@ export function modelOf(provider: ProviderInfo | undefined, modelId: string): Mo
   const selectable = models.filter((model) => model.isSelectable !== false);
   return selectable.find((model) => model.isDefault) ?? selectable[0];
 }
+
+/** The thinking a model uses when none is asked for. */
+export const defaultThinkingOf = (model: ModelInfo | undefined): string | undefined =>
+  model?.defaultThinkingOptionId ?? model?.thinkingOptions?.find((option) => option.isDefault)?.id;
 
 export function thinkingChoices(provider: ProviderInfo | undefined, modelId: string) {
   return modelOf(provider, modelId)?.thinkingOptions ?? [];
@@ -270,21 +349,75 @@ export function antigravityQuotaPool(model: string): keyof typeof ANTIGRAVITY_WI
   if (/^(claude|gpt)-/.test(model)) return "3p";
 }
 
-function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, model: string) {
-  // Older reports may expose only provider-wide usage.
-  if (provider !== "antigravity" || !windows.some(({ id }) =>
-    Object.values(ANTIGRAVITY_WINDOWS).some((ids) => ids.includes(id))
-  )) return windows;
+/** Limits on a part of a plan that no chat uses. */
+const OTHER_FEATURES = /\bcode review\b|\binline completions?\b/i;
+/** A label's part that names a length of time rather than what is limited. */
+const PERIOD = /^(?:session|weekly|monthly|daily|hourly|interval|\d+[- ]?(?:h|d|hours?|days?|weeks?|months?)|(?:primary|secondary) limit)$/i;
 
-  const pool = antigravityQuotaPool(model);
-  return pool ? windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id)) : [];
+const wordsOf = (name: string) => name.toLowerCase().match(/[a-z]+|\d+/g) ?? [];
+
+/** Whether a limit's name, such as "Fable" or "GPT-5.3-Codex-Spark", is about this model. */
+export function namesModel(name: string, model: string): boolean {
+  const words = new Set(wordsOf(model));
+  const wanted = wordsOf(name);
+  return wanted.length > 0 && wanted.every((word) => words.has(word));
 }
 
-/** The usage windows that limit a quota, named as `quotaKey` does. */
-export function windowsOfQuota(quota: string, { windows }: Pick<UsageInfo, "windows">): readonly UsageWindowInfo[] {
-  const [provider = quota, pool] = quota.split(":");
+/**
+ * What a window limits, when that is not the whole plan. "GPT-5.3-Codex-Spark · Weekly" is a limit of
+ * that model's own, which then has no part in the plan's. "Weekly · Fable" comes on top of the plan's.
+ */
+function scopeOf({ id, label }: UsageWindowInfo): { name: string; separate: boolean } | null {
+  if (OTHER_FEATURES.test(label)) return { name: "", separate: false };
+  const parts = label.split(" · ").map((part) => part.trim());
+  const named = parts.filter((part) => part && !PERIOD.test(part));
+  if (parts.length < 2 || !named.length || named.length === parts.length) return null;
+  const name = named.join(" ");
+  // Claude limits what it calls surfaces as well. A chat runs in Claude Code.
+  if (/^weekly_surface_/.test(id)) return /\bcode\b/i.test(name) ? null : { name: "", separate: false };
+  return { name, separate: !PERIOD.test(parts[0]!) };
+}
+
+function quotaWindows(windows: readonly UsageWindowInfo[], provider: string, model: string) {
+  // Older reports may expose only provider-wide usage.
+  if (provider === "antigravity" && windows.some(({ id }) => Object.values(ANTIGRAVITY_WINDOWS).some((ids) => ids.includes(id)))) {
+    const pool = antigravityQuotaPool(model);
+    return pool ? windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id)) : [];
+  }
+  const scoped = windows.map((window) => ({ window, scope: scopeOf(window) }));
+  const mine = scoped.filter(({ scope }) => scope?.name && namesModel(scope.name, model));
+  const own = mine.filter(({ scope }) => scope!.separate);
+  const applies = own.length ? own : scoped.filter((item) => !item.scope || mine.includes(item));
+  // A plan with a limit for each model, none of which has this model's name, says at least how full the plan is.
+  const shown = applies.length ? applies : scoped.filter(({ scope }) => scope?.name);
+  return shown.map(({ window }) => window);
+}
+
+/**
+ * The usage windows that limit a quota, named as `quotaKey` does. A `#` adds the one model that a
+ * refusal was about.
+ */
+export function windowsOfQuota(quota: string, usage: UsageMap): { report: UsageInfo; windows: readonly UsageWindowInfo[] } | null {
+  const [key = quota, limit = ""] = quota.split("#");
+  const [provider = key, pool] = key.split(":");
   // Any model of a pool stands for it.
-  return quotaWindows(windows, provider, pool === "3p" ? "claude-" : pool ? "gemini-" : "");
+  const model = pool === "3p" ? "claude-" : pool ? "gemini-" : limit;
+  const report = reportFor(usage, provider, model);
+  return report ? { report, windows: quotaWindows(report.windows, provider, model) } : null;
+}
+
+/** Names the usage windows that limit a model, so that two models under the same limits can be told. */
+export const limitsOf = (usage: UsageMap | null | undefined, provider: string, model: string): string =>
+  quotaWindows(reportFor(usage, provider, model)?.windows ?? [], provider, model).map(({ id }) => id).join(",");
+
+/** Whether one of the refused quotas is this model's: its provider's, its pool's, its own limit, or one of a provider on the same account. */
+export function isSpent(spent: readonly string[] | undefined, provider: string, model: string, usage?: UsageMap | null): boolean {
+  if (!spent?.length) return false;
+  const keys = sharingProviders(usage, provider, model).map((id) => quotaKey(id, model));
+  return spent.some((quota) => {
+    const [key = quota, limit] = quota.split("#");
+    return keys.includes(key) && (limit === undefined || namesModel(limit, model));
+  });
 }
 
 /** A reset that a refusal names and one in a reading are the same when they are this close. */
@@ -301,7 +434,7 @@ export function refusedPool(
   { resetsInMs, now = Date.now() }: { resetsInMs?: number; now?: number } = {},
 ): keyof typeof ANTIGRAVITY_WINDOWS | undefined {
   const pool = antigravityQuotaPool(model);
-  const report = usage?.get("antigravity");
+  const report = reportFor(usage, "antigravity", model);
   if (!pool || !report) return undefined;
   const own = report.windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool].includes(id));
   const others = report.windows.filter(({ id }) => ANTIGRAVITY_WINDOWS[pool === "3p" ? "gemini" : "3p"].includes(id));
@@ -357,9 +490,9 @@ const isShort = (window: UsageWindowInfo): window is KnownWindow => typeof windo
 
 /** A provider's short usage windows, each with the quota it limits. */
 export function shortWindows(provider: string, { windows }: Pick<UsageInfo, "windows">): Array<{ quota: string; window: KnownWindow }> {
+  if (provider !== "antigravity") return windows.filter(isShort).map((window) => ({ quota: provider, window }));
   // Any model of a pool stands for it.
-  const models = provider === "antigravity" ? ["gemini-", "claude-"] : [""];
-  return models.flatMap((model) => quotaWindows(windows, provider, model).filter(isShort).map((window) => ({ quota: quotaKey(provider, model), window })));
+  return ["gemini-", "claude-"].flatMap((model) => quotaWindows(windows, provider, model).filter(isShort).map((window) => ({ quota: quotaKey(provider, model), window })));
 }
 
 /** Percent of a quota's window used per hour while it is in use, when known. */
@@ -375,7 +508,7 @@ export function runsOutSoon(
   now = Date.now(),
 ): { label: string; minutes: number } | null {
   const quota = quotaKey(provider, model);
-  for (const window of quotaWindows(usage?.get(provider)?.windows ?? [], provider, model).filter(isShort)) {
+  for (const window of quotaWindows(reportFor(usage, provider, model)?.windows ?? [], provider, model).filter(isShort)) {
     const resets = window.resetsAt ? (Date.parse(window.resetsAt) - now) / 3_600_000 : Infinity;
     const pace = perHour(quota, window.id);
     if (!pace || resets <= 0) continue;
@@ -402,7 +535,7 @@ export function quotaStanding(
   { provider, model }: Pick<Entry, "provider" | "model">,
   { now = Date.now(), sentSince = () => 0 }: { now?: number; sentSince?: (at: number) => number } = {},
 ): QuotaStanding | null {
-  const report = usage?.get(provider);
+  const report = reportFor(usage, provider, model);
   const windows = quotaWindows(report?.windows ?? [], provider, model).filter(
     (window): window is UsageWindowInfo & { usedPct: number } => typeof window.usedPct === "number",
   );
@@ -434,8 +567,8 @@ export function quotaState(
   threshold: number,
   { providers, now = Date.now() }: { providers?: ProviderMap | null; now?: number } = {},
 ): QuotaState {
-  const report = usage?.get(provider);
   const modelId = model || modelOf(providers?.get(provider), "")?.id || "";
+  const report = reportFor(usage, provider, modelId);
   const windows = quotaWindows(report?.windows ?? [], provider, modelId).filter(
     (window): window is UsageWindowInfo & { usedPct: number } =>
       typeof window.usedPct === "number" && !(window.resetsAt && Date.parse(window.resetsAt) <= now),

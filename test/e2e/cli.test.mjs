@@ -1,4 +1,4 @@
-// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers|reload] [--serve-ui]
+// Usage: node test/e2e/cli.test.mjs /absolute/npm-prefix-with-@getpaseo/cli [--part=main|makers|reload|between] [--serve-ui]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { createScratch, ROUTING, ROUTING_V1 } from "./harness.mjs";
 const prefix = process.argv[2] && resolve(process.argv[2]);
 assert(prefix, "Pass an npm prefix that contains @getpaseo/cli");
 const serveUi = process.argv.includes("--serve-ui");
-const PARTS = ["main", "makers", "reload"];
+const PARTS = ["main", "makers", "reload", "between"];
 const part = process.argv.find((arg) => arg.startsWith("--part="))?.slice(7);
 assert(!part || PARTS.includes(part), `--part is one of ${PARTS.join(", ")}`);
 if (!part && !serveUi) {
@@ -147,6 +147,97 @@ async function reloads() {
   console.log("PASS: turns that a crash and a restart of Paseo cut off were said to be unfinished, logged as interrupted, and went on with the same model");
 }
 
+/** What happens between an Auto chat's own turns: work its model begins by itself, messages no model got, and what a reload finds open. */
+async function betweenTurns() {
+  const host = async () => hostClient();
+  const live = async (id) => (await (await host()).fetchAgent({ agentId: id })).agent;
+  const of = (id, provider, extra = {}) => ({ id, provider, model: "fixture", thinking: "", readsImages: true, enabled: true, quotaThreshold: null, ...extra });
+  const tier = (id, entries) => ({ id, name: id, keywords: [id], pattern: "", entries });
+  setRouting({
+    tiers: [
+      tier("rest", [of("a", "fixture-spare")]), tier("screenshot", [of("b", "fixture-builder", { readsImages: false })]),
+      tier("replaced", [of("c", "fixture-planner")]), tier("overload", [of("d", "fixture-builder"), of("e", "fixture-spare")]),
+      tier("reviewed", [of("f", "fixture-builder", { model: "gpt-fixture" }), of("g", "fixture-spare", { model: "gemini-fixture" })]),
+    ],
+    defaultTierId: "rest", recovery: "ask", askOnQuota: true, resumeOnQuota: false, onOutage: "ask", review: "ask",
+  }, 4);
+  writeFileSync(join(scratch.home, "fixture-no-steer"), "");
+  await scratch.restart();
+  const begin = (text, extra = []) => run(text, ["--no-wait", ...extra]).agentId;
+  const delegate = (chat) => eventually(() => delegatesOf(chat).map(idOf)[0], "the chat's model");
+  const said = async (id) => (await scratch.timeline(id)).filter((item) => item.type === "assistant_message").map((item) => item.text).filter((text) => !text.startsWith("[System Error]"));
+  const idle = (id) => eventually(async () => ["idle", "error"].includes((await live(id)).status), "the chat to be idle");
+  const outcomes = (chat) => logged(chat, "turn").map(({ outcome }) => outcome);
+
+  const wakes = begin("Run the tests in the background [wakes]");
+  const asks = begin("Run the tests in the background [wakes-asks]");
+  const waker = await delegate(wakes);
+  await eventually(async () => (await said(wakes)).length === 1 && (await live(waker)).status === "running" && (await live(wakes)).status === "running", "the chat to be busy while its model works by itself");
+  const question = await eventually(async () => (await live(asks)).pendingPermissions?.[0], "the question of a turn nobody asked for");
+  assert.equal(question.title, "Edit orders.ts?");
+  await (await host()).respondToPermission(asks, question.id, { behavior: "allow" });
+  for (const chat of [wakes, asks]) {
+    await eventually(() => outcomes(chat).length === 2, "both turns in the log");
+    await idle(chat);
+    assert.deepEqual(await said(chat), ["The tests run in the background.", "The background tests are done: 3 failures."]);
+    assert.deepEqual(outcomes(chat), ["completed", "completed"]);
+  }
+  console.log("PASS: work that a model began by itself was shown as a turn of the Auto chat, and its question could be answered there");
+
+  const replaced = begin("The replaced report [slow]");
+  const replacing = await delegate(replaced);
+  await eventually(async () => (await scratch.timeline(replacing)).some((item) => item.type === "user_message"), "the model to have the message");
+  await (await host()).sendAgentMessage(replaced, "Also add an index", { activeTurnBehavior: "steer" });
+  await eventually(async () => (await said(replaced)).some((text) => text.endsWith("]: Also add an index")), "the answer to the message that replaced the turn");
+  await idle(replaced);
+  assert.deepEqual(await said(replaced), await said(replacing));
+  assert.deepEqual(outcomes(replaced), ["completed"]);
+  console.log("PASS: a message that replaced its model's turn, where a provider takes none mid-turn, was answered in the Auto chat");
+
+  const unsent = begin("What is wrong in this screenshot?", ["--image", image]);
+  await eventually(async () => (await live(unsent)).lastError, "the message that no model could take");
+  assert.match((await live(unsent)).lastError, /can read images/);
+  send(unsent, "/reroute fixture-spare/fixture", ["--no-wait"]);
+  const reader = await eventually(async () => (await said(unsent))[0], "the answer after the move");
+  assert.match(reader, /^fixture-spare \S+ received 1 image\(s\).*What is wrong in this screenshot\?/);
+  assert.match(await notes(unsent), /It also gets your earlier messages, which no model had/);
+  console.log("PASS: /reroute sent on a message, with its image, that no model had got");
+
+  const card = begin("An overload [overload-after-send]");
+  const offer = await eventually(async () => (await live(card)).pendingPermissions?.[0], "the recovery card");
+  const reviewed = begin("The reviewed title");
+  const repeats = begin("Fix the parser [repeats]");
+  await eventually(() => outcomes(reviewed).length === 1, "the work to review");
+  await idle(reviewed);
+  writeFileSync(join(scratch.cwd, "changed.txt"), "x\n");
+  send(reviewed, "/cross-review [review-slow]", ["--no-wait"]);
+  await eventually(async () => /Asking .* to review/.test(await notes(reviewed)), "the review to start");
+  const repeating = await delegate(repeats);
+  await eventually(async () => (await said(repeats)).length === 1, "the first line");
+  assert.equal((await live(card)).pendingPermissions?.[0]?.id, offer.id, "the card is left as it is while other chats open");
+  json("plugin", "reload", "auto-router");
+  // Before Paseo 0.23, Auto gets to its chats only once some chat opens.
+  if (!modern) begin("Write a title");
+  writeFileSync(join(scratch.home, "fixture-go"), "");
+  await eventually(async () => /Auto was reloaded while/.test(await notes(repeats)), "the chat to follow again");
+  writeFileSync(join(scratch.home, "fixture-end"), "");
+  await eventually(() => outcomes(repeats).length === 1, "the turn in the log");
+  assert.deepEqual(await said(repeats), ["All tests pass.", "I changed the parser.", "All tests pass."]);
+  assert.deepEqual(await said(repeating), await said(repeats));
+  console.log("PASS: a line the model said twice, once before a reload and once after, was shown twice");
+
+  await eventually(async () => /Auto was reloaded, which ended the review/.test(await notes(reviewed)), "the note on the review");
+  assert.deepEqual(logged(reviewed, "review").map(({ outcome }) => outcome), ["failed"]);
+  const again = await eventually(async () => (await live(card)).pendingPermissions?.[0], "the card to be back");
+  assert.equal(again.title, offer.title);
+  const other = again.actions.find(({ label }) => label.startsWith("Continue on"));
+  await (await host()).respondToPermission(card, again.id, { behavior: "allow", selectedActionId: other.id });
+  await eventually(() => logged(card, "route").some(({ to }) => to === "fixture-spare/fixture"), "the move that the card offered");
+  await idle(card);
+  assert.equal((await said(card)).at(-1).split(" ")[0], "fixture-spare");
+  console.log("PASS: after a reload a recovery card was back and worked, and a review that it ended was said to be over");
+}
+
 /** Builders and reviewers by other makers, and balancing. Part of its own, on its own daemon. */
 async function makersAndBalance() {
   const live = async (id) => (await (await hostClient()).fetchAgent({ agentId: id })).agent;
@@ -262,7 +353,7 @@ async function scenarios() {
   setRouting({});
   const fresh = run("Write a summary");
   assert.equal(fresh.status, "completed");
-  assert.match(await notes(fresh.agentId), /Auto → Medium · fixture-(planner|builder).* · suggested models, as none are set up/);
+  assert.match(await notes(fresh.agentId), /Auto → Medium · fixture-(planner|builder).* · a suggested model, as this tier has none set up/);
   assert.match(await notes(fresh.agentId), /Choose where Auto sends chats in Settings → Plugins → Auto router/);
   assert.match(logs(fresh.agentId), /fixture-(planner|builder) [0-9a-f-]+ received/);
   console.log("PASS: with no routes, Auto used an available provider and pointed to its settings");
@@ -988,7 +1079,7 @@ try {
       process.once("SIGTERM", done);
     });
   } else {
-    await (part === "makers" ? makersAndBalance() : part === "reload" ? reloads() : scenarios());
+    await (part === "makers" ? makersAndBalance() : part === "reload" ? reloads() : part === "between" ? betweenTurns() : scenarios());
   }
 } catch (error) {
   console.error(error);

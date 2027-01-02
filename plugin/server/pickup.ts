@@ -43,32 +43,42 @@ export async function rowsSince(handle: AgentHandle, { turn, sentAt }: { turn: s
 /** Paseo writes its own line about a lost connection as if the model had said it. */
 const SYSTEM_ERROR = /^\s*\[System Error\] /;
 
+/**
+ * How much of the start of `model` the chat shows: the longest start that the chat's text ends with.
+ * The chat can hold an earlier model's text first. Undefined when the two do not line up.
+ */
+function shownLength(chat: readonly string[], model: readonly string[]): number | undefined {
+  const shown = chat.join("");
+  const all = model.join("");
+  for (let length = Math.min(shown.length, all.length); length > 0; length -= 1) {
+    if (!shown.endsWith(all.slice(0, length))) continue;
+    // A few letters can be the same by chance, so a whole row of either chat has to be.
+    return length >= chat.at(-1)!.length || length >= model[0]!.length ? length : undefined;
+  }
+  return shown ? undefined : 0;
+}
+
 /** The model's rows that the chat does not show yet. Of a text that it shows in part, only the rest. */
 export function missedRows(chat: readonly DelegateItem[], model: readonly DelegateItem[]): DelegateItem[] {
-  // The two chats can break the same text into rows differently, so it is compared as one.
-  const shown = { assistant_message: "", reasoning: "" };
+  const textsOf = (items: readonly DelegateItem[], type: "assistant_message" | "reasoning") =>
+    items.flatMap((item) => (item.type === type && item.text && !(type === "assistant_message" && SYSTEM_ERROR.test(item.text)) ? [item.text] : []));
   const tools = new Map<string, string>();
   const others = new Set<string>();
   for (const item of chat) {
-    if (item.type === "assistant_message" && SYSTEM_ERROR.test(item.text)) continue;
-    if (item.type === "assistant_message" || item.type === "reasoning") shown[item.type] += item.text;
-    else if (item.type === "tool_call") tools.set(item.callId, item.status);
-    else others.add(JSON.stringify(item));
+    if (item.type === "tool_call") tools.set(item.callId, item.status);
+    else if (item.type !== "assistant_message" && item.type !== "reasoning") others.add(JSON.stringify(item));
   }
-  const left = { ...shown };
+  // The two chats can break the same text into rows differently, so it is compared as one.
+  const shown = { assistant_message: textsOf(chat, "assistant_message"), reasoning: textsOf(chat, "reasoning") };
+  const left = { assistant_message: shownLength(shown.assistant_message, textsOf(model, "assistant_message")), reasoning: shownLength(shown.reasoning, textsOf(model, "reasoning")) };
   return model.flatMap((item): DelegateItem[] => {
     if (item.type === "tool_call") return tools.get(item.callId) === item.status ? [] : [item];
     if (item.type !== "assistant_message" && item.type !== "reasoning") return others.has(JSON.stringify(item)) ? [] : [item];
-    const rest = left[item.type];
-    if (rest.startsWith(item.text)) {
-      left[item.type] = rest.slice(item.text.length);
-      return [];
-    }
-    if (rest && item.text.startsWith(rest)) {
-      left[item.type] = "";
-      return [{ ...item, text: item.text.slice(rest.length) }];
-    }
-    return shown[item.type].includes(item.text) ? [] : [item];
+    const known = left[item.type];
+    if (known === undefined) return shown[item.type].join("").includes(item.text) ? [] : [item];
+    left[item.type] = Math.max(0, known - item.text.length);
+    const rest = item.text.slice(known);
+    return rest ? [{ ...item, text: rest }] : [];
   });
 }
 
@@ -77,12 +87,12 @@ const PARENT_LABEL = "paseo.parent-agent-id";
 
 /**
  * Reopens the Auto chats whose model works on, or finished, after this plugin was reloaded, so that
- * they follow it again. Chats that are open, archived or on another provider are left alone. Returns
+ * they follow it again, and the chats in `asking`, which Auto owes a question or a review. Chats that are open, archived or on another provider are left alone. Returns
  * false when some chat could not be reopened yet, as before Paseo knows the Auto provider.
  */
-export async function reopenChats(api: PaseoApi): Promise<boolean> {
+export async function reopenChats(api: PaseoApi, asking: readonly string[] = []): Promise<boolean> {
   const { entries } = await api.agents.list({ includeBackground: true, filter: { statuses: ["running", "idle"] }, page: { limit: 200 } });
-  const chats = new Map<string, boolean>();
+  const chats = new Map(asking.map((id) => [id, true]));
   for (const { agent } of entries) {
     const chat = agent.labels[PARENT_LABEL];
     if (!chat || agent.archivedAt) continue;

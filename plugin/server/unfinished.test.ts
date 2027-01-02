@@ -32,4 +32,18 @@ describe("chats whose turn is not over", () => {
     writeFileSync(path, "{");
     expect(new Unfinished(path).get("a")).toBeUndefined();
   });
+
+  it("are opened again for a question or review only when an earlier run of Auto left them", async () => {
+    const path = file();
+    const before = new Unfinished(path);
+    before.save("card", { asked: { kind: "quota" } });
+    before.save("review", { reviewing: true });
+    before.save("turn", { running: { turn: "1" } });
+    expect(before.asking(), "its own chats are open already").toEqual([]);
+    await before.flush();
+    const after = new Unfinished(path);
+    expect(after.asking()).toEqual(["card", "review"]);
+    after.save("card", { asked: { kind: "quota" } });
+    expect(after.asking(), "one that is open again needs no more").toEqual(["review"]);
+  });
 });

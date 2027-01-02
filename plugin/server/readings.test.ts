@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { quotaState, usageFromReports, usageMap, type UsageInfo, type UsageReport } from "../shared/catalog";
+import { planTier, type PlanOptions } from "../shared/routing";
+import { RoutingValuesSchema } from "../shared/settings";
 import { HostReadings } from "./readings";
 import type { PaseoApi } from "./types";
 
@@ -187,7 +189,53 @@ describe("dated reports (Paseo 0.23)", () => {
   it("goes by the account the provider itself runs on", () => {
     const work = report({ report: { status: "available", windows: windows(80) }, providerInstances: [{ id: "claude-work" }] });
     const own = report({ providerInstances: [{ id: "claude" }] });
-    for (const reports of [[work, own], [own, work]]) expect(usageFromReports(reports, NOW)[0]!.windows).toEqual(windows(20));
+    for (const reports of [[work, own], [own, work]]) {
+      const usage = usageMap(usageFromReports(reports, NOW), null, NOW);
+      expect(usage.get("claude")?.windows).toEqual(windows(20));
+      expect(usage.get("claude-work")?.windows).toEqual(windows(80));
+    }
+  });
+
+  const entry = (provider: string, model = "") => ({ id: `${provider}/${model}`, provider, model, thinking: "", readsImages: true, enabled: true, quotaThreshold: null });
+  const routeOf = (reports: UsageReport[], entries: ReturnType<typeof entry>[], more: Partial<PlanOptions> = {}, pick: "order" | "balance" = "balance") => {
+    const values = RoutingValuesSchema.parse({ tiers: [{ id: "t", name: "T", pick, entries }], defaultTierId: "t" });
+    return planTier(values, values.tiers[0]!, "test", { hasImages: false, usage: usageMap(usageFromReports(reports, NOW), null, NOW), now: NOW, ...more }).candidates;
+  };
+  const account = (id: string, usedPct: number, providers: string[], sourceId = "claude") =>
+    report({ id, sourceId, report: { status: "available", windows: windows(usedPct) }, providerInstances: providers.map((provider) => ({ id: provider })) });
+
+  it("routes by the usage of the account that each provider runs on", () => {
+    const entries = [entry("claude-work", "opus"), entry("claude", "opus")];
+    expect(routeOf([account("home", 20, ["claude"]), account("work", 99, ["claude-work"])], entries).map(({ provider }) => provider)).toEqual(["claude"]);
+  });
+
+  it("reads OpenCode Go, and a Claude plan that OpenCode uses, each for its own models only", () => {
+    const reports = [account("home", 99, ["claude", "opencode"]), account("go", 30, ["opencode"], "opencode-go")];
+    const usage = usageMap(usageFromReports(reports, NOW), null, NOW);
+    const state = (provider: string, model: string) => quotaState(usage, { provider, model }, 90).level;
+    expect(state("claude", "opus")).toBe("over");
+    expect(state("opencode", "anthropic/claude-opus-5-6")).toBe("over");
+    expect(state("opencode", "opencode-go/glm-5")).toBe("ok");
+    expect(state("opencode", "openai/gpt-6")).toBe("unknown");
+    // A failed reading of one account leaves the other's alone.
+    const later = usageMap(usageFromReports([{ ...reports[0]!, report: { status: "error" } }, reports[1]!], NOW), usage, NOW);
+    expect(quotaState(later, { provider: "opencode", model: "anthropic/claude-opus-5-6" }, 90).level).toBe("over");
+  });
+
+  it("treats two providers on one account as one quota", () => {
+    const reports = [account("shared", 20, ["claude", "claude-fast"]), account("other", 50, ["codex"], "codex")];
+    const entries = [entry("claude-fast", "opus"), entry("claude", "opus"), entry("codex", "gpt")];
+    expect(routeOf(reports, entries, { spent: ["claude"] }).map(({ provider }) => provider)).toEqual(["codex"]);
+    // Thirty chats on one of them have used the other's share too.
+    expect(routeOf(reports, entries, { sentSince: (quota) => (quota === "claude" ? 30 : 0) })[0]!.provider).toBe("codex");
+    expect(routeOf(reports, entries)[0]!.provider).toBe("claude-fast");
+  });
+
+  it("asks a manual source again for a provider that only runs on its account", async () => {
+    const work = report({ id: "antigravity:work", sourceId: "antigravity", refresh: "manual", providerInstances: [{ id: "antigravity-work" }], report: { status: "not_fetched" } });
+    const list = vi.fn(async (_options?: unknown) => ({ reports: [work] }));
+    await new HostReadings().usageFresh({ ...host([]).api, usage: { list } } as unknown as PaseoApi, new Set(["antigravity-work"]));
+    expect(list).toHaveBeenNthCalledWith(2, { reportIds: ["antigravity:work"], forceRefresh: true });
   });
 
   it("never forces manual sources during passive usageNow", async () => {

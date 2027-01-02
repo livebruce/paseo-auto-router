@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_TIERS } from "./settings";
-import { modelForLevel, suggestTiers } from "./suggest";
+import { DEFAULT_TIERS, RoutingValuesSchema } from "./settings";
+import { isSuggested, modelForLevel, suggestTiers, withSuggestions } from "./suggest";
 
 const provider = (id: string, models: string[], status = "ready") => ({ provider: id, status, models: models.map((model) => ({ id: model })) });
 const claude = provider("claude", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
@@ -24,5 +24,28 @@ describe("suggested models", () => {
       ["medium", ["claude-sonnet-5-5", ""]],
       ["simple", ["claude-haiku-5-5", "gemini-4-flash"]],
     ]);
+  });
+});
+
+describe("suggestions while tiers are being set up", () => {
+  const own = { id: "own", provider: "claude", model: "claude-opus-5-5" };
+  const values = (filled: string[], rest: Record<string, unknown> = {}) =>
+    RoutingValuesSchema.parse({ tiers: DEFAULT_TIERS.map((tier) => ({ ...tier, entries: filled.includes(tier.id) ? [own] : [] })), defaultTierId: "medium", ...rest });
+  const kinds = (result: ReturnType<typeof withSuggestions>) => result?.tiers.map((tier) => tier.entries.map(({ id }) => (isSuggested(id) ? "suggested" : id)));
+
+  it("fills every tier when none has a model", () => {
+    expect(kinds(withSuggestions(values([]), [claude, antigravity]))).toEqual([["suggested", "suggested"], ["suggested", "suggested"], ["suggested", "suggested"]]);
+  });
+
+  it("leaves the tier that was set up alone and still fills the others", () => {
+    expect(kinds(withSuggestions(values(["complex"]), [claude]))).toEqual([["own"], ["suggested"], ["suggested"]]);
+  });
+
+  it("stops once the default tier has a model, which then takes an empty tier's chats", () => {
+    expect(withSuggestions(values(["medium"]), [claude])).toBeNull();
+  });
+
+  it("suggests nothing without an available provider", () => {
+    expect(withSuggestions(values([]), [provider("claude", ["x"], "unavailable")])).toBeNull();
   });
 });

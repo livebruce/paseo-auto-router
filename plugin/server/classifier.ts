@@ -16,10 +16,11 @@
  */
 import { homedir } from "node:os";
 import type { ClassifyFailure } from "../shared/activity";
-import { modelOf, providerMap, providerProblem, quotaKey, quotaState, thresholdOf, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
+import { defaultThinkingOf, isSpent, modelOf, providerMap, providerProblem, quotaKey, quotaState, thresholdOf, type ProviderInfo, type ProviderMap, type UsageMap } from "../shared/catalog";
 import { lowestThinking, translateMode } from "../shared/controls";
 import { DEFAULT_DESCRIPTIONS, type RoutingValues, type Tier } from "../shared/settings";
 import { antigravityQuotaWarning, describeError, isQuotaExhaustion, providerModesOf } from "./convert";
+import { refusedQuota } from "./quota-failure";
 import { canDelete, removeHelper } from "./sdk";
 import { spentQuotas } from "./spent";
 import type { PaseoApi } from "./types";
@@ -296,12 +297,13 @@ export function classifierFor(values: RoutingValues, providers: ProviderMap | nu
   const idOf = (provider: string, model: string) => model || modelOf(providers?.get(provider), "")?.id || "";
   const quota = (provider: string, model: string) => quotaKey(provider, idOf(provider, model));
   const full = (provider: string, model: string, threshold = values.quotaThreshold) =>
-    spentQuotas.has(quota(provider, model)) || quotaState(usage, { provider, model: idOf(provider, model) }, threshold).level === "over";
+    isSpent(spentQuotas.recent(), provider, idOf(provider, model), usage) || quotaState(usage, { provider, model: idOf(provider, model) }, threshold).level === "over";
   const { provider, model } = values.classifier;
   if (!full(provider, model)) return values;
   // Tiers are listed hardest first.
   for (const entry of values.tiers.at(-1)?.entries ?? []) {
-    if (!entry.enabled || quota(entry.provider, entry.model) === quota(provider, model)) continue;
+    // Another model of the same quota can do only when the limit was the chosen model's own.
+    if (!entry.enabled || (quota(entry.provider, entry.model) === quota(provider, model) && idOf(entry.provider, entry.model) === idOf(provider, model))) continue;
     if (full(entry.provider, entry.model, thresholdOf(entry, values.quotaThreshold))) continue;
     const fallback = { ...values, classifier: { ...values.classifier, provider: entry.provider, model: entry.model } };
     if (typeof targetOf(fallback, providers) !== "string") return fallback;
@@ -336,7 +338,7 @@ function targetOf(values: RoutingValues, providers: ProviderMap | null): Target 
   const modelId = model || known?.id;
   if (!modelId) return `found no model for ${provider}`;
   const target = `${provider}/${modelId}`;
-  const thinking = lowestThinking((known?.thinkingOptions ?? []).map((option) => option.id));
+  const thinking = lowestThinking((known?.thinkingOptions ?? []).map((option) => option.id), defaultThinkingOf(known));
   // Plan mode keeps the helper from running tools if it tries.
   let plan: ReturnType<typeof translateMode>;
   try {
@@ -561,10 +563,10 @@ export async function classify(input: {
   const started = Date.now();
   const fallback = input.resume || input.escalate ? "the chat kept its model" : (input.fallback ?? "it used the default tier");
   let cold = false;
-  const fail = (why: string, failure?: ClassifyFailure): Verdict => {
+  const fail = (why: string, failure?: ClassifyFailure, error = why): Verdict => {
     if (failure === "quota") {
       const { provider, model } = values.classifier;
-      spentQuotas.add(quotaKey(provider, model || modelOf(providers?.get(provider), "")?.id || ""), why);
+      spentQuotas.add(refusedQuota(provider, model || modelOf(providers?.get(provider), "")?.id || "", error), error);
     }
     return { tier: null, reason: `classifier ${why}, so ${fallback}`, ms: Date.now() - started, answered: !failure, ...(failure ? { failure } : {}), cold };
   };
@@ -599,16 +601,16 @@ export async function classify(input: {
       return fail(`${target.target} took longer than ${seconds(timeoutMs)}${starting}`, "timeout");
     }
     if (input.purpose !== "try" && result.status === "idle") slow = { model: "", timeouts: 0, until: 0 };
-    if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`, isQuotaExhaustion(result.error ?? undefined) ? "quota" : "error");
+    if (result.status !== "idle") return fail(`${target.target} ${result.status === "error" ? `failed: ${result.error ?? "unknown error"}` : `stopped (${result.status})`}`, isQuotaExhaustion(result.error ?? undefined) ? "quota" : "error", result.error ?? undefined);
     const reply = result.lastMessage ?? "";
     const quota = values.classifier.provider === "antigravity" ? antigravityQuotaWarning(reply) : undefined;
-    if (quota) return fail(`${target.target} failed: ${quota.replace(/\.$/, "")}`, "quota");
+    if (quota) return fail(`${target.target} failed: ${quota.replace(/\.$/, "")}`, "quota", quota);
     // Only a reply without an answer can be a refusal: an answer may well be about a usage limit.
     const missed: ClassifyFailure = !reply.trim() ? "no-reply" : !reply.includes("{") && isQuotaExhaustion(reply) ? "quota" : "bad-reply";
     if (input.escalate) {
       const found = escalationVerdict(reply, input.escalate);
       const ms = Date.now() - started;
-      if (!found) return fail(`${target.target} gave no usable answer`, missed);
+      if (!found) return fail(`${target.target} gave no usable answer`, missed, reply);
       if (found === "stay") {
         return { tier: null, reason: `classified by ${target.target} in ${seconds(ms)}, no escalation`, ms, answered: true, cold };
       }
@@ -616,11 +618,11 @@ export async function classify(input: {
     }
     const tier = input.resume ? resumeTier(reply, tiers) : parseVerdict(reply, tiers);
     if (tier === "continue") return fail(`${target.target} did not identify a new task`);
-    if (!tier) return fail(input.resume ? `${target.target} did not identify a new task` : `${target.target} gave no tier name`, missed);
+    if (!tier) return fail(input.resume ? `${target.target} did not identify a new task` : `${target.target} gave no tier name`, missed, reply);
     const ms = Date.now() - started;
     return { tier, reason: `classified by ${target.target} in ${seconds(ms)}${starting}`, ms, answered: true, cold };
   } catch (error) {
     const message = describeError(error);
-    return fail(`${target.target} failed: ${message}`, isQuotaExhaustion(message) ? "quota" : "error");
+    return fail(`${target.target} failed: ${message}`, isQuotaExhaustion(message) ? "quota" : "error", message);
   }
 }
