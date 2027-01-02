@@ -45,6 +45,10 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const latest = useRef(values);
   /** What this screen last saved, so its own save is not mistaken for another client's. */
   const lastSaved = useRef(JSON.stringify(settings.values));
+  /** A change here is not known to be saved yet, so nothing that arrives may replace it. */
+  const unsaved = useRef(false);
+  /** The revision that the last save was made against. */
+  const savedAgainst = useRef(settings.revision);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const errors = useMemo(() => errorsOf(values), [values]);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted, fontSize: 13 }), [theme]);
@@ -54,19 +58,28 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
     if (!pending || settings.saving || timer.current) return;
     setPending(false);
     // A wrong field keeps its saved value and holds up no other change.
-    const next = savable(latest.current, settings.values).values;
-    if (!next) return;
+    const sent = latest.current;
+    const next = savable(sent, settings.values).values;
     const text = JSON.stringify(next);
-    if (text === JSON.stringify(settings.values) && !settings.saveError) return;
+    // Right after a save, `settings.values` can still be those before it. A change undone then must be saved too.
+    if (!next || (text === JSON.stringify(settings.values) && text === lastSaved.current && !settings.saveError)) {
+      unsaved.current = false;
+      return;
+    }
     lastSaved.current = text;
-    void settings.save(next, settings.revision);
+    savedAgainst.current = settings.revision;
+    void settings.save(next, settings.revision).then((saved) => {
+      if (saved && latest.current === sent) unsaved.current = false;
+    });
   }, [pending, settings, settings.saving, settings.revision]);
 
   useEffect(() => {
     if (!settings.saveError || settings.saving) return;
-    const again = setTimeout(() => setPending(true), SAVE_RETRY_MS);
+    // Refused only because newer settings were on their way here, which have come now.
+    const outdated = unsaved.current && settings.revision !== savedAgainst.current;
+    const again = setTimeout(() => setPending(true), outdated ? 0 : SAVE_RETRY_MS);
     return () => clearTimeout(again);
-  }, [settings.saveError, settings.saving, settings]);
+  }, [settings.saveError, settings.saving, settings.revision, settings]);
 
   // A new revision that is not this screen's own save came from another client. It replaces what
   // is shown unless a change here is still waiting, which then saves over it.
@@ -75,20 +88,20 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
     if (settings.revision === seenRevision.current) return;
     seenRevision.current = settings.revision;
     const stored = JSON.stringify(settings.values);
-    if (stored === lastSaved.current || pending || timer.current) return;
+    if (stored === lastSaved.current || unsaved.current) return;
     lastSaved.current = stored;
     latest.current = settings.values;
     setValues(settings.values);
     setGeneration((value) => value + 1);
-  }, [settings.revision, settings.values, pending]);
+  }, [settings.revision, settings.values]);
 
   // Leaving the screen while a typed change waits, or after a save that failed, saves it now rather than dropping it.
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   useEffect(
     () => () => {
-      const { saveError, values: saved, revision, save } = settingsRef.current;
-      if (!timer.current && !saveError) return;
+      const { values: saved, revision, save } = settingsRef.current;
+      if (!unsaved.current) return;
       clearTimeout(timer.current);
       timer.current = undefined;
       const next = savable(latest.current, saved).values;
@@ -100,6 +113,7 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const change = useCallback((update: (current: RoutingValues) => RoutingValues, typed = false) => {
     const next = update(latest.current);
     latest.current = next;
+    unsaved.current = true;
     setValues(next);
     clearTimeout(timer.current);
     timer.current = undefined;
@@ -142,6 +156,9 @@ function RoutingEditor({ settings, theme, providers, usage, catalogError, compac
   const resetAll = useCallback(async () => {
     clearTimeout(timer.current);
     timer.current = undefined;
+    unsaved.current = false;
+    setPending(false);
+    lastSaved.current = "";
     if (await settings.reset()) setGeneration((value) => value + 1);
   }, [settings]);
 

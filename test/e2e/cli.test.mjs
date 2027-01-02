@@ -210,7 +210,7 @@ async function betweenTurns() {
   await eventually(() => outcomes(reviewed).length === 1, "the work to review");
   await idle(reviewed);
   writeFileSync(join(scratch.cwd, "changed.txt"), "x\n");
-  send(reviewed, "/cross-review", ["--no-wait"]);
+  send(reviewed, "/cross-review [review-slow]", ["--no-wait"]);
   await eventually(async () => /Asking .* to review/.test(await notes(reviewed)), "the review to start");
   const repeating = await delegate(repeats);
   await eventually(async () => (await said(repeats)).length === 1, "the first line");

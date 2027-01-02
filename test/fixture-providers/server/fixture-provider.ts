@@ -84,7 +84,7 @@ interface Active {
  * at the end of it, as Codex does, which then builds in a turn it starts itself. fixture-builder takes any model
  * without a word, as Codex does; the planner refuses an unknown one. A plan with `[writes]` in its request, once
  * built, leaves `built-by-<provider>.txt` in the workspace. Asked for a review, a fixture writes to its working directory,
- * asks for a permission and then reports one finding that says what it saw there, or none with `[review-clean]`.
+ * asks for a permission and then reports one finding that says what it saw there, or none with `[review-clean]`. `[review-slow]` takes 30 s.
  * `claude-fixture`, `gpt-fixture` and `gemini-fixture` have names that tell who made them. It offers a `/tidy` command, takes a
  * message mid-turn as a steer, and reports usage and a metric when a turn completes. fixture-planner takes none while
  * `fixture-no-steer` is in the daemon's home as it connects, so Paseo replaces its turn instead.
@@ -272,7 +272,7 @@ export function createFixtureProvider(id: string): ProviderRegistration {
               const findings = raw.includes("[review-clean]") ? [] : [{ severity: "high", file: "built.txt", line: 1, problem: `In ${session.mode} mode, changed [${changed}] among [${files}], and asking got ${answer.response.behavior}.`, why: "Always." }];
               item(sessionId, { id: `reply:${active.id}`, type: "assistant_message", text: `I looked.\n${JSON.stringify({ findings })}` });
               finish(sessionId, active, "completed");
-            }, 700));
+            }, raw.includes("[review-slow]") ? 30_000 : 700));
           };
           emit({ type: "session.permission", sessionId, request: { id: permissionId, name: "Edit", kind: "tool", title: "Edit a file?" } });
           return;

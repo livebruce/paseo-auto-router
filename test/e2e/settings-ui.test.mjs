@@ -207,6 +207,15 @@ async function keyboard(s) {
   await page.keyboard.press("Space");
   await s.scratch.eventually(() => s.saved().tiers[1].entries[0]?.id === own.id, "the model back in its place");
   assert.deepEqual(s.saved().tiers[1].entries[0], own, "with its own settings");
+  // Undone as soon as the file is written, when the screen may not have heard yet that it was saved.
+  const has = () => s.saved().tiers[1].entries.some(({ id }) => id === own.id);
+  for (let round = 0; round < 8; round += 1) {
+    await page.keyboard.press("Space");
+    for (const end = Date.now() + 15_000; has() && Date.now() < end; ) await new Promise((done) => setTimeout(done, 1));
+    await page.keyboard.press("Space");
+    await s.scratch.eventually(has, `a change undone during its save to be saved, in round ${round}`, 60);
+    await page.getByText("Saved. Changes apply to new chats.").waitFor();
+  }
   await at("auto-router-picker-done").click();
 
   await at("auto-router-tab-overview").click();

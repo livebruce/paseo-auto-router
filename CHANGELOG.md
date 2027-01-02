@@ -10,7 +10,7 @@
 - **After a plugin reload,** Auto's own question comes back and its answer works, a review that the reload ended is said to be over, a line the model said twice is shown twice, and a model that failed meanwhile is not called finished.
 - **Thinking is never turned off unless you choose that,** and the chat says when a level is not offered.
 - **Adding your first model to one tier no longer stops the suggestions in the others.**
-- **Settings are harder to lose.** A double-click on **Remove tier** or **Reset** deletes nothing, a mistake in one field no longer holds up every other change and is named where you can see it, and a failed save says so and is tried again.
+- **Settings are harder to lose.** A double-click on **Remove tier** or **Reset** deletes nothing, a mistake in one field no longer holds up every other change and is named where you can see it, and a failed save says so and is tried again. A change made, or undone, just as the one before it was being saved is no longer dropped.
 - **Settings work from the keyboard:** Space and the arrow keys do what they should, and focus stays where you were working. Checkboxes, switches and greyed-out text stand out more.
 - The classifier list leaves out providers that cannot classify.
 
